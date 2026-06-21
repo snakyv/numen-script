@@ -4,7 +4,7 @@
 {% block page_title %}Transcription dashboard{% endblock %}
 
 {% block content %}
-<section class="stats-grid">
+<section class="stats-grid" aria-label="Transcription statistics">
   <article class="stat-card">
     <span>Total jobs</span>
     <strong>{{ stats.total }}</strong>
@@ -20,6 +20,11 @@
     <strong>{{ stats.running }}</strong>
   </article>
 
+  <article class="stat-card warning">
+    <span>Queued</span>
+    <strong>{{ stats.queued|default(0) }}</strong>
+  </article>
+
   <article class="stat-card danger">
     <span>Failed</span>
     <strong>{{ stats.failed }}</strong>
@@ -29,8 +34,11 @@
 <section class="panel">
   <div class="panel-header">
     <div>
-      <h2>Recent jobs</h2>
-      <p>Local tasks are stored in .temp/web_jobs for now. Later this layer can be replaced by PostgreSQL.</p>
+      <h2>Recent works</h2>
+      <p>
+        Your local transcription history is stored in the file-based job layer for now.
+        The same interface can later be connected to PostgreSQL without changing the visual workflow.
+      </p>
     </div>
 
     <a href="/upload" class="button">Start new job</a>
@@ -52,7 +60,10 @@
   {% else %}
     <div class="empty-state">
       <h3>No transcriptions yet</h3>
-      <p>Upload an audio or video file to create your first structured transcript.</p>
+      <p>
+        Begin with a short audio or video file. Numen Script will turn it into
+        a structured transcript with exports and an editable reading view.
+      </p>
       <a href="/upload" class="button button-primary">Create transcription</a>
     </div>
   {% endif %}

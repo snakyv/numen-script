@@ -13,19 +13,22 @@
     <label class="dropzone" id="dropzone">
       <input id="fileInput" type="file" name="file" accept="audio/*,video/*" required>
 
-      <span class="drop-icon">⬆</span>
+      <span class="drop-icon">↑</span>
 
-      <strong>Drop audio/video here or click to choose</strong>
+      <strong>Place your voice into the light</strong>
 
       <small id="fileName">
-        MP3, WAV, M4A, MP4, MKV, MOV and other FFmpeg-supported formats
+        Drop audio or video here. MP3, WAV, M4A, MP4, MKV, MOV and other FFmpeg-supported formats.
       </small>
     </label>
   </section>
 
   <section class="panel settings-panel">
     <div class="panel-header compact">
-      <h2>Recognition settings</h2>
+      <div>
+        <h2>Recognition settings</h2>
+        <p>Choose a fast draft mode first, then increase quality once the workflow is verified.</p>
+      </div>
     </div>
 
     <div class="form-grid">
@@ -33,7 +36,7 @@
         Profile
         <select name="profile">
           {% for profile in profiles %}
-            <option value="{{ profile }}" {% if profile == 'draft' %}selected{% endif %}>
+            <option value="{{ profile }}" {% if profile =='draft' %}selected{% endif %}>
               {{ profile }}
             </option>
           {% endfor %}

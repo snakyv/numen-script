@@ -9,7 +9,7 @@
 <body>
   <div class="app-shell">
     <aside class="sidebar">
-      <a class="brand" href="/">
+      <a class="brand" href="/" aria-label="Numen Script home">
         <span class="brand-mark">NS</span>
         <span>
           <strong>Numen Script</strong>
@@ -17,14 +17,14 @@
         </span>
       </a>
 
-      <nav class="nav">
+      <nav class="nav" aria-label="Primary navigation">
         <a href="/" class="nav-link">Dashboard</a>
         <a href="/upload" class="nav-link primary">New transcription</a>
         <a href="/docs" class="nav-link">API docs</a>
       </nav>
 
       <div class="sidebar-card">
-        <span class="muted">Runtime</span>
+        <span class="muted">Runtime profile</span>
         <strong>{{ default_config.profile }}</strong>
         <small>{{ default_config.device or 'auto' }} · {{ default_config.language }}</small>
       </div>
