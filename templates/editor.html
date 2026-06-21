@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}Editor · Numen Script{% endblock %}
+{% block page_title %}Transcript editor{% endblock %}
+
+{% block content %}
+<section class="editor-toolbar panel">
+  <div>
+    <h2>{{ job.original_filename }}</h2>
+    <p>{{ result.segments|length }} segments · {{ result.detected_language }} · {{ result.profile_name }}</p>
+  </div>
+
+  <div class="actions">
+    <button class="button button-primary" id="downloadEdited">Download edited TXT</button>
+    <button class="button" id="copyEdited">Copy text</button>
+    <a class="button" href="/jobs/{{ job.id }}">Back to job</a>
+  </div>
+</section>
+
+<section class="editor-grid">
+  <aside class="panel editor-meta">
+    <h3>Quality</h3>
+
+    {% if result.settings.quality_summary %}
+      {% for key, value in result.settings.quality_summary.items() %}
+        <div class="meta-row">
+          <span>{{ key }}</span>
+          <strong>{{ value }}</strong>
+        </div>
+      {% endfor %}
+    {% else %}
+      <p class="muted">No quality summary.</p>
+    {% endif %}
+
+    {% if result.summary %}
+      <h3>Summary</h3>
+      <p>{{ result.summary.short_summary }}</p>
+    {% endif %}
+  </aside>
+
+  <section class="segments" id="segments">
+    {% for segment in result.segments %}
+      <article class="segment-card" data-start="{{ segment.start }}">
+        <div class="segment-top">
+          <span class="time-chip">
+            {{ "%.2f"|format(segment.start) }}s → {{ "%.2f"|format(segment.end) }}s
+          </span>
+
+          {% if segment.speaker %}
+            <span class="speaker-chip">{{ segment.speaker }}</span>
+          {% endif %}
+
+          {% if segment.quality_flags %}
+            <span class="flag-chip">{{ segment.quality_flags|join(', ') }}</span>
+          {% endif %}
+        </div>
+
+        <textarea>{{ segment.text }}</textarea>
+      </article>
+    {% endfor %}
+  </section>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/editor.js"></script>
+{% endblock %}

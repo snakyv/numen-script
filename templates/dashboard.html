@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard · Numen Script{% endblock %}
+{% block page_title %}Transcription dashboard{% endblock %}
+
+{% block content %}
+<section class="stats-grid">
+  <article class="stat-card">
+    <span>Total jobs</span>
+    <strong>{{ stats.total }}</strong>
+  </article>
+
+  <article class="stat-card success">
+    <span>Completed</span>
+    <strong>{{ stats.done }}</strong>
+  </article>
+
+  <article class="stat-card warning">
+    <span>Running</span>
+    <strong>{{ stats.running }}</strong>
+  </article>
+
+  <article class="stat-card danger">
+    <span>Failed</span>
+    <strong>{{ stats.failed }}</strong>
+  </article>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Recent jobs</h2>
+      <p>Local tasks are stored in .temp/web_jobs for now. Later this layer can be replaced by PostgreSQL.</p>
+    </div>
+
+    <a href="/upload" class="button">Start new job</a>
+  </div>
+
+  {% if jobs %}
+    <div class="job-list">
+      {% for job in jobs %}
+        <a class="job-row" href="/jobs/{{ job.id }}">
+          <div>
+            <strong>{{ job.original_filename }}</strong>
+            <small>{{ job.created_at }} · {{ job.profile }} · {{ job.language }} · {{ job.device }}</small>
+          </div>
+
+          <span class="badge status-{{ job.status }}">{{ job.status }}</span>
+        </a>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty-state">
+      <h3>No transcriptions yet</h3>
+      <p>Upload an audio or video file to create your first structured transcript.</p>
+      <a href="/upload" class="button button-primary">Create transcription</a>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

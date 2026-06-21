@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Numen Script{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <span class="brand-mark">NS</span>
+        <span>
+          <strong>Numen Script</strong>
+          <small>Local speech intelligence</small>
+        </span>
+      </a>
+
+      <nav class="nav">
+        <a href="/" class="nav-link">Dashboard</a>
+        <a href="/upload" class="nav-link primary">New transcription</a>
+        <a href="/docs" class="nav-link">API docs</a>
+      </nav>
+
+      <div class="sidebar-card">
+        <span class="muted">Runtime</span>
+        <strong>{{ default_config.profile }}</strong>
+        <small>{{ default_config.device or 'auto' }} · {{ default_config.language }}</small>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Private local workspace</p>
+          <h1>{% block page_title %}Dashboard{% endblock %}</h1>
+        </div>
+
+        <a href="/upload" class="button button-primary">Upload file</a>
+      </header>
+
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <script src="/static/js/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

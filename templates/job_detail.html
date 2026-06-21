@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+
+{% block title %}Job · Numen Script{% endblock %}
+{% block page_title %}Job details{% endblock %}
+
+{% block content %}
+<section class="panel" data-job-id="{{ job.id }}" id="jobPanel">
+  <div class="panel-header">
+    <div>
+      <h2>{{ job.original_filename }}</h2>
+      <p>{{ job.id }}</p>
+    </div>
+
+    <span id="jobStatus" class="badge status-{{ job.status }}">
+      {{ job.status }}
+    </span>
+  </div>
+
+  <div class="progress-card">
+    <div class="spinner" id="spinner"></div>
+
+    <div>
+      <strong id="progressMessage">{{ job.progress_message }}</strong>
+      <p id="progressMeta">
+        {{ job.profile }} · {{ job.language }} · {{ job.device }} · {{ job.engine }}
+      </p>
+    </div>
+  </div>
+
+  {% if job.error %}
+    <div class="alert alert-error">
+      <strong>Error:</strong> {{ job.error }}
+    </div>
+  {% endif %}
+
+  <div id="doneActions" class="actions {% if job.status != 'done' %}hidden{% endif %}">
+    <a class="button button-primary" href="/editor/{{ job.id }}">Open transcript editor</a>
+
+    {% for kind, path in job.files.items() %}
+      <a class="button" href="/downloads/{{ job.id }}/{{ kind }}">{{ kind }}</a>
+    {% endfor %}
+  </div>
+
+  {% if job.result %}
+    <section class="result-preview">
+      <h3>Preview</h3>
+
+      <div class="transcript-preview">
+        {% for segment in job.result.segments[:8] %}
+          <p>
+            <span>{{ "%.2f"|format(segment.start) }}s</span>
+            {{ segment.speaker or '' }} {{ segment.text }}
+          </p>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/job.js"></script>
+{% endblock %}

@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+
+{% block title %}Upload · Numen Script{% endblock %}
+{% block page_title %}Create transcription{% endblock %}
+
+{% block content %}
+{% if error %}
+  <div class="alert alert-error">{{ error }}</div>
+{% endif %}
+
+<form class="upload-layout" method="post" action="/upload" enctype="multipart/form-data">
+  <section class="panel upload-panel">
+    <label class="dropzone" id="dropzone">
+      <input id="fileInput" type="file" name="file" accept="audio/*,video/*" required>
+
+      <span class="drop-icon">⬆</span>
+
+      <strong>Drop audio/video here or click to choose</strong>
+
+      <small id="fileName">
+        MP3, WAV, M4A, MP4, MKV, MOV and other FFmpeg-supported formats
+      </small>
+    </label>
+  </section>
+
+  <section class="panel settings-panel">
+    <div class="panel-header compact">
+      <h2>Recognition settings</h2>
+    </div>
+
+    <div class="form-grid">
+      <label>
+        Profile
+        <select name="profile">
+          {% for profile in profiles %}
+            <option value="{{ profile }}" {% if profile == 'draft' %}selected{% endif %}>
+              {{ profile }}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+
+      <label>
+        Language
+        <select name="language">
+          <option value="auto">auto</option>
+          <option value="ru">ru</option>
+          <option value="uk">uk</option>
+          <option value="en">en</option>
+        </select>
+      </label>
+
+      <label>
+        Device
+        <select name="device">
+          <option value="auto">auto</option>
+          <option value="cpu">cpu</option>
+          <option value="cuda">cuda</option>
+        </select>
+      </label>
+
+      <label>
+        Engine
+        <select name="engine">
+          <option value="profile">profile default</option>
+          <option value="standard">standard</option>
+          <option value="batched">batched</option>
+        </select>
+      </label>
+
+      <label>
+        Model override
+        <input name="model_size" placeholder="small, medium, large-v3">
+      </label>
+
+      <label>
+        Compute type
+        <input name="compute_type" placeholder="auto, int8, float16">
+      </label>
+
+      <label>
+        Beam size
+        <input name="beam_size" type="number" min="1" placeholder="profile default">
+      </label>
+
+      <label>
+        Batch size
+        <input name="batch_size" type="number" min="1" placeholder="profile default">
+      </label>
+    </div>
+
+    <div class="switch-grid">
+      <label><input type="checkbox" name="audio_enhance"> Audio enhance</label>
+      <label><input type="checkbox" name="normalize_audio"> Normalize audio</label>
+      <label><input type="checkbox" name="remove_silence"> Remove silence</label>
+      <label><input type="checkbox" name="word_timestamps"> Word timestamps</label>
+      <label><input type="checkbox" name="summary"> Summary</label>
+      <label><input type="checkbox" name="chapters"> Chapters</label>
+      <label><input type="checkbox" name="action_items"> Action items</label>
+      <label><input type="checkbox" name="keywords"> Keywords</label>
+      <label><input type="checkbox" name="export_docx"> DOCX export</label>
+    </div>
+
+    <details class="advanced-box">
+      <summary>Speaker diarization options</summary>
+
+      <p class="muted">
+        Requires pyannote.audio and HF_TOKEN. Keep disabled until optional dependencies are installed.
+      </p>
+
+      <div class="form-grid">
+        <label><input type="checkbox" name="diarize"> Enable diarization</label>
+
+        <label>
+          Min speakers
+          <input name="min_speakers" type="number" min="1">
+        </label>
+
+        <label>
+          Max speakers
+          <input name="max_speakers" type="number" min="1">
+        </label>
+      </div>
+    </details>
+
+    <button class="button button-primary wide" type="submit">
+      Start transcription
+    </button>
+  </section>
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/upload.js"></script>
+{% endblock %}
