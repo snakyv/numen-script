@@ -1,0 +1,15 @@
+# One term per line. These terms are injected into the initial prompt.
+PyCharm
+CTranslate2
+faster-whisper
+WhisperX
+pyannote.audio
+Supabase
+MongoDB
+FastAPI
+FFmpeg
+CUDA
+VAD
+WER
+CER
+RTF

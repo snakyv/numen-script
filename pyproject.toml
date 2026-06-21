@@ -1,0 +1,17 @@
+[project]
+name = "transcriber-pro"
+version = "2.0.0"
+description = "Local professional audio/video transcriber based on faster-whisper"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

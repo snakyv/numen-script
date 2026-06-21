@@ -1,0 +1,419 @@
+from __future__ import annotations
+
+import argparse
+import os
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Iterable
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+PROFILE_NAMES = ("max_quality", "balanced", "balanced_batch", "long_cpu", "draft")
+ENGINE_NAMES = ("standard", "batched")
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.getenv(name)
+    return value.strip() if value is not None else default
+
+
+def _env_optional_str(name: str) -> str | None:
+    value = os.getenv(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return int(value)
+
+
+def _env_optional_int(name: str) -> int | None:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return None
+    return int(value)
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return float(value)
+
+
+def _env_optional_float(name: str) -> float | None:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return None
+    return float(value)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized == "":
+        return default
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {value}")
+
+
+def _env_optional_bool(name: str) -> bool | None:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return None
+    return _env_bool(name, False)
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileDefinition:
+    name: str
+    description: str
+    default_device: str
+    cpu_model_size: str
+    cuda_model_size: str
+    cpu_compute_priority: tuple[str, ...]
+    cuda_compute_priority: tuple[str, ...]
+    engine: str
+    batch_size: int
+    beam_size: int
+    best_of: int
+    patience: float
+    temperature: float
+    vad_filter: bool
+    vad_min_silence_duration_ms: int
+    vad_threshold: float
+    vad_min_speech_duration_ms: int
+    vad_max_speech_duration_s: float
+    vad_speech_pad_ms: int
+    chunk_length_seconds: int
+    chunk_overlap_seconds: int
+    word_timestamps: bool
+    condition_on_previous_text: bool
+
+    def model_for_device(self, device: str) -> str:
+        return self.cuda_model_size if device == "cuda" else self.cpu_model_size
+
+    def compute_priority_for_device(self, device: str) -> tuple[str, ...]:
+        return self.cuda_compute_priority if device == "cuda" else self.cpu_compute_priority
+
+
+PROFILE_DEFINITIONS: dict[str, ProfileDefinition] = {
+    "max_quality": ProfileDefinition(
+        name="max_quality",
+        description="Максимальное качество. GPU: large-v3/float16, CPU: large-v3/int8 fallback.",
+        default_device="auto",
+        cpu_model_size="large-v3",
+        cuda_model_size="large-v3",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="standard",
+        batch_size=1,
+        beam_size=5,
+        best_of=5,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=500,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=250,
+        vad_max_speech_duration_s=45.0,
+        vad_speech_pad_ms=400,
+        chunk_length_seconds=900,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
+    "balanced": ProfileDefinition(
+        name="balanced",
+        description="Сбалансированный режим. GPU: large-v3/float16, CPU: medium/int8.",
+        default_device="auto",
+        cpu_model_size="medium",
+        cuda_model_size="large-v3",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="standard",
+        batch_size=1,
+        beam_size=5,
+        best_of=5,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=500,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=250,
+        vad_max_speech_duration_s=45.0,
+        vad_speech_pad_ms=400,
+        chunk_length_seconds=900,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
+    "balanced_batch": ProfileDefinition(
+        name="balanced_batch",
+        description="Экспериментальный ускоренный режим с BatchedInferencePipeline, если он доступен.",
+        default_device="auto",
+        cpu_model_size="medium",
+        cuda_model_size="large-v3",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="batched",
+        batch_size=8,
+        beam_size=5,
+        best_of=5,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=500,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=250,
+        vad_max_speech_duration_s=45.0,
+        vad_speech_pad_ms=400,
+        chunk_length_seconds=900,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
+    "long_cpu": ProfileDefinition(
+        name="long_cpu",
+        description="Длинные записи на CPU. medium/int8, длинные внешние чанки.",
+        default_device="cpu",
+        cpu_model_size="medium",
+        cuda_model_size="medium",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="standard",
+        batch_size=1,
+        beam_size=4,
+        best_of=4,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=500,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=250,
+        vad_max_speech_duration_s=60.0,
+        vad_speech_pad_ms=350,
+        chunk_length_seconds=1200,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
+    "draft": ProfileDefinition(
+        name="draft",
+        description="Быстрый черновик. CPU: small/int8, GPU: medium/float16, beam_size=1.",
+        default_device="auto",
+        cpu_model_size="small",
+        cuda_model_size="medium",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="standard",
+        batch_size=1,
+        beam_size=1,
+        best_of=1,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=400,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=200,
+        vad_max_speech_duration_s=30.0,
+        vad_speech_pad_ms=250,
+        chunk_length_seconds=900,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
+}
+
+
+def get_profile_definition(profile_name: str) -> ProfileDefinition:
+    try:
+        return PROFILE_DEFINITIONS[profile_name]
+    except KeyError as exc:
+        raise ValueError(f"Неизвестный профиль '{profile_name}'. Доступно: {', '.join(PROFILE_NAMES)}") from exc
+
+
+def iter_profile_descriptions() -> Iterable[ProfileDefinition]:
+    for name in PROFILE_NAMES:
+        yield PROFILE_DEFINITIONS[name]
+
+
+@dataclass(slots=True)
+class AppConfig:
+    output_dir: Path
+    log_dir: Path
+    temp_dir: Path
+    profile: str
+    resume: bool
+    language: str
+    model_size: str | None
+    device: str | None
+    compute_type: str | None
+    engine: str | None
+    batch_size: int | None
+    beam_size: int | None
+    best_of: int | None
+    patience: float | None
+    temperature: float | None
+    vad_filter: bool | None
+    vad_min_silence_duration_ms: int | None
+    vad_threshold: float | None
+    vad_min_speech_duration_ms: int | None
+    vad_max_speech_duration_s: float | None
+    vad_speech_pad_ms: int | None
+    chunk_length_seconds: int | None
+    chunk_overlap_seconds: int | None
+    word_timestamps: bool | None
+    condition_on_previous_text: bool | None
+    initial_prompt: str | None
+    cpu_threads: int
+    num_workers: int
+    sample_rate: int
+    export_txt: bool
+    export_txt_timestamps: bool
+    export_srt: bool
+    export_vtt: bool
+    export_ass: bool
+    export_csv: bool
+    export_json: bool
+    export_markdown: bool
+    export_html: bool
+    export_lrc: bool
+    export_docx: bool
+    audio_enhance: bool
+    normalize_audio: bool
+    remove_silence: bool
+    privacy_mode: bool
+    vocabulary_files: tuple[Path, ...]
+    correction_dict: Path | None
+    diarize: bool
+    min_speakers: int | None
+    max_speakers: int | None
+    align_words: bool
+    summary: bool
+    chapters: bool
+    action_items: bool
+    keywords: bool
+    hf_token: str | None
+
+    @classmethod
+    def from_env(cls) -> "AppConfig":
+        return cls(
+            output_dir=Path(_env_str("OUTPUT_DIR", "output")),
+            log_dir=Path(_env_str("LOG_DIR", "logs")),
+            temp_dir=Path(_env_str("TEMP_DIR", ".temp")),
+            profile=_env_str("PROFILE", "balanced").lower(),
+            resume=_env_bool("RESUME", False),
+            language=_env_str("LANGUAGE", "auto").lower(),
+            model_size=_env_optional_str("MODEL_SIZE"),
+            device=(_env_optional_str("DEVICE") or "auto").lower(),
+            compute_type=(_env_optional_str("COMPUTE_TYPE") or "").lower() or None,
+            engine=(_env_optional_str("ENGINE") or "").lower() or None,
+            batch_size=_env_optional_int("BATCH_SIZE"),
+            beam_size=_env_optional_int("BEAM_SIZE"),
+            best_of=_env_optional_int("BEST_OF"),
+            patience=_env_optional_float("PATIENCE"),
+            temperature=_env_optional_float("TEMPERATURE"),
+            vad_filter=_env_optional_bool("VAD_FILTER"),
+            vad_min_silence_duration_ms=_env_optional_int("VAD_MIN_SILENCE_DURATION_MS"),
+            vad_threshold=_env_optional_float("VAD_THRESHOLD"),
+            vad_min_speech_duration_ms=_env_optional_int("VAD_MIN_SPEECH_DURATION_MS"),
+            vad_max_speech_duration_s=_env_optional_float("VAD_MAX_SPEECH_DURATION_S"),
+            vad_speech_pad_ms=_env_optional_int("VAD_SPEECH_PAD_MS"),
+            chunk_length_seconds=_env_optional_int("CHUNK_LENGTH_SECONDS"),
+            chunk_overlap_seconds=_env_optional_int("CHUNK_OVERLAP_SECONDS"),
+            word_timestamps=_env_optional_bool("WORD_TIMESTAMPS"),
+            condition_on_previous_text=_env_optional_bool("CONDITION_ON_PREVIOUS_TEXT"),
+            initial_prompt=_env_optional_str("INITIAL_PROMPT"),
+            cpu_threads=_env_int("CPU_THREADS", 0),
+            num_workers=_env_int("NUM_WORKERS", 1),
+            sample_rate=_env_int("SAMPLE_RATE", 16000),
+            export_txt=_env_bool("EXPORT_TXT", True),
+            export_txt_timestamps=_env_bool("EXPORT_TXT_TIMESTAMPS", True),
+            export_srt=_env_bool("EXPORT_SRT", True),
+            export_vtt=_env_bool("EXPORT_VTT", True),
+            export_ass=_env_bool("EXPORT_ASS", False),
+            export_csv=_env_bool("EXPORT_CSV", True),
+            export_json=_env_bool("EXPORT_JSON", True),
+            export_markdown=_env_bool("EXPORT_MARKDOWN", True),
+            export_html=_env_bool("EXPORT_HTML", True),
+            export_lrc=_env_bool("EXPORT_LRC", False),
+            export_docx=_env_bool("EXPORT_DOCX", False),
+            audio_enhance=False,
+            normalize_audio=False,
+            remove_silence=False,
+            privacy_mode=_env_bool("PRIVACY_MODE", False),
+            vocabulary_files=(),
+            correction_dict=None,
+            diarize=False,
+            min_speakers=None,
+            max_speakers=None,
+            align_words=False,
+            summary=False,
+            chapters=False,
+            action_items=False,
+            keywords=False,
+            hf_token=_env_optional_str("HF_TOKEN"),
+        )
+
+    def merged_with_namespace(self, args: argparse.Namespace) -> "AppConfig":
+        updates: dict[str, object] = {}
+        for field_name in self.__dataclass_fields__:  # type: ignore[attr-defined]
+            if hasattr(args, field_name):
+                value = getattr(args, field_name)
+                if value is not None:
+                    updates[field_name] = value
+        if "vocabulary_files" in updates:
+            raw = updates["vocabulary_files"]
+            updates["vocabulary_files"] = tuple(Path(p) for p in raw) if raw else ()
+        if "correction_dict" in updates and updates["correction_dict"]:
+            updates["correction_dict"] = Path(str(updates["correction_dict"]))
+        if "output_dir" in updates and updates["output_dir"]:
+            updates["output_dir"] = Path(str(updates["output_dir"]))
+        if "log_dir" in updates and updates["log_dir"]:
+            updates["log_dir"] = Path(str(updates["log_dir"]))
+        if "temp_dir" in updates and updates["temp_dir"]:
+            updates["temp_dir"] = Path(str(updates["temp_dir"]))
+        return replace(self, **updates)
+
+    def validate(self) -> None:
+        get_profile_definition(self.profile)
+        if self.device is not None and self.device not in {"auto", "cpu", "cuda"}:
+            raise ValueError("DEVICE must be one of: auto, cpu, cuda.")
+        if self.engine is not None and self.engine not in ENGINE_NAMES:
+            raise ValueError("ENGINE must be one of: standard, batched.")
+        if self.batch_size is not None and self.batch_size < 1:
+            raise ValueError("BATCH_SIZE must be >= 1.")
+        if self.beam_size is not None and self.beam_size < 1:
+            raise ValueError("BEAM_SIZE must be >= 1.")
+        if self.best_of is not None and self.best_of < 1:
+            raise ValueError("BEST_OF must be >= 1.")
+        if self.patience is not None and self.patience <= 0:
+            raise ValueError("PATIENCE must be > 0.")
+        if self.temperature is not None and self.temperature < 0:
+            raise ValueError("TEMPERATURE must be >= 0.")
+        if self.chunk_length_seconds is not None and self.chunk_length_seconds < 30:
+            raise ValueError("CHUNK_LENGTH_SECONDS must be >= 30.")
+        if self.chunk_overlap_seconds is not None and self.chunk_overlap_seconds < 0:
+            raise ValueError("CHUNK_OVERLAP_SECONDS must be >= 0.")
+        if self.chunk_length_seconds is not None and self.chunk_overlap_seconds is not None:
+            if self.chunk_overlap_seconds >= self.chunk_length_seconds:
+                raise ValueError("CHUNK_OVERLAP_SECONDS must be smaller than CHUNK_LENGTH_SECONDS.")
+        if self.sample_rate not in {8000, 16000, 22050, 44100, 48000}:
+            raise ValueError("SAMPLE_RATE must be a common ffmpeg-compatible value.")
+        if self.vad_threshold is not None and not (0.0 < self.vad_threshold < 1.0):
+            raise ValueError("VAD_THRESHOLD must be in range (0, 1).")
+        if not self.language:
+            raise ValueError("LANGUAGE must not be empty. Use auto, ru, uk, en, etc.")
