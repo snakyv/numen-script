@@ -121,6 +121,87 @@ class RuntimeSettings:
         return asdict(self)
 
 
+
+@dataclass(slots=True)
+class PipelineTelemetry:
+    """Runtime telemetry collected by the production pipeline.
+
+    This object is lightweight and does not require a ground-truth reference.
+    It is safe to collect for normal transcription jobs because it only stores
+    timestamps and aggregate counters.
+    """
+
+    processing_seconds: float
+    audio_duration_seconds: float
+    transcription_duration_seconds: float
+    asr_inference_seconds_total: float
+    rtf: float
+    chunk_count: int
+    model_size: str
+    device: str
+    compute_type: str
+    engine: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class BenchmarkCaseResult:
+    """Evaluation result for one benchmark case."""
+
+    name: str
+    profile: str
+    smart_audio_prep: bool
+    confidence_retry: bool
+    model_size: str
+    device: str
+    compute_type: str
+    wer: float | None
+    cer: float | None
+    rtf: float
+    processing_seconds: float
+    inference_seconds: float | None
+    audio_duration_seconds: float
+    quality_score: int | None
+    retry_improvement: int | float | None
+    output_files: dict[str, str] = field(default_factory=dict)
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class BenchmarkReport:
+    """Complete benchmark report for one input file."""
+
+    input_file: str
+    reference_file: str | None
+    created_at_utc: str
+    cases: list[BenchmarkCaseResult]
+
+    def best_by_wer(self) -> BenchmarkCaseResult | None:
+        scored = [case for case in self.cases if case.wer is not None]
+        return min(scored, key=lambda case: case.wer) if scored else None
+
+    def best_by_rtf(self) -> BenchmarkCaseResult | None:
+        return min(self.cases, key=lambda case: case.rtf) if self.cases else None
+
+    def to_dict(self) -> dict[str, Any]:
+        best_wer = self.best_by_wer()
+        best_rtf = self.best_by_rtf()
+
+        return {
+            "input_file": self.input_file,
+            "reference_file": self.reference_file,
+            "created_at_utc": self.created_at_utc,
+            "best_by_wer": None if best_wer is None else best_wer.name,
+            "best_by_rtf": None if best_rtf is None else best_rtf.name,
+            "cases": [case.to_dict() for case in self.cases],
+        }
+
+
 @dataclass(slots=True)
 class TranscriptResult:
     input_file: str
@@ -140,6 +221,7 @@ class TranscriptResult:
     prepared_audio_path: str | None = None
     browser_media_path: str | None = None
     summary: dict[str, Any] | None = None
+    pipeline_telemetry: PipelineTelemetry | None = None
 
     def full_text(self, include_speakers: bool = False) -> str:
         lines: list[str] = []
@@ -171,6 +253,7 @@ class TranscriptResult:
             "prepared_audio_path": self.prepared_audio_path,
             "browser_media_path": self.browser_media_path,
             "summary": self.summary,
+            "pipeline_telemetry": None if self.pipeline_telemetry is None else self.pipeline_telemetry.to_dict(),
             "segments": [s.to_dict() for s in self.segments],
         }
 

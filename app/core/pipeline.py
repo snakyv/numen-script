@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
 from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig
-from app.core.models import AudioPreparationReport, TranscriptResult, TranscriptSegment
+from app.core.exceptions import OptionalFeatureError
+from app.core.models import AudioPreparationReport, PipelineTelemetry, TranscriptResult, TranscriptSegment
 from app.core.runtime import resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
@@ -95,6 +97,8 @@ class LocalTranscriber:
         manifest_path: Path | None = None,
         audio_preparation: AudioPreparationReport | None = None,
         retry_report: dict[str, Any] | None = None,
+        pipeline_telemetry: PipelineTelemetry | None = None,
+        diarization_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             **self.runtime.to_dict(),
@@ -116,6 +120,12 @@ class LocalTranscriber:
 
         if retry_report is not None:
             payload["retry_report"] = retry_report
+
+        if pipeline_telemetry is not None:
+            payload["pipeline_metrics"] = pipeline_telemetry.to_dict()
+
+        if diarization_report is not None:
+            payload["diarization_report"] = diarization_report
 
         return payload
 
@@ -267,6 +277,11 @@ class LocalTranscriber:
             if replacement_score + min_improvement < original_score:
                 report["replaced"] = True
                 report["reason"] = "retry_improved_quality"
+                report["improvement"] = original_score - replacement_score
+
+                for candidate in retry_segments:
+                    candidate.quality_flags = sorted(set(candidate.quality_flags + ["retry_improved"]))
+
                 return True, retry_segments, report
 
             report["reason"] = "retry_not_better"
@@ -287,11 +302,16 @@ class LocalTranscriber:
         temp_root: Path,
         segments: list[TranscriptSegment],
     ) -> tuple[list[TranscriptSegment], dict[str, Any]]:
+        original_risk_score_total = sum(segment_risk_score(segment) for segment in segments)
+
         report: dict[str, Any] = {
             "enabled": self.config.confidence_retry,
             "attempted": 0,
             "replaced": 0,
             "skipped": 0,
+            "risk_score_before": original_risk_score_total,
+            "risk_score_after": original_risk_score_total,
+            "retry_improvement": 0,
             "items": [],
         }
 
@@ -334,9 +354,14 @@ class LocalTranscriber:
         updated = self._deduplicate_segments(updated)
         updated = add_quality_flags(updated)
 
+        updated_risk_score_total = sum(segment_risk_score(segment) for segment in updated)
+        report["risk_score_after"] = updated_risk_score_total
+        report["retry_improvement"] = original_risk_score_total - updated_risk_score_total
+
         return updated, report
 
     def transcribe_file(self, input_file: Path) -> tuple[TranscriptResult, dict[str, Path]]:
+        pipeline_started = time.perf_counter()
         check_ffmpeg()
 
         original_duration = get_media_duration_seconds(input_file)
@@ -366,6 +391,8 @@ class LocalTranscriber:
         speech_windows_total = 0
         speech_duration_total = 0.0
         start_idx = 0
+        asr_inference_seconds_total = 0.0
+        chunk_telemetry: list[dict[str, Any]] = []
 
         if self.config.resume and paths.manifest_path.exists():
             manifest = store.load()
@@ -383,6 +410,10 @@ class LocalTranscriber:
                 if first_language is None and payload.get("detected_language"):
                     first_language = payload.get("detected_language")
                     first_language_probability = payload.get("language_probability")
+                stats = entry.get("stats", {}) or {}
+                asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
+                if stats:
+                    chunk_telemetry.append({"index": int(entry["index"]), **stats})
                 start_idx = int(entry["index"]) + 1
             self.logger.info("Resume: starting from chunk %d", start_idx)
         else:
@@ -406,6 +437,7 @@ class LocalTranscriber:
                         "speech_windows_count": 0,
                         "speech_duration": 0.0,
                         "error": None,
+                        "stats": {},
                     }
                     for c in chunk_plan
                 ],
@@ -439,7 +471,7 @@ class LocalTranscriber:
                         remove_silence=False,
                     )
                     speech_count, speech_duration = detect_speech_windows(chunk_file, self.runtime, self.config.sample_rate)
-                    segments, detected_language, language_probability, _stats = self.engine.transcribe_chunk(
+                    segments, detected_language, language_probability, stats = self.engine.transcribe_chunk(
                         chunk_file,
                         chunk_start_seconds=chunk.start,
                         drop_overlap_before=chunk.drop_overlap_before,
@@ -447,6 +479,9 @@ class LocalTranscriber:
                     segments = normalize_segments_text(segments)
                     segments = self.corrections.apply_to_segments(segments)
                     segments = add_quality_flags(segments)
+
+                    asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
+                    chunk_telemetry.append({"index": chunk.index, **stats})
 
                     if detected_language and first_language is None:
                         first_language = detected_language
@@ -471,6 +506,7 @@ class LocalTranscriber:
                         "speech_windows_count": speech_count,
                         "speech_duration": round(speech_duration, 3),
                         "error": None,
+                        "stats": stats,
                     })
                     store.save(manifest)
 
@@ -506,10 +542,48 @@ class LocalTranscriber:
                 segments=merged_segments,
             )
 
+            diarization_report: dict[str, Any] | None = None
             if self.config.diarize:
-                diarizer = PyannoteDiarizer(self.config.hf_token)
-                turns = diarizer.diarize(source_audio, min_speakers=self.config.min_speakers, max_speakers=self.config.max_speakers)
-                merged_segments = assign_speakers(merged_segments, turns)
+                diarization_started = time.perf_counter()
+                try:
+                    diarizer = PyannoteDiarizer(self.config.hf_token, logger=self.logger)
+                    turns = diarizer.diarize(
+                        source_audio,
+                        min_speakers=self.config.min_speakers,
+                        max_speakers=self.config.max_speakers,
+                    )
+                    merged_segments = assign_speakers(merged_segments, turns)
+                    assigned_segments = sum(1 for segment in merged_segments if segment.speaker)
+                    speakers = sorted({turn.speaker for turn in turns})
+                    diarization_report = {
+                        "enabled": True,
+                        "status": "done",
+                        "turn_count": len(turns),
+                        "speaker_count": len(speakers),
+                        "speakers": speakers,
+                        "assigned_segments": assigned_segments,
+                        "processing_seconds": round(time.perf_counter() - diarization_started, 4),
+                    }
+                    self.logger.info(
+                        "Diarization completed: speakers=%d turns=%d assigned_segments=%d",
+                        len(speakers),
+                        len(turns),
+                        assigned_segments,
+                    )
+                except OptionalFeatureError as exc:
+                    message = str(exc)
+                    diarization_report = {
+                        "enabled": True,
+                        "status": "failed",
+                        "error": message,
+                        "turn_count": 0,
+                        "speaker_count": 0,
+                        "speakers": [],
+                        "assigned_segments": 0,
+                        "processing_seconds": round(time.perf_counter() - diarization_started, 4),
+                    }
+                    first_line = message.splitlines()[0] if message else "unknown diarization error"
+                    self.logger.warning("Diarization skipped: %s", first_line)
 
             summary_payload = None
             if self.config.summary or self.config.chapters or self.config.action_items or self.config.keywords:
@@ -519,6 +593,20 @@ class LocalTranscriber:
                     need_actions=self.config.action_items,
                     need_keywords=self.config.keywords,
                 )
+
+            processing_seconds = time.perf_counter() - pipeline_started
+            pipeline_telemetry = PipelineTelemetry(
+                processing_seconds=round(processing_seconds, 4),
+                audio_duration_seconds=round(original_duration, 4),
+                transcription_duration_seconds=round(transcription_duration, 4),
+                asr_inference_seconds_total=round(asr_inference_seconds_total, 4),
+                rtf=round(processing_seconds / original_duration, 6) if original_duration > 0 else 0.0,
+                chunk_count=len(chunk_plan),
+                model_size=self.runtime.model_size,
+                device=self.runtime.device,
+                compute_type=self.runtime.compute_type,
+                engine=self.runtime.engine,
+            )
 
             quality_summary = result_quality_summary(merged_segments, audio_quality, retry_report)
             result = TranscriptResult(
@@ -539,6 +627,8 @@ class LocalTranscriber:
                     manifest_path=paths.manifest_path,
                     audio_preparation=audio_preparation,
                     retry_report=retry_report,
+                    pipeline_telemetry=pipeline_telemetry,
+                    diarization_report=diarization_report,
                 ),
                 created_at_utc=now_utc_iso(),
                 audio_quality=audio_quality,
@@ -546,6 +636,7 @@ class LocalTranscriber:
                 prepared_audio_path=None if audio_preparation is None else audio_preparation.prepared_audio_path,
                 browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
                 summary=summary_payload,
+                pipeline_telemetry=pipeline_telemetry,
             )
             saved = export_all(result, paths, self.config)
             if audio_preparation and audio_preparation.prepared_audio_path:
@@ -558,6 +649,9 @@ class LocalTranscriber:
             manifest["final_files"] = {k: str(v) for k, v in saved.items()}
             manifest["audio_preparation"] = None if audio_preparation is None else audio_preparation.to_dict()
             manifest["retry_report"] = retry_report
+            manifest["pipeline_metrics"] = pipeline_telemetry.to_dict()
+            manifest["chunk_telemetry"] = chunk_telemetry
+            manifest["diarization_report"] = diarization_report
             store.save(manifest)
             return result, saved
         finally:

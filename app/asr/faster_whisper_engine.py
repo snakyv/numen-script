@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,8 @@ class FasterWhisperEngine(ASREngine):
         drop_overlap_before: float,
     ) -> tuple[list[TranscriptSegment], str, float | None, dict[str, Any]]:
         kwargs = self._transcribe_kwargs()
+        started = time.perf_counter()
+
         try:
             if self.pipeline is not None:
                 segments_iter, info = self.pipeline.transcribe(
@@ -93,14 +96,27 @@ class FasterWhisperEngine(ASREngine):
                 )
             else:
                 segments_iter, info = self.model.transcribe(str(chunk_file), **kwargs)
+
             raw_segments = list(segments_iter)
         except Exception as exc:
             raise ASRError(f"Ошибка распознавания чанка {chunk_file.name}: {exc}") from exc
 
+        inference_seconds = time.perf_counter() - started
         detected_language = getattr(info, "language", None) or self.settings.language
         language_probability = getattr(info, "language_probability", None)
         normalized = self._normalize_segments(raw_segments, chunk_start_seconds, drop_overlap_before)
-        stats = {"raw_segment_count": len(raw_segments)}
+        local_end = max((float(getattr(segment, "end", 0.0) or 0.0) for segment in raw_segments), default=0.0)
+
+        stats = {
+            "raw_segment_count": len(raw_segments),
+            "inference_seconds": round(inference_seconds, 4),
+            "raw_audio_covered_seconds": round(local_end, 4),
+            "engine": self.settings.engine,
+            "model_size": self.settings.model_size,
+            "device": self.settings.device,
+            "compute_type": self.settings.compute_type,
+            "batch_size": self.settings.batch_size,
+        }
         return normalized, detected_language, language_probability, stats
 
     def _normalize_segments(self, raw_segments: list[Any], chunk_start_seconds: float, drop_overlap_before: float) -> list[TranscriptSegment]:

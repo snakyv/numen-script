@@ -20,7 +20,7 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 class ManifestStore:
-    VERSION = 2
+    VERSION = 3
 
     def __init__(self, manifest_path: Path) -> None:
         self.manifest_path = manifest_path
@@ -38,6 +38,7 @@ class ManifestStore:
             "runtime": runtime,
             "chunks": chunks,
             "last_error": None,
+            "benchmark_report_path": None,
         }
         self.save(payload)
         return payload
@@ -50,3 +51,24 @@ class ManifestStore:
     def save(self, manifest: dict[str, Any]) -> None:
         manifest["updated_at_utc"] = now_utc_iso()
         write_json(self.manifest_path, manifest)
+
+
+    @property
+    def benchmark_report_path(self) -> Path:
+        """Default location for benchmark reports next to the manifest."""
+
+        return self.manifest_path.with_name("benchmark_report.json")
+
+    def save_benchmark_report(self, report: dict[str, Any], output_path: Path | None = None) -> Path:
+        """Save a benchmark report and link it from the manifest when possible."""
+
+        report_path = output_path or self.benchmark_report_path
+        write_json(report_path, report)
+
+        if self.manifest_path.exists():
+            manifest = self.load()
+            manifest["benchmark_report_path"] = str(report_path)
+            manifest["benchmark_updated_at_utc"] = now_utc_iso()
+            self.save(manifest)
+
+        return report_path

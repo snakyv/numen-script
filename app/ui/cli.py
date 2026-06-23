@@ -4,20 +4,26 @@ import argparse
 from pathlib import Path
 
 from app.api.server import run_server
-from app.benchmark.runner import run_benchmark
 from app.core.config import AppConfig, ENGINE_NAMES, PROFILE_NAMES, iter_profile_descriptions
 from app.core.pipeline import LocalTranscriber
+from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
 from app.media.file_utils import iter_media_files, validate_input_file
 from app.media.probe import inspect_media
 from app.ui.logger import setup_logger
 
 
+DEFAULT_BENCHMARK_PROFILES = ("draft", "balanced", "max_quality")
+
+
 def str_to_bool(value: str) -> bool:
     normalized = value.strip().lower()
+
     if normalized in {"1", "true", "yes", "y", "on"}:
         return True
+
     if normalized in {"0", "false", "no", "n", "off"}:
         return False
+
     raise argparse.ArgumentTypeError("Ожидается true/false.")
 
 
@@ -66,6 +72,7 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--action-items", action="store_true")
     parser.add_argument("--keywords", action="store_true")
     parser.add_argument("--hf-token")
+
     parser.add_argument("--smart-audio-prep", type=str_to_bool, nargs="?", const=True)
     parser.add_argument("--create-browser-preview", type=str_to_bool, nargs="?", const=True)
     parser.add_argument("--confidence-retry", type=str_to_bool, nargs="?", const=True)
@@ -73,13 +80,35 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--confidence-retry-padding-seconds", type=float)
     parser.add_argument("--confidence-retry-min-improvement", type=int)
     parser.add_argument("--confidence-retry-beam-size", type=int)
-    for export in ["txt", "txt-timestamps", "srt", "vtt", "ass", "csv", "json", "markdown", "html", "lrc", "docx"]:
+
+    for export in [
+        "txt",
+        "txt-timestamps",
+        "srt",
+        "vtt",
+        "ass",
+        "csv",
+        "json",
+        "markdown",
+        "html",
+        "lrc",
+        "docx",
+    ]:
         dest = "export_" + export.replace("-", "_")
-        parser.add_argument(f"--export-{export}", dest=dest, type=str_to_bool, nargs="?", const=True)
+        parser.add_argument(
+            f"--export-{export}",
+            dest=dest,
+            type=str_to_bool,
+            nargs="?",
+            const=True,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Transcriber Pro — локальная профессиональная транскрибация.")
+    parser = argparse.ArgumentParser(
+        description="Numen Script — local-first professional audio transcription."
+    )
+
     sub = parser.add_subparsers(dest="command", required=True)
 
     transcribe = sub.add_parser("transcribe", help="Распознать один файл")
@@ -96,10 +125,41 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser("inspect", help="Показать FFprobe-информацию")
     inspect.add_argument("input_file")
 
-    benchmark = sub.add_parser("benchmark", help="Запустить WER/CER/RTF benchmark")
-    benchmark.add_argument("samples_dir")
-    benchmark.add_argument("--references", required=True)
-    benchmark.add_argument("--output", default="benchmarks/results/benchmark.csv")
+    benchmark = sub.add_parser(
+        "benchmark",
+        help="Запустить WER/CER/RTF benchmark для одного аудио/видео файла",
+    )
+    benchmark.add_argument(
+        "input_file",
+        help="Аудио/видео файл, который нужно протестировать.",
+    )
+    benchmark.add_argument(
+        "--reference",
+        default=None,
+        help="Эталонный transcript в .txt или .json. Если не указан, будет performance-only benchmark.",
+    )
+    benchmark.add_argument(
+        "--output",
+        default=None,
+        help="Куда сохранить benchmark JSON. Если не указано, отчёт сохранится рядом с manifest задачи.",
+    )
+    benchmark.add_argument(
+        "--profiles",
+        nargs="+",
+        choices=PROFILE_NAMES,
+        default=None,
+        help="Профили для сравнения. По умолчанию: draft balanced max_quality.",
+    )
+    benchmark.add_argument(
+        "--no-compare-prepared-audio",
+        action="store_true",
+        help="Не сравнивать smart_audio_prep on/off, использовать текущую настройку конфигурации.",
+    )
+    benchmark.add_argument(
+        "--no-compare-retry",
+        action="store_true",
+        help="Не сравнивать confidence_retry on/off, использовать текущую настройку конфигурации.",
+    )
     add_common_options(benchmark)
 
     server = sub.add_parser("server", help="Запустить FastAPI server")
@@ -109,6 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     clean = sub.add_parser("clean-cache", help="Очистить временную папку")
     clean.add_argument("--temp-dir", default=".temp")
+
     return parser
 
 
@@ -120,8 +181,94 @@ def _config_from_args(args: argparse.Namespace) -> AppConfig:
 
 def _print_saved(saved: dict[str, Path]) -> None:
     print("\nСохранено:")
+
     for kind, path in saved.items():
         print(f"  {kind}: {path}")
+
+
+def _format_metric(value: float | int | None, *, digits: int = 4) -> str:
+    if value is None:
+        return "n/a"
+
+    if isinstance(value, int):
+        return str(value)
+
+    return f"{value:.{digits}f}"
+
+
+def _print_benchmark_summary(report, output_path: Path | None) -> None:
+    print("\nBenchmark completed.")
+
+    if output_path is not None:
+        print(f"Report: {output_path}")
+
+    best_by_wer = report.best_by_wer()
+    best_by_rtf = report.best_by_rtf()
+
+    if best_by_wer is not None:
+        print(
+            "Best by WER: "
+            f"{best_by_wer.name} "
+            f"(WER={_format_metric(best_by_wer.wer)}, CER={_format_metric(best_by_wer.cer)})"
+        )
+
+    if best_by_rtf is not None:
+        print(
+            "Best by speed: "
+            f"{best_by_rtf.name} "
+            f"(RTF={_format_metric(best_by_rtf.rtf, digits=6)})"
+        )
+
+    print("\nCases:")
+
+    for case in report.cases:
+        print(
+            "  "
+            f"{case.name} | "
+            f"profile={case.profile} | "
+            f"model={case.model_size} | "
+            f"device={case.device} | "
+            f"compute={case.compute_type} | "
+            f"WER={_format_metric(case.wer)} | "
+            f"CER={_format_metric(case.cer)} | "
+            f"RTF={_format_metric(case.rtf, digits=6)} | "
+            f"quality={_format_metric(case.quality_score, digits=0)} | "
+            f"retry_gain={_format_metric(case.retry_improvement, digits=2)}"
+        )
+
+
+def _run_benchmark_command(args: argparse.Namespace) -> int:
+    config = _config_from_args(args)
+    logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
+
+    input_file = validate_input_file(args.input_file)
+    reference_path = Path(args.reference).expanduser().resolve() if args.reference else None
+    output_path = Path(args.output).expanduser().resolve() if args.output else None
+
+    profiles = tuple(args.profiles) if args.profiles else DEFAULT_BENCHMARK_PROFILES
+
+    matrix = BenchmarkMatrix(
+        profiles=profiles,
+        compare_prepared_audio=not args.no_compare_prepared_audio,
+        compare_retry=not args.no_compare_retry,
+    )
+
+    runner = BenchmarkRunner.from_reference_path(
+        config,
+        logger,
+        reference_path,
+    )
+
+    report = runner.run_matrix(input_file, matrix)
+
+    if output_path is not None:
+        saved_path = runner.save_report(report, output_path)
+    else:
+        saved_path = runner.save_next_to_manifest(input_file, report)
+
+    _print_benchmark_summary(report, saved_path)
+
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -130,30 +277,41 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "profiles":
         print("Доступные профили:")
+
         for profile in iter_profile_descriptions():
             print(f"- {profile.name}: {profile.description}")
+
         return 0
 
     if args.command == "inspect":
         path = validate_input_file(args.input_file)
+
         import json
 
         print(json.dumps(inspect_media(path), ensure_ascii=False, indent=2))
+
         return 0
 
     if args.command == "clean-cache":
         import shutil
 
         temp = Path(args.temp_dir)
+
         if temp.exists():
             shutil.rmtree(temp, ignore_errors=True)
+
         print(f"Очищено: {temp}")
+
         return 0
 
     if args.command == "server":
         config = _config_from_args(args)
         run_server(args.host, args.port, config)
+
         return 0
+
+    if args.command == "benchmark":
+        return _run_benchmark_command(args)
 
     config = _config_from_args(args)
     logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
@@ -162,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         input_file = validate_input_file(args.input_file)
         transcriber = LocalTranscriber(config, logger)
         result, saved = transcriber.transcribe_file(input_file)
+
         print("\nГотово.")
         print(f"Файл: {input_file.name if config.privacy_mode else input_file}")
         print(f"Профиль: {result.profile_name}")
@@ -169,29 +328,51 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Устройство: {result.device}")
         print(f"Сегментов: {len(result.segments)}")
         print(f"Язык: {result.detected_language}")
+
+        if result.pipeline_telemetry is not None:
+            telemetry = result.pipeline_telemetry
+            print(f"RTF: {telemetry.rtf:.6f}")
+            print(f"Processing time: {telemetry.processing_seconds:.2f}s")
+            print(f"ASR inference: {telemetry.asr_inference_seconds_total:.2f}s")
+
         _print_saved(saved)
+
         return 0
 
     if args.command == "batch":
         input_dir = Path(args.input_dir).expanduser().resolve()
+
         if not input_dir.exists() or not input_dir.is_dir():
             raise FileNotFoundError(f"Папка не найдена: {input_dir}")
+
         files = iter_media_files(input_dir, recursive=args.recursive)
+
         if not files:
             print("Медиафайлы не найдены.")
             return 0
+
         print(f"Найдено файлов: {len(files)}")
+
         for index, file in enumerate(files, start=1):
             print(f"\n[{index}/{len(files)}] {file.name}")
-            transcriber = LocalTranscriber(config, logger)
-            _result, saved = transcriber.transcribe_file(file)
-            _print_saved(saved)
-        return 0
 
-    if args.command == "benchmark":
-        output = run_benchmark(Path(args.samples_dir), Path(args.references), config, Path(args.output))
-        print(f"Benchmark сохранён: {output}")
+            transcriber = LocalTranscriber(config, logger)
+            result, saved = transcriber.transcribe_file(file)
+
+            print(f"Профиль: {result.profile_name}")
+            print(f"Модель: {result.model_size}")
+            print(f"Устройство: {result.device}")
+            print(f"Сегментов: {len(result.segments)}")
+
+            if result.pipeline_telemetry is not None:
+                telemetry = result.pipeline_telemetry
+                print(f"RTF: {telemetry.rtf:.6f}")
+                print(f"Processing time: {telemetry.processing_seconds:.2f}s")
+
+            _print_saved(saved)
+
         return 0
 
     parser.error("Unknown command")
+
     return 2

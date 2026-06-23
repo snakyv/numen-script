@@ -7,10 +7,21 @@ from app.ui.cli import main
 
 
 if __name__ == "__main__":
-    # Backward compatibility: python main.py file.mp4 -> transcribe file.mp4
+    # Backward compatibility:
+    # python main.py file.mp4 -> python main.py transcribe file.mp4
     if len(sys.argv) >= 2:
         first = sys.argv[1]
-        commands = {"transcribe", "batch", "profiles", "inspect", "benchmark", "server", "clean-cache"}
+        commands = {
+            "transcribe",
+            "batch",
+            "profiles",
+            "inspect",
+            "benchmark",
+            "server",
+            "clean-cache",
+        }
+
         if first not in commands and not first.startswith("-") and Path(first).exists():
             sys.argv.insert(1, "transcribe")
+
     raise SystemExit(main())

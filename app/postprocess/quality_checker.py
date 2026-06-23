@@ -264,6 +264,8 @@ def result_quality_summary(
 
     if retry_report is not None:
         summary["retry_report"] = retry_report
+        summary["retry_improvement"] = retry_report.get("retry_improvement")
+        summary["retry_replaced_segments"] = retry_report.get("replaced", 0)
 
     summary["review_recommendation"] = _review_recommendation(score, summary)
 

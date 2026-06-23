@@ -69,6 +69,14 @@ def _env_bool(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid boolean value for {name}: {value}")
 
 
+
+def _env_tuple(name: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
 def _env_optional_bool(name: str) -> bool | None:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -314,6 +322,13 @@ class AppConfig:
     confidence_retry_padding_seconds: float
     confidence_retry_min_improvement: int
     confidence_retry_beam_size: int | None
+    benchmark_enabled: bool
+    benchmark_reference_path: Path | None
+    benchmark_output_path: Path | None
+    benchmark_profiles: tuple[str, ...]
+    benchmark_compare_prepared_audio: bool
+    benchmark_compare_retry: bool
+    benchmark_runs_per_case: int
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -380,6 +395,13 @@ class AppConfig:
             confidence_retry_padding_seconds=_env_float("CONFIDENCE_RETRY_PADDING_SECONDS", 1.2),
             confidence_retry_min_improvement=_env_int("CONFIDENCE_RETRY_MIN_IMPROVEMENT", 2),
             confidence_retry_beam_size=_env_optional_int("CONFIDENCE_RETRY_BEAM_SIZE"),
+            benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
+            benchmark_reference_path=None if _env_optional_str("BENCHMARK_REFERENCE_PATH") is None else Path(str(_env_optional_str("BENCHMARK_REFERENCE_PATH"))),
+            benchmark_output_path=None if _env_optional_str("BENCHMARK_OUTPUT_PATH") is None else Path(str(_env_optional_str("BENCHMARK_OUTPUT_PATH"))),
+            benchmark_profiles=_env_tuple("BENCHMARK_PROFILES", ()),
+            benchmark_compare_prepared_audio=_env_bool("BENCHMARK_COMPARE_PREPARED_AUDIO", True),
+            benchmark_compare_retry=_env_bool("BENCHMARK_COMPARE_RETRY", True),
+            benchmark_runs_per_case=_env_int("BENCHMARK_RUNS_PER_CASE", 1),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> "AppConfig":
@@ -394,6 +416,18 @@ class AppConfig:
             updates["vocabulary_files"] = tuple(Path(p) for p in raw) if raw else ()
         if "correction_dict" in updates and updates["correction_dict"]:
             updates["correction_dict"] = Path(str(updates["correction_dict"]))
+        if "benchmark_reference_path" in updates and updates["benchmark_reference_path"]:
+            updates["benchmark_reference_path"] = Path(str(updates["benchmark_reference_path"]))
+        if "benchmark_output_path" in updates and updates["benchmark_output_path"]:
+            updates["benchmark_output_path"] = Path(str(updates["benchmark_output_path"]))
+        if "benchmark_profiles" in updates:
+            raw_profiles = updates["benchmark_profiles"]
+            if isinstance(raw_profiles, str):
+                updates["benchmark_profiles"] = tuple(item.strip() for item in raw_profiles.split(",") if item.strip())
+            elif raw_profiles:
+                updates["benchmark_profiles"] = tuple(str(item).strip() for item in raw_profiles if str(item).strip())
+            else:
+                updates["benchmark_profiles"] = ()
         if "output_dir" in updates and updates["output_dir"]:
             updates["output_dir"] = Path(str(updates["output_dir"]))
         if "log_dir" in updates and updates["log_dir"]:
@@ -439,3 +473,7 @@ class AppConfig:
             raise ValueError("CONFIDENCE_RETRY_MIN_IMPROVEMENT must be >= 0.")
         if self.confidence_retry_beam_size is not None and self.confidence_retry_beam_size < 1:
             raise ValueError("CONFIDENCE_RETRY_BEAM_SIZE must be >= 1.")
+        if self.benchmark_runs_per_case < 1:
+            raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
+        for profile_name in self.benchmark_profiles:
+            get_profile_definition(profile_name)
