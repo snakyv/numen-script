@@ -1,3 +1,4 @@
+import mimetypes
 import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,30 @@ def _safe_filename(filename: str) -> str:
     return raw
 
 
+def _safe_header_filename(filename: str) -> str:
+    return (
+        Path(filename).name
+        .replace("\\", "_")
+        .replace("/", "_")
+        .replace('"', "_")
+        .replace("\r", "_")
+        .replace("\n", "_")
+    )
+
+
+def _guess_media_type(path: Path) -> str:
+    media_type, _encoding = mimetypes.guess_type(path.name)
+    return media_type or "application/octet-stream"
+
+
+def _is_inside_directory(path: Path, directory: Path) -> bool:
+    try:
+        path.resolve().relative_to(directory.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def _job_public_payload(job: WebJob) -> dict[str, Any]:
     payload = job.to_dict()
 
@@ -59,6 +84,8 @@ def _job_public_payload(job: WebJob) -> dict[str, Any]:
         payload["segment_count"] = len(payload["result"].get("segments", []))
     else:
         payload["segment_count"] = 0
+
+    payload["media_url"] = f"/media/{job.id}"
 
     return payload
 
@@ -364,6 +391,34 @@ def register_web_routes(
 
         return FileResponse(path, filename=Path(path).name)
 
+    @app.get("/media/{job_id}", response_model=None)
+    def media_file(job_id: str):
+        job = store.get(job_id)
+
+        if job is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        path = Path(job.uploaded_path)
+
+        if not path.exists() or not path.is_file():
+            return JSONResponse({"error": "media file not found"}, status_code=404)
+
+        if not _is_inside_directory(path, upload_dir):
+            return JSONResponse({"error": "media file is outside upload directory"}, status_code=403)
+
+        media_type = _guess_media_type(path)
+        safe_name = _safe_header_filename(path.name)
+
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{safe_name}"',
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+
     @app.get("/api/jobs", response_model=None)
     def api_jobs():
         return {
@@ -400,6 +455,10 @@ def register_web_routes(
     @app.get("/api/jobs/{job_id}/download/{kind}", response_model=None)
     def api_download(job_id: str, kind: str):
         return download_file(job_id, kind)
+
+    @app.get("/api/jobs/{job_id}/media", response_model=None)
+    def api_media(job_id: str):
+        return media_file(job_id)
 
     @app.post("/api/transcribe", response_model=None)
     async def api_transcribe(file: UploadFile = File(...)):
@@ -443,6 +502,7 @@ def register_web_routes(
             "job_id": job_id,
             "status": "queued",
             "status_url": f"/api/jobs/{job_id}",
+            "media_url": f"/media/{job_id}",
         }
 
     @app.post("/v1/audio/transcriptions", response_model=None)

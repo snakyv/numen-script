@@ -7,17 +7,29 @@
 <section class="editor-toolbar panel">
   <div>
     <h2>{{ job.original_filename }}</h2>
-    <p>{{ result.segments|length }} segments · {{ result.detected_language }} · {{ result.profile_name }}</p>
+    <p>
+      {{ result.segments|length }} segments ·
+      {{ result.detected_language }} ·
+      {{ result.profile_name }}
+    </p>
   </div>
 
   <div class="actions">
-    <button class="button button-primary" id="downloadEdited">Download edited TXT</button>
-    <button class="button" id="copyEdited">Copy text</button>
-    <a class="button" href="/jobs/{{ job.id }}">Back to job</a>
+    <button class="button button-primary" id="downloadEdited" type="button">
+      Download edited TXT
+    </button>
+
+    <button class="button" id="copyEdited" type="button">
+      Copy text
+    </button>
+
+    <a class="button" href="/jobs/{{ job.id }}">
+      Back to job
+    </a>
   </div>
 </section>
 
-<section class="editor-grid">
+<section class="editor-studio" id="transcriptEditor">
   <aside class="panel editor-meta">
     <h3>Quality</h3>
 
@@ -36,30 +48,175 @@
       <h3>Summary</h3>
       <p>{{ result.summary.short_summary }}</p>
     {% endif %}
+
+    <div class="editor-help">
+      <h3>Shortcuts</h3>
+
+      <div class="shortcut-row">
+        <span>Play / Pause</span>
+        <strong>Ctrl / Cmd + Space</strong>
+      </div>
+
+      <div class="shortcut-row">
+        <span>Search</span>
+        <strong>Ctrl / Cmd + F</strong>
+      </div>
+
+      <div class="shortcut-row">
+        <span>Undo</span>
+        <strong>Ctrl / Cmd + Z</strong>
+      </div>
+
+      <div class="shortcut-row">
+        <span>Split segment</span>
+        <strong>Enter</strong>
+      </div>
+
+      <div class="shortcut-row">
+        <span>Merge with previous</span>
+        <strong>Backspace at start</strong>
+      </div>
+    </div>
   </aside>
 
-  <section class="segments" id="segments">
-    {% for segment in result.segments %}
-      <article class="segment-card" data-start="{{ segment.start }}">
-        <div class="segment-top">
-          <span class="time-chip">
-            {{ "%.2f"|format(segment.start) }}s → {{ "%.2f"|format(segment.end) }}s
-          </span>
+  <section class="editor-workspace">
+    <section class="audio-player-panel panel" aria-label="Transcript audio player">
+      <audio
+        id="transcriptAudio"
+        class="audio-element"
+        preload="metadata"
+        src="/media/{{ job.id }}">
+      </audio>
 
-          {% if segment.speaker %}
-            <span class="speaker-chip">{{ segment.speaker }}</span>
-          {% endif %}
+      <div class="audio-player-shell">
+        <button
+          class="player-toggle"
+          id="editorPlayButton"
+          type="button"
+          aria-label="Play or pause audio">
+          <span id="editorPlayIcon">▶</span>
+        </button>
 
-          {% if segment.quality_flags %}
-            <span class="flag-chip">{{ segment.quality_flags|join(', ') }}</span>
-          {% endif %}
+        <div class="player-body">
+          <div class="player-topline">
+            <div>
+              <span class="player-label">Source audio</span>
+              <strong>{{ job.original_filename }}</strong>
+            </div>
+
+            <div class="player-time">
+              <span id="editorCurrentTime">00:00</span>
+              <span> / </span>
+              <span id="editorDuration">00:00</span>
+            </div>
+          </div>
+
+          <div
+            class="player-progress"
+            id="editorProgressTrack"
+            role="slider"
+            aria-label="Audio progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            tabindex="0">
+            <div class="player-progress-fill" id="editorProgressFill"></div>
+            <div class="player-progress-handle" id="editorProgressHandle"></div>
+          </div>
+
+          <div class="waveform-placeholder" id="waveformMount">
+            <span>Waveform-ready timeline</span>
+          </div>
+
+          <p class="player-status" id="editorPlayerStatus">
+            Click a segment to jump to its timestamp.
+          </p>
         </div>
+      </div>
+    </section>
 
-        <textarea>{{ segment.text }}</textarea>
-      </article>
-    {% endfor %}
+    <section class="panel editor-control-panel">
+      <div class="editor-search-wrap">
+        <label for="transcriptSearch">Search transcript</label>
+
+        <div class="editor-search-box">
+          <input
+            id="transcriptSearch"
+            type="search"
+            placeholder="Find words, phrases, names..."
+            autocomplete="off">
+
+          <span id="searchCounter">0 matches</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="segments" id="segments">
+      {% for segment in result.segments %}
+        <article
+          class="segment-card transcript-segment"
+          data-segment-index="{{ loop.index0 }}"
+          data-start="{{ segment.start }}"
+          data-end="{{ segment.end }}"
+          data-speaker="{{ segment.speaker or 'Speaker' }}"
+          data-original-speaker="{{ segment.speaker or 'Speaker' }}">
+
+          <div class="segment-top">
+            <button
+              class="time-chip"
+              type="button"
+              data-role="seek"
+              title="Jump to this timestamp">
+              {{ "%.2f"|format(segment.start) }}s → {{ "%.2f"|format(segment.end) }}s
+            </button>
+
+            <button
+              class="speaker-chip"
+              type="button"
+              data-role="speaker"
+              title="Rename speaker">
+              {{ segment.speaker or 'Speaker' }}
+            </button>
+
+            {% if segment.quality_flags %}
+              <span class="flag-chip">{{ segment.quality_flags|join(', ') }}</span>
+            {% endif %}
+          </div>
+
+          <div
+            class="segment-text"
+            data-role="segment-text"
+            contenteditable="true"
+            spellcheck="true">{{ segment.text }}</div>
+        </article>
+      {% endfor %}
+    </section>
   </section>
 </section>
+
+<div class="speaker-popover hidden" id="speakerPopover" aria-hidden="true">
+  <label for="speakerNameInput">Speaker name</label>
+
+  <input
+    id="speakerNameInput"
+    type="text"
+    placeholder="Speaker name"
+    autocomplete="off">
+
+  <div class="speaker-popover-actions">
+    <button class="button button-primary" id="saveSpeakerName" type="button">
+      Save
+    </button>
+
+    <button class="button" id="applySpeakerNameAll" type="button">
+      Apply to all
+    </button>
+
+    <button class="button" id="cancelSpeakerName" type="button">
+      Cancel
+    </button>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
