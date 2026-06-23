@@ -5,7 +5,22 @@
 
 {% block content %}
 {% set quality_summary = result.settings.quality_summary or {} %}
-{% set audio_quality = result.audio_quality %}
+{% set audio_quality = result.audio_quality or {} %}
+{% set audio_prep = result.audio_preparation or result.settings.audio_preparation or {} %}
+{% set retry_report = result.settings.retry_report or quality_summary.retry_report or {} %}
+{% set review_priority_segments = quality_summary.review_priority_segments or [] %}
+{% set browser_preview_ready = audio_prep.browser_media_path is defined and audio_prep.browser_media_path %}
+{% set prepared_audio_ready = audio_prep.prepared_audio_path is defined and audio_prep.prepared_audio_path %}
+{% set speech_ratio = quality_summary.speech_ratio|default(audio_quality.speech_ratio|default(none)) %}
+{% set silence_ratio = quality_summary.silence_ratio|default(audio_quality.silence_ratio|default(none)) %}
+
+{% if retry_report.enabled and retry_report.attempted|default(0) > 0 %}
+  {% set retry_status = "Completed" %}
+{% elif retry_report.enabled %}
+  {% set retry_status = "Skipped" %}
+{% else %}
+  {% set retry_status = "Off" %}
+{% endif %}
 
 <section class="editor-toolbar panel">
   <div>
@@ -18,6 +33,10 @@
   </div>
 
   <div class="actions">
+    <button class="button button-primary btn-next-issue" id="nextIssueButton" type="button">
+      Next Issue
+    </button>
+
     <button class="button button-primary" id="downloadEdited" type="button">
       Download edited TXT
     </button>
@@ -37,7 +56,7 @@
     <section class="quality-overview" data-risk="{{ quality_summary.risk_level|default('unknown') }}">
       <span class="quality-label">Quality score</span>
 
-      <div class="quality-score-ring">
+      <div class="quality-score-ring" data-quality-score="{{ quality_summary.score|default(0) }}">
         <strong id="editorQualityScore">{{ quality_summary.score|default("—") }}</strong>
         <small>/ 100</small>
       </div>
@@ -47,49 +66,153 @@
       </p>
     </section>
 
+    <section class="analysis-dashboard">
+      <article class="audio-prep-card">
+        <span class="insight-kicker">Smart Audio Prep</span>
+
+        <strong>
+          {% if audio_prep.enabled %}
+            Enabled
+          {% else %}
+            Disabled
+          {% endif %}
+        </strong>
+
+        <p>
+          {% if audio_prep.error %}
+            Preparation fallback used: {{ audio_prep.error }}
+          {% elif audio_prep.used_for_transcription %}
+            Prepared audio was used for transcription.
+          {% else %}
+            Original media was used for transcription.
+          {% endif %}
+        </p>
+
+        <div class="insight-pills">
+          <span class="insight-pill {% if prepared_audio_ready %}is-ready{% else %}is-muted{% endif %}">
+            prepared wav {% if prepared_audio_ready %}ready{% else %}missing{% endif %}
+          </span>
+
+          <span class="insight-pill {% if browser_preview_ready %}is-ready{% else %}is-muted{% endif %}">
+            browser preview {% if browser_preview_ready %}ready{% else %}fallback{% endif %}
+          </span>
+
+          {% if audio_prep.preview_format %}
+            <span class="insight-pill is-gold">{{ audio_prep.preview_format }}</span>
+          {% endif %}
+        </div>
+      </article>
+
+      <article class="retry-report-card">
+        <span class="insight-kicker">Confidence Retry</span>
+        <strong>{{ retry_status }}</strong>
+
+        <p>
+          {{ retry_report.replaced|default(0) }} improved ·
+          {{ retry_report.attempted|default(0) }} attempted ·
+          {{ retry_report.skipped|default(0) }} skipped
+        </p>
+
+        <div class="insight-pills">
+          <span class="insight-pill {% if retry_report.replaced|default(0) > 0 %}is-ready{% else %}is-muted{% endif %}">
+            retry-improved
+          </span>
+
+          <span class="insight-pill {% if quality_summary.possible_hallucinations|default(0) > 0 %}is-danger{% else %}is-muted{% endif %}">
+            hallucination risk {{ quality_summary.possible_hallucinations|default(0) }}
+          </span>
+        </div>
+      </article>
+    </section>
+
     <section class="quality-list">
       <h3>Quality report</h3>
+
+      <div class="metric-grid">
+        <div class="metric-card">
+          <span>Audio risk</span>
+          <strong>{{ quality_summary.audio_risk_level|default(audio_quality.risk_level|default("unknown")) }}</strong>
+        </div>
+
+        <div class="metric-card">
+          <span>For review</span>
+          <strong>{{ quality_summary.flagged_segments|default(0) }}</strong>
+        </div>
+
+        <div class="metric-card">
+          <span>Low confidence</span>
+          <strong>{{ quality_summary.low_confidence_segments|default(0) }}</strong>
+        </div>
+
+        <div class="metric-card">
+          <span>Possible hallucinations</span>
+          <strong>{{ quality_summary.possible_hallucinations|default(0) }}</strong>
+        </div>
+      </div>
 
       <div class="meta-row">
         <span>Total segments</span>
         <strong>{{ quality_summary.total_segments|default(result.segments|length) }}</strong>
       </div>
 
-      <div class="meta-row">
-        <span>Flagged segments</span>
-        <strong>{{ quality_summary.flagged_segments|default(0) }}</strong>
-      </div>
-
-      <div class="meta-row">
-        <span>Low confidence</span>
-        <strong>{{ quality_summary.low_confidence_segments|default(0) }}</strong>
-      </div>
-
-      <div class="meta-row">
-        <span>Possible hallucinations</span>
-        <strong>{{ quality_summary.possible_hallucinations|default(0) }}</strong>
-      </div>
-
-      {% if audio_quality %}
+      {% if speech_ratio is not none %}
         <div class="meta-row">
-          <span>Audio risk</span>
-          <strong>{{ audio_quality.risk_level }}</strong>
+          <span>Speech ratio</span>
+          <strong>{{ (speech_ratio * 100)|round(1) }}%</strong>
         </div>
-
-        {% if audio_quality.speech_seconds is not none %}
-          <div class="meta-row">
-            <span>Speech</span>
-            <strong>{{ audio_quality.speech_seconds|round(1) }}s</strong>
-          </div>
-        {% endif %}
-
-        {% if audio_quality.silence_seconds is not none %}
-          <div class="meta-row">
-            <span>Silence</span>
-            <strong>{{ audio_quality.silence_seconds|round(1) }}s</strong>
-          </div>
-        {% endif %}
       {% endif %}
+
+      {% if silence_ratio is not none %}
+        <div class="meta-row">
+          <span>Silence ratio</span>
+          <strong>{{ (silence_ratio * 100)|round(1) }}%</strong>
+        </div>
+      {% endif %}
+
+      {% if audio_quality.speech_seconds is defined and audio_quality.speech_seconds is not none %}
+        <div class="meta-row">
+          <span>Speech</span>
+          <strong>{{ audio_quality.speech_seconds|round(1) }}s</strong>
+        </div>
+      {% endif %}
+
+      {% if audio_quality.silence_seconds is defined and audio_quality.silence_seconds is not none %}
+        <div class="meta-row">
+          <span>Silence</span>
+          <strong>{{ audio_quality.silence_seconds|round(1) }}s</strong>
+        </div>
+      {% endif %}
+    </section>
+
+    <section class="segment-review-panel">
+      <div class="speaker-panel-header">
+        <h3>Review focus</h3>
+        <button class="speaker-filter-reset is-active" id="reviewFilterReset" type="button">
+          All
+        </button>
+      </div>
+
+      <div class="segment-review-filters" id="reviewFilterList">
+        <button class="review-filter-button is-active" type="button" data-review-filter="all">
+          <span>All</span>
+          <strong>{{ result.segments|length }}</strong>
+        </button>
+
+        <button class="review-filter-button" type="button" data-review-filter="warning">
+          <span>Warning</span>
+          <strong>{{ quality_summary.low_confidence_segments|default(0) }}</strong>
+        </button>
+
+        <button class="review-filter-button" type="button" data-review-filter="danger">
+          <span>Danger</span>
+          <strong>{{ quality_summary.possible_hallucinations|default(0) }}</strong>
+        </button>
+
+        <button class="review-filter-button" type="button" data-review-filter="retry-improved">
+          <span>Retry-Improved</span>
+          <strong>{{ retry_report.replaced|default(0) }}</strong>
+        </button>
+      </div>
     </section>
 
     <section class="speaker-panel">
@@ -104,6 +227,23 @@
         <p class="muted">Speaker filters will be generated automatically.</p>
       </div>
     </section>
+
+    {% if review_priority_segments %}
+      <section class="priority-list">
+        <h3>Review priority</h3>
+
+        {% for item in review_priority_segments[:5] %}
+          <button
+            class="priority-jump"
+            type="button"
+            data-priority-segment-id="{{ item.id }}"
+            data-priority-start="{{ item.start }}">
+            <span>{{ "%.2f"|format(item.start) }}s</span>
+            <strong>{{ item.flags|join(", ") }}</strong>
+          </button>
+        {% endfor %}
+      </section>
+    {% endif %}
 
     <section class="quality-legend">
       <h3>Review legend</h3>
@@ -124,6 +264,12 @@
         <span class="legend-dot quality-danger-dot"></span>
         <strong>Danger</strong>
         <small>Possible hallucination</small>
+      </div>
+
+      <div class="legend-row">
+        <span class="legend-dot retry-improved-dot"></span>
+        <strong>Retry-improved</strong>
+        <small>Backend improved this area</small>
       </div>
     </section>
 
@@ -163,6 +309,8 @@
         id="transcriptAudio"
         class="audio-element"
         preload="metadata"
+        data-primary-src="{{ job.media_url|default('/media/' ~ job.id) }}"
+        data-fallback-src="/media/{{ job.id }}"
         src="{{ job.media_url|default('/media/' ~ job.id) }}">
       </audio>
 
@@ -179,7 +327,15 @@
           <div class="player-topline">
             <div>
               <span class="player-label">Source audio</span>
-              <strong>{{ job.original_filename }}</strong>
+              <strong>
+                {% if browser_preview_ready %}
+                  browser_preview.mp3
+                {% elif prepared_audio_ready %}
+                  prepared_audio.wav
+                {% else %}
+                  {{ job.original_filename }}
+                {% endif %}
+              </strong>
             </div>
 
             <div class="player-time">
@@ -244,15 +400,18 @@
     <section class="segments" id="segments">
       {% for segment in result.segments %}
         {% set flags = segment.quality_flags or [] %}
+        {% set ns = namespace(is_danger=false, is_warning=false) %}
         {% set danger_flags = ["possible_no_speech_hallucination", "high_compression_ratio", "too_much_text_for_duration", "repetition_risk"] %}
-        {% set is_danger = false %}
+
         {% for flag in flags %}
           {% if flag in danger_flags %}
-            {% set is_danger = true %}
+            {% set ns.is_danger = true %}
+          {% else %}
+            {% set ns.is_warning = true %}
           {% endif %}
         {% endfor %}
 
-        {% if is_danger %}
+        {% if ns.is_danger %}
           {% set quality_level = "danger" %}
         {% elif flags %}
           {% set quality_level = "warning" %}
@@ -263,11 +422,14 @@
         <article
           class="segment-card transcript-segment quality-{{ quality_level }}"
           data-segment-index="{{ loop.index0 }}"
+          data-segment-id="{{ segment.id }}"
           data-start="{{ segment.start }}"
           data-end="{{ segment.end }}"
           data-speaker="{{ segment.speaker or 'SPEAKER_UNKNOWN' }}"
           data-original-speaker="{{ segment.speaker or 'SPEAKER_UNKNOWN' }}"
           data-quality="{{ quality_level }}"
+          data-review-priority="{{ quality_level }}"
+          data-retry-state=""
           data-quality-flags="{{ flags|join(',') }}"
           data-avg-logprob="{{ segment.avg_logprob if segment.avg_logprob is not none else '' }}"
           data-no-speech-prob="{{ segment.no_speech_prob if segment.no_speech_prob is not none else '' }}"
@@ -290,8 +452,12 @@
               {{ segment.speaker or 'SPEAKER_UNKNOWN' }}
             </button>
 
-            <span class="quality-chip quality-chip-{{ quality_level }}">
+            <span class="priority-badge priority-badge--{{ quality_level }}">
               {{ quality_level }}
+            </span>
+
+            <span class="priority-badge priority-badge--retry hidden" data-role="retry-badge">
+              retry-improved
             </span>
 
             {% if flags %}
@@ -309,6 +475,17 @@
     </section>
   </section>
 </section>
+
+<script id="editorAnalysisData" type="text/plain">
+{{ {
+  "quality_summary": quality_summary,
+  "audio_quality": audio_quality,
+  "audio_preparation": audio_prep,
+  "retry_report": retry_report,
+  "review_priority_segments": review_priority_segments,
+  "media_url": job.media_url|default('/media/' ~ job.id)
+}|tojson }}
+</script>
 
 <div class="speaker-popover hidden" id="speakerPopover" aria-hidden="true">
   <label for="speakerNameInput">Speaker name</label>

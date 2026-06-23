@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.core.models import AudioPreparationReport
+from app.media.decoder import remove_file_silent
+from app.media.probe import run_command
+
+
+PREVIEW_MP3_BITRATE = "128k"
+
+
+def _filter_chain(*, audio_enhance: bool, normalize_audio: bool, remove_silence: bool) -> list[str]:
+    """
+    Builds a conservative FFmpeg filter chain.
+
+    Important: by default we do not remove silence, because removing silence changes
+    the timeline and breaks transcript/audio synchronization. The remove_silence flag
+    is still supported explicitly, but should be used only when the user accepts that
+    timestamps may no longer match the original media exactly.
+    """
+    filters: list[str] = []
+
+    if audio_enhance:
+        filters.extend([
+            "highpass=f=80",
+            "lowpass=f=7800",
+            "loudnorm=I=-16:TP=-1.5:LRA=11",
+        ])
+    elif normalize_audio:
+        filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+
+    if remove_silence:
+        filters.append("silenceremove=start_periods=1:start_duration=0.4:start_threshold=-45dB")
+
+    return filters
+
+
+def _run_ffmpeg_to_wav(
+    input_path: Path,
+    output_path: Path,
+    *,
+    sample_rate: int,
+    filters: list[str],
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+    ]
+
+    if filters:
+        command.extend(["-af", ",".join(filters)])
+
+    command.extend(["-c:a", "pcm_s16le", "-y", str(output_path)])
+
+    run_command(command)
+
+
+def _run_ffmpeg_to_mp3(input_path: Path, output_path: Path) -> bool:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    remove_file_silent(output_path)
+
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-codec:a",
+        "libmp3lame",
+        "-b:a",
+        PREVIEW_MP3_BITRATE,
+        "-y",
+        str(output_path),
+    ]
+
+    try:
+        run_command(command)
+        return output_path.exists() and output_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
+def prepare_audio_for_transcription(
+    input_path: Path,
+    media_dir: Path,
+    *,
+    sample_rate: int,
+    enabled: bool = True,
+    audio_enhance: bool = False,
+    normalize_audio: bool = True,
+    remove_silence: bool = False,
+    create_browser_preview: bool = True,
+) -> AudioPreparationReport:
+    """
+    Creates stable audio artifacts for ASR and the web editor.
+
+    Output:
+    - prepared_audio.wav: mono PCM WAV, stable sample rate, optional filters.
+    - browser_preview.mp3: lightweight browser-friendly media for waveform/player.
+
+    The transcription should use prepared_audio.wav. The editor should prefer
+    browser_preview.mp3 and fall back to prepared_audio.wav.
+    """
+    media_dir.mkdir(parents=True, exist_ok=True)
+
+    report = AudioPreparationReport(
+        enabled=enabled,
+        source_path=str(input_path),
+        sample_rate=sample_rate,
+        channels=1,
+    )
+
+    if not enabled:
+        report.used_for_transcription = False
+        report.browser_media_path = str(input_path)
+        return report
+
+    prepared_wav = media_dir / "prepared_audio.wav"
+    browser_mp3 = media_dir / "browser_preview.mp3"
+
+    filters = _filter_chain(
+        audio_enhance=audio_enhance,
+        normalize_audio=normalize_audio,
+        remove_silence=remove_silence,
+    )
+
+    report.filters = filters
+
+    try:
+        _run_ffmpeg_to_wav(
+            input_path,
+            prepared_wav,
+            sample_rate=sample_rate,
+            filters=filters,
+        )
+
+        report.prepared_audio_path = str(prepared_wav)
+        report.used_for_transcription = True
+
+        if create_browser_preview and _run_ffmpeg_to_mp3(prepared_wav, browser_mp3):
+            report.browser_media_path = str(browser_mp3)
+            report.preview_format = "mp3"
+        else:
+            report.browser_media_path = str(prepared_wav)
+            report.preview_format = "wav"
+
+    except Exception as exc:
+        # Fail-safe: do not block transcription if preparation fails.
+        report.error = str(exc)
+        report.used_for_transcription = False
+        report.prepared_audio_path = None
+        report.browser_media_path = str(input_path)
+        report.preview_format = input_path.suffix.lower().lstrip(".") or None
+
+    return report

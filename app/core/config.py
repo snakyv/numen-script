@@ -307,6 +307,13 @@ class AppConfig:
     action_items: bool
     keywords: bool
     hf_token: str | None
+    smart_audio_prep: bool
+    create_browser_preview: bool
+    confidence_retry: bool
+    confidence_retry_max_segments: int
+    confidence_retry_padding_seconds: float
+    confidence_retry_min_improvement: int
+    confidence_retry_beam_size: int | None
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -366,6 +373,13 @@ class AppConfig:
             action_items=False,
             keywords=False,
             hf_token=_env_optional_str("HF_TOKEN"),
+            smart_audio_prep=_env_bool("SMART_AUDIO_PREP", True),
+            create_browser_preview=_env_bool("CREATE_BROWSER_PREVIEW", True),
+            confidence_retry=_env_bool("CONFIDENCE_RETRY", False),
+            confidence_retry_max_segments=_env_int("CONFIDENCE_RETRY_MAX_SEGMENTS", 8),
+            confidence_retry_padding_seconds=_env_float("CONFIDENCE_RETRY_PADDING_SECONDS", 1.2),
+            confidence_retry_min_improvement=_env_int("CONFIDENCE_RETRY_MIN_IMPROVEMENT", 2),
+            confidence_retry_beam_size=_env_optional_int("CONFIDENCE_RETRY_BEAM_SIZE"),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> "AppConfig":
@@ -417,3 +431,11 @@ class AppConfig:
             raise ValueError("VAD_THRESHOLD must be in range (0, 1).")
         if not self.language:
             raise ValueError("LANGUAGE must not be empty. Use auto, ru, uk, en, etc.")
+        if self.confidence_retry_max_segments < 0:
+            raise ValueError("CONFIDENCE_RETRY_MAX_SEGMENTS must be >= 0.")
+        if self.confidence_retry_padding_seconds < 0:
+            raise ValueError("CONFIDENCE_RETRY_PADDING_SECONDS must be >= 0.")
+        if self.confidence_retry_min_improvement < 0:
+            raise ValueError("CONFIDENCE_RETRY_MIN_IMPROVEMENT must be >= 0.")
+        if self.confidence_retry_beam_size is not None and self.confidence_retry_beam_size < 1:
+            raise ValueError("CONFIDENCE_RETRY_BEAM_SIZE must be >= 1.")

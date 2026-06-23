@@ -398,13 +398,32 @@ def register_web_routes(
         if job is None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
-        path = Path(job.uploaded_path)
+        candidate_paths: list[Path] = []
 
-        if not path.exists() or not path.is_file():
+        if job.result:
+            browser_media = job.result.get("browser_media_path")
+            prepared_audio = job.result.get("prepared_audio_path")
+
+            if browser_media:
+                candidate_paths.append(Path(browser_media))
+            if prepared_audio:
+                candidate_paths.append(Path(prepared_audio))
+
+        if job.files.get("browser_media"):
+            candidate_paths.append(Path(job.files["browser_media"]))
+        if job.files.get("prepared_audio"):
+            candidate_paths.append(Path(job.files["prepared_audio"]))
+
+        candidate_paths.append(Path(job.uploaded_path))
+
+        path = next((item for item in candidate_paths if item.exists() and item.is_file()), None)
+
+        if path is None:
             return JSONResponse({"error": "media file not found"}, status_code=404)
 
-        if not _is_inside_directory(path, upload_dir):
-            return JSONResponse({"error": "media file is outside upload directory"}, status_code=403)
+        allowed_roots = [upload_dir, base_config.output_dir, base_config.temp_dir]
+        if not any(_is_inside_directory(path, root) for root in allowed_roots):
+            return JSONResponse({"error": "media file is outside allowed directories"}, status_code=403)
 
         media_type = _guess_media_type(path)
         safe_name = _safe_header_filename(path.name)

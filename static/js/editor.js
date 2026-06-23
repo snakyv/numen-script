@@ -3,14 +3,13 @@
 /**
  * Numen Script Transcript Editor
  *
- * Core modules:
- * - AudioPlayer: playback, progress, seeking.
- * - WaveformRenderer: local Web Audio API waveform, click-to-seek, active segment overlay.
- * - HistoryManager: undo/redo snapshots.
- * - SpeakerManager: speaker rename + apply-to-all.
- * - SpeakerFilter: speaker filtering and speaker colors.
- * - QualityManager: confidence/quality UI state.
- * - TranscriptEditor: orchestration, editing, search, shortcuts, export.
+ * The editor is intentionally split into small classes:
+ * - AudioPlayer manages playback and media fallback.
+ * - WaveformRenderer draws a local Web Audio waveform and keeps the playhead in sync.
+ * - SpeakerManager handles inline speaker renaming.
+ * - SpeakerFilter and ReviewFilter apply progressive-disclosure filters without page reloads.
+ * - IssueNavigator jumps through review-priority segments.
+ * - TranscriptEditor orchestrates editing, history, search, export, and synchronization.
  */
 
 class TimeFormatter {
@@ -48,6 +47,22 @@ class TextUtils {
 
   static escapeRegExp(value) {
     return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+}
+
+class EditorAnalysisData {
+  static read() {
+    const node = document.getElementById("editorAnalysisData");
+
+    if (!node) {
+      return {};
+    }
+
+    try {
+      return JSON.parse(node.textContent || "{}");
+    } catch (_error) {
+      return {};
+    }
   }
 }
 
@@ -190,7 +205,7 @@ class AudioPlayer {
 
     this.timeUpdateCallbacks = [];
     this.metadataCallbacks = [];
-    this.ready = false;
+    this.sourceFallbackUsed = false;
 
     this.bindEvents();
   }
@@ -205,12 +220,13 @@ class AudioPlayer {
     });
 
     this.audio.addEventListener("loadedmetadata", () => {
-      this.ready = true;
       this.updateUi();
       this.emitMetadata();
 
       if (this.statusLabel) {
-        this.statusLabel.textContent = "Audio loaded. Click any segment or waveform point to navigate.";
+        this.statusLabel.textContent = this.sourceFallbackUsed
+          ? "Fallback audio loaded. Click any segment or waveform point to navigate."
+          : "Audio loaded. Click any segment or waveform point to navigate.";
       }
     });
 
@@ -232,8 +248,7 @@ class AudioPlayer {
     });
 
     this.audio.addEventListener("error", () => {
-      this.ready = false;
-      this.disablePlayer("Audio source is unavailable or browser cannot play this format.");
+      this.tryFallbackSource();
     });
 
     this.progressTrack?.addEventListener("click", (event) => {
@@ -273,6 +288,29 @@ class AudioPlayer {
     this.metadataCallbacks.forEach((callback) => {
       callback(this.getDuration());
     });
+  }
+
+  tryFallbackSource() {
+    if (!this.audio) {
+      return;
+    }
+
+    const fallback = this.audio.dataset.fallbackSrc || "";
+    const current = this.audio.currentSrc || this.audio.src || "";
+
+    if (fallback && !this.sourceFallbackUsed && current !== fallback) {
+      this.sourceFallbackUsed = true;
+      this.audio.src = fallback;
+      this.audio.load();
+
+      if (this.statusLabel) {
+        this.statusLabel.textContent = "Preview audio failed. Trying fallback media source...";
+      }
+
+      return;
+    }
+
+    this.disablePlayer("Audio source is unavailable or browser cannot play this format.");
   }
 
   async toggle() {
@@ -404,7 +442,6 @@ class WaveformRenderer {
     this.peaks = [];
     this.duration = 0;
     this.ready = false;
-    this.resizeObserver = null;
 
     this.bindEvents();
   }
@@ -500,10 +537,7 @@ class WaveformRenderer {
         }
       }
 
-      peaks.push({
-        min,
-        max,
-      });
+      peaks.push({ min, max });
     }
 
     return peaks;
@@ -538,7 +572,6 @@ class WaveformRenderer {
     const center = height / 2;
 
     this.ctx.clearRect(0, 0, width, height);
-
     this.drawSegments(width, height);
 
     const barWidth = Math.max(1, width / this.peaks.length);
@@ -574,11 +607,14 @@ class WaveformRenderer {
       const start = Number(segment.dataset.start || "0");
       const end = Number(segment.dataset.end || start);
       const quality = segment.dataset.quality || "normal";
+      const retryState = segment.dataset.retryState || "";
 
       const x = (start / duration) * width;
       const w = Math.max(1, ((end - start) / duration) * width);
 
-      if (quality === "danger") {
+      if (retryState === "improved") {
+        this.ctx.fillStyle = "rgba(111, 140, 95, 0.18)";
+      } else if (quality === "danger") {
         this.ctx.fillStyle = "rgba(182, 93, 76, 0.12)";
       } else if (quality === "warning") {
         this.ctx.fillStyle = "rgba(184, 138, 45, 0.13)";
@@ -686,17 +722,9 @@ class SpeakerManager {
   }
 
   bindEvents() {
-    this.saveButton?.addEventListener("click", () => {
-      this.save(false);
-    });
-
-    this.applyAllButton?.addEventListener("click", () => {
-      this.save(true);
-    });
-
-    this.cancelButton?.addEventListener("click", () => {
-      this.close();
-    });
+    this.saveButton?.addEventListener("click", () => this.save(false));
+    this.applyAllButton?.addEventListener("click", () => this.save(true));
+    this.cancelButton?.addEventListener("click", () => this.close());
 
     this.input?.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
@@ -847,7 +875,7 @@ class SpeakerFilter {
       })
       .join("");
 
-    this.applyFilter();
+    this.editor.applyFilters();
   }
 
   applySpeakerColors() {
@@ -877,16 +905,214 @@ class SpeakerFilter {
       button.classList.toggle("is-active", button.dataset.speakerFilter === this.activeSpeaker);
     });
 
-    this.applyFilter();
+    this.editor.applyFilters();
+  }
+}
+
+class ReviewFilter {
+  constructor(editor) {
+    this.editor = editor;
+    this.activeFilter = "all";
+    this.container = document.getElementById("reviewFilterList");
+    this.resetButton = document.getElementById("reviewFilterReset");
+
+    this.bindEvents();
   }
 
-  applyFilter() {
-    this.editor.getSegments().forEach((segment) => {
-      const speaker = segment.dataset.speaker || "SPEAKER_UNKNOWN";
-      const isVisible = this.activeSpeaker === "all" || speaker === this.activeSpeaker;
-
-      segment.classList.toggle("segment-hidden", !isVisible);
+  bindEvents() {
+    this.resetButton?.addEventListener("click", () => {
+      this.setActiveFilter("all");
     });
+
+    this.container?.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-review-filter]");
+
+      if (!button) {
+        return;
+      }
+
+      this.setActiveFilter(button.dataset.reviewFilter || "all");
+    });
+  }
+
+  setActiveFilter(filterName) {
+    this.activeFilter = filterName || "all";
+
+    this.resetButton?.classList.toggle("is-active", this.activeFilter === "all");
+
+    this.container?.querySelectorAll("[data-review-filter]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.reviewFilter === this.activeFilter);
+    });
+
+    this.editor.applyFilters();
+  }
+
+  matches(segment) {
+    if (this.activeFilter === "all") {
+      return true;
+    }
+
+    if (this.activeFilter === "retry-improved") {
+      return segment.dataset.retryState === "improved";
+    }
+
+    return segment.dataset.quality === this.activeFilter;
+  }
+}
+
+class IssueNavigator {
+  constructor(editor) {
+    this.editor = editor;
+    this.button = document.getElementById("nextIssueButton");
+    this.index = -1;
+
+    this.bindEvents();
+    this.updateButtonState();
+  }
+
+  bindEvents() {
+    this.button?.addEventListener("click", () => {
+      this.goToNextIssue();
+    });
+
+    document.querySelectorAll("[data-priority-segment-id], [data-priority-start]").forEach((button) => {
+      button.addEventListener("click", () => {
+        this.goToSegmentByPriorityButton(button);
+      });
+    });
+  }
+
+  getIssueSegments() {
+    const visible = this.editor
+      .getSegments()
+      .filter((segment) => !segment.classList.contains("segment-hidden"));
+
+    const issues = visible.filter((segment) => this.isIssue(segment));
+
+    if (issues.length > 0) {
+      return issues;
+    }
+
+    return this.editor.getSegments().filter((segment) => this.isIssue(segment));
+  }
+
+  isIssue(segment) {
+    return (
+      segment.dataset.quality === "warning" ||
+      segment.dataset.quality === "danger" ||
+      segment.dataset.retryState === "improved"
+    );
+  }
+
+  goToNextIssue() {
+    const issues = this.getIssueSegments();
+
+    if (issues.length === 0) {
+      this.flashButton("No issues");
+      return;
+    }
+
+    this.index = (this.index + 1) % issues.length;
+    this.editor.focusSegment(issues[this.index], { seek: true, scroll: true });
+  }
+
+  goToSegmentByPriorityButton(button) {
+    const id = button.dataset.prioritySegmentId;
+    const start = Number(button.dataset.priorityStart || "NaN");
+
+    let target = null;
+
+    if (id) {
+      target = this.editor.getSegments().find((segment) => segment.dataset.segmentId === id);
+    }
+
+    if (!target && Number.isFinite(start)) {
+      target = this.editor
+        .getSegments()
+        .find((segment) => Math.abs(Number(segment.dataset.start || 0) - start) < 0.35);
+    }
+
+    if (target) {
+      this.editor.focusSegment(target, { seek: true, scroll: true });
+    }
+  }
+
+  updateButtonState() {
+    if (!this.button) {
+      return;
+    }
+
+    const count = this.getIssueSegments().length;
+
+    this.button.disabled = count === 0;
+    this.button.dataset.issueCount = String(count);
+
+    if (count > 0) {
+      this.button.textContent = `Next Issue (${count})`;
+    } else {
+      this.button.textContent = "Next Issue";
+    }
+  }
+
+  flashButton(label) {
+    if (!this.button) {
+      return;
+    }
+
+    const original = this.button.textContent;
+
+    this.button.textContent = label;
+
+    window.setTimeout(() => {
+      this.button.textContent = original;
+    }, 1100);
+  }
+}
+
+class RetryHighlighter {
+  constructor(editor, analysisData) {
+    this.editor = editor;
+    this.analysisData = analysisData || {};
+  }
+
+  apply() {
+    const retryReport =
+      this.analysisData.retry_report ||
+      this.analysisData.quality_summary?.retry_report ||
+      {};
+
+    const items = Array.isArray(retryReport.items) ? retryReport.items : [];
+
+    items
+      .filter((item) => item && item.replaced)
+      .forEach((item) => {
+        const start = Number(item.start);
+        const end = Number(item.end);
+
+        this.editor.getSegments().forEach((segment) => {
+          const segStart = Number(segment.dataset.start || "0");
+          const segEnd = Number(segment.dataset.end || segStart);
+
+          if (this.overlaps(segStart, segEnd, start, end)) {
+            segment.dataset.retryState = "improved";
+            segment.classList.add("retry-improved");
+
+            const retryBadge = segment.querySelector("[data-role='retry-badge']");
+
+            if (retryBadge) {
+              retryBadge.classList.remove("hidden");
+            }
+          }
+        });
+      });
+  }
+
+  overlaps(aStart, aEnd, bStart, bEnd) {
+    if (!Number.isFinite(bStart) || !Number.isFinite(bEnd)) {
+      return false;
+    }
+
+    return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart)) > 0.01;
   }
 }
 
@@ -899,23 +1125,25 @@ class QualityManager {
 
   refreshFromSegments() {
     const segments = this.editor.getSegments();
-    const total = segments.length || 1;
     const warning = segments.filter((segment) => segment.dataset.quality === "warning").length;
     const danger = segments.filter((segment) => segment.dataset.quality === "danger").length;
-    const score = Math.max(0, Math.round(100 - warning * 4 - danger * 9));
+    const retryImproved = segments.filter((segment) => segment.dataset.retryState === "improved").length;
+    const score = Math.max(0, Math.round(100 - warning * 4 - danger * 9 + retryImproved * 2));
 
     if (this.scoreElement && this.scoreElement.textContent.trim() === "—") {
       this.scoreElement.textContent = String(score);
     }
 
     if (this.summaryElement && !this.summaryElement.textContent.trim()) {
-      this.summaryElement.textContent = `${warning + danger} segments need review.`;
+      this.summaryElement.textContent = `${warning + danger} segments need review. ${retryImproved} segments were improved by retry.`;
     }
   }
 }
 
 class TranscriptEditor {
   constructor() {
+    this.analysisData = EditorAnalysisData.read();
+
     this.root = document.getElementById("transcriptEditor");
     this.segmentsContainer = document.getElementById("segments");
     this.searchInput = document.getElementById("transcriptSearch");
@@ -927,8 +1155,11 @@ class TranscriptEditor {
     this.history = new HistoryManager();
     this.speakerManager = new SpeakerManager(this);
     this.speakerFilter = new SpeakerFilter(this);
+    this.reviewFilter = new ReviewFilter(this);
     this.qualityManager = new QualityManager(this);
+    this.retryHighlighter = new RetryHighlighter(this, this.analysisData);
     this.waveform = new WaveformRenderer(this.audioPlayer, () => this.getSegments());
+    this.issueNavigator = null;
 
     this.activeSegment = null;
     this.inputHistoryTimer = null;
@@ -939,9 +1170,12 @@ class TranscriptEditor {
     }
 
     this.bindEvents();
+    this.retryHighlighter.apply();
     this.rebuildSpeakerUi();
     this.qualityManager.refreshFromSegments();
     this.history.capture(this.serialize());
+    this.issueNavigator = new IssueNavigator(this);
+    this.applyFilters();
 
     window.setTimeout(() => {
       this.waveform.load();
@@ -1004,6 +1238,10 @@ class TranscriptEditor {
     return [...this.segmentsContainer.querySelectorAll(".segment-card")];
   }
 
+  getVisibleSegments() {
+    return this.getSegments().filter((segment) => !segment.classList.contains("segment-hidden"));
+  }
+
   handleGlobalKeydown(event) {
     const isMod = event.ctrlKey || event.metaKey;
 
@@ -1056,11 +1294,7 @@ class TranscriptEditor {
       event.target.closest(".segment-card");
 
     if (shouldSeek) {
-      const start = Number(segmentCard.dataset.start || "0");
-
-      this.setActiveSegment(segmentCard);
-      this.audioPlayer.jumpTo(start);
-      this.waveform.updateActiveSegment(segmentCard);
+      this.focusSegment(segmentCard, { seek: true, scroll: false });
     }
   }
 
@@ -1101,11 +1335,14 @@ class TranscriptEditor {
 
       return {
         index,
+        id: card.dataset.segmentId || String(index + 1),
         start: Number(card.dataset.start || "0"),
         end: Number(card.dataset.end || card.dataset.start || "0"),
         speaker,
         originalSpeaker: card.dataset.originalSpeaker || speaker,
         quality: card.dataset.quality || "normal",
+        reviewPriority: card.dataset.reviewPriority || card.dataset.quality || "normal",
+        retryState: card.dataset.retryState || "",
         qualityFlags: card.dataset.qualityFlags || "",
         avgLogprob: card.dataset.avgLogprob || "",
         noSpeechProb: card.dataset.noSpeechProb || "",
@@ -1124,7 +1361,9 @@ class TranscriptEditor {
       this.activeSegment = null;
       this.rebuildSpeakerUi();
       this.applySearch(this.lastSearchQuery);
+      this.applyFilters();
       this.waveform.draw();
+      this.issueNavigator?.updateButtonState();
     });
   }
 
@@ -1135,6 +1374,9 @@ class TranscriptEditor {
     const text = segment.text || "";
     const quality = segment.quality || "normal";
     const qualityFlags = segment.qualityFlags || "";
+    const retryState = segment.retryState || "";
+    const retryHiddenClass = retryState === "improved" ? "" : "hidden";
+    const retryClass = retryState === "improved" ? "retry-improved" : "";
 
     const flagChip = qualityFlags
       ? `<span class="flag-chip">${TextUtils.escapeHtml(qualityFlags.replaceAll(",", ", "))}</span>`
@@ -1142,13 +1384,16 @@ class TranscriptEditor {
 
     return `
       <article
-        class="segment-card transcript-segment quality-${TextUtils.escapeHtml(quality)}"
+        class="segment-card transcript-segment quality-${TextUtils.escapeHtml(quality)} ${retryClass}"
         data-segment-index="${index}"
+        data-segment-id="${TextUtils.escapeHtml(segment.id || String(index + 1))}"
         data-start="${start}"
         data-end="${end}"
         data-speaker="${TextUtils.escapeHtml(speaker)}"
         data-original-speaker="${TextUtils.escapeHtml(segment.originalSpeaker || speaker)}"
         data-quality="${TextUtils.escapeHtml(quality)}"
+        data-review-priority="${TextUtils.escapeHtml(segment.reviewPriority || quality)}"
+        data-retry-state="${TextUtils.escapeHtml(retryState)}"
         data-quality-flags="${TextUtils.escapeHtml(qualityFlags)}"
         data-avg-logprob="${TextUtils.escapeHtml(segment.avgLogprob || "")}"
         data-no-speech-prob="${TextUtils.escapeHtml(segment.noSpeechProb || "")}"
@@ -1171,8 +1416,12 @@ class TranscriptEditor {
             ${TextUtils.escapeHtml(speaker)}
           </button>
 
-          <span class="quality-chip quality-chip-${TextUtils.escapeHtml(quality)}">
+          <span class="priority-badge priority-badge--${TextUtils.escapeHtml(quality)}">
             ${TextUtils.escapeHtml(quality)}
+          </span>
+
+          <span class="priority-badge priority-badge--retry ${retryHiddenClass}" data-role="retry-badge">
+            retry-improved
           </span>
 
           ${flagChip}
@@ -1239,6 +1488,7 @@ class TranscriptEditor {
     const originalSpeaker = segmentCard.dataset.originalSpeaker || speaker;
     const quality = segmentCard.dataset.quality || "normal";
     const qualityFlags = segmentCard.dataset.qualityFlags || "";
+    const retryState = segmentCard.dataset.retryState || "";
 
     textEl.textContent = before;
     segmentCard.dataset.end = String(splitTime);
@@ -1250,12 +1500,15 @@ class TranscriptEditor {
     }
 
     const newSegment = {
+      id: `${segmentCard.dataset.segmentId || "segment"}b`,
       start: splitTime,
       end,
       speaker,
       originalSpeaker,
       quality,
+      reviewPriority: quality,
       qualityFlags,
+      retryState,
       text: after,
     };
 
@@ -1273,7 +1526,9 @@ class TranscriptEditor {
     this.renumberSegments();
     this.rebuildSpeakerUi();
     this.captureHistory();
+    this.applyFilters();
     this.waveform.draw();
+    this.issueNavigator?.updateButtonState();
   }
 
   mergeWithPrevious(segmentCard) {
@@ -1316,7 +1571,9 @@ class TranscriptEditor {
     this.renumberSegments();
     this.rebuildSpeakerUi();
     this.captureHistory();
+    this.applyFilters();
     this.waveform.draw();
+    this.issueNavigator?.updateButtonState();
   }
 
   getSegmentIndex(segmentCard) {
@@ -1351,12 +1608,23 @@ class TranscriptEditor {
     this.speakerFilter.rebuild();
   }
 
-  syncActiveSegment(currentTime) {
-    const active = this.getSegments().find((card) => {
-      if (card.classList.contains("segment-hidden")) {
-        return false;
-      }
+  applyFilters() {
+    this.getSegments().forEach((segment) => {
+      const speaker = segment.dataset.speaker || "SPEAKER_UNKNOWN";
+      const speakerMatches =
+        this.speakerFilter.activeSpeaker === "all" ||
+        speaker === this.speakerFilter.activeSpeaker;
 
+      const reviewMatches = this.reviewFilter.matches(segment);
+
+      segment.classList.toggle("segment-hidden", !(speakerMatches && reviewMatches));
+    });
+
+    this.issueNavigator?.updateButtonState();
+  }
+
+  syncActiveSegment(currentTime) {
+    const active = this.getVisibleSegments().find((card) => {
       const start = Number(card.dataset.start || "0");
       const end = Number(card.dataset.end || start);
 
@@ -1364,12 +1632,11 @@ class TranscriptEditor {
     });
 
     if (active && active !== this.activeSegment) {
-      this.setActiveSegment(active, true);
-      this.waveform.updateActiveSegment(active);
+      this.focusSegment(active, { seek: false, scroll: true });
     }
   }
 
-  setActiveSegment(segmentCard, shouldScroll = false) {
+  focusSegment(segmentCard, { seek = false, scroll = true } = {}) {
     if (this.activeSegment) {
       this.activeSegment.classList.remove("active-segment");
     }
@@ -1377,7 +1644,13 @@ class TranscriptEditor {
     this.activeSegment = segmentCard;
     this.activeSegment.classList.add("active-segment");
 
-    if (shouldScroll) {
+    if (seek) {
+      this.audioPlayer.jumpTo(Number(segmentCard.dataset.start || "0"));
+    }
+
+    this.waveform.updateActiveSegment(segmentCard);
+
+    if (scroll) {
       this.activeSegment.scrollIntoView({
         behavior: "smooth",
         block: "center",
@@ -1446,8 +1719,9 @@ class TranscriptEditor {
         const end = TimeFormatter.format(segment.end);
         const speaker = segment.speaker || "SPEAKER_UNKNOWN";
         const flags = segment.qualityFlags ? ` [${segment.qualityFlags.replaceAll(",", " ")}]` : "";
+        const retry = segment.retryState === "improved" ? " [retry-improved]" : "";
 
-        return `[${start} → ${end}]${flags} ${speaker}: ${segment.text}`;
+        return `[${start} → ${end}]${flags}${retry} ${speaker}: ${segment.text}`;
       })
       .filter(Boolean)
       .join("\n");
@@ -1464,7 +1738,7 @@ class TranscriptEditor {
     const link = document.createElement("a");
 
     link.href = URL.createObjectURL(blob);
-    link.download = "edited_transcript_with_speakers.txt";
+    link.download = "edited_transcript_with_quality_insights.txt";
     link.click();
 
     URL.revokeObjectURL(link.href);

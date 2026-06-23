@@ -33,6 +33,84 @@
     </div>
   {% endif %}
 
+  {% if job.result %}
+    {% set quality_summary = job.result.settings.quality_summary or {} %}
+    {% set audio_quality = job.result.audio_quality or {} %}
+    {% set audio_prep = job.result.audio_preparation or job.result.settings.audio_preparation or {} %}
+    {% set retry_report = job.result.settings.retry_report or quality_summary.retry_report or {} %}
+    {% set audio_prepared = audio_prep.used_for_transcription|default(false) %}
+    {% set browser_preview_ready = audio_prep.browser_media_path is defined and audio_prep.browser_media_path %}
+    {% set retry_state = "Completed" if retry_report.enabled and retry_report.attempted|default(0) > 0 else ("Skipped" if retry_report.enabled else "Off") %}
+
+    <section class="quality-insights-panel">
+      <div class="quality-insights-header">
+        <div>
+          <p class="eyebrow">Quality Insights</p>
+          <h3>Analysis summary before editing</h3>
+        </div>
+
+        <span class="quality-risk-pill risk-{{ quality_summary.risk_level|default(audio_quality.risk_level|default('unknown')) }}">
+          {{ quality_summary.risk_level|default(audio_quality.risk_level|default('unknown')) }}
+        </span>
+      </div>
+
+      <div class="quality-insights-grid">
+        <article class="quality-insight-card primary">
+          <span>Quality score</span>
+          <strong>{{ quality_summary.score|default("—") }}</strong>
+          <small>/ 100</small>
+        </article>
+
+        <article class="quality-insight-card">
+          <span>Audio prepared</span>
+          <strong>{{ "Yes" if audio_prepared else "No" }}</strong>
+          <small>{{ audio_prep.preview_format|default("source") }}</small>
+        </article>
+
+        <article class="quality-insight-card">
+          <span>Browser preview</span>
+          <strong>{{ "Ready" if browser_preview_ready else "Fallback" }}</strong>
+          <small>{{ "browser_preview.mp3" if browser_preview_ready else "original media" }}</small>
+        </article>
+
+        <article class="quality-insight-card">
+          <span>Retry</span>
+          <strong>{{ retry_state }}</strong>
+          <small>{{ retry_report.replaced|default(0) }} improved</small>
+        </article>
+
+        <article class="quality-insight-card">
+          <span>Review segments</span>
+          <strong>{{ quality_summary.flagged_segments|default(0) }}</strong>
+          <small>{{ quality_summary.possible_hallucinations|default(0) }} danger</small>
+        </article>
+
+        <article class="quality-insight-card">
+          <span>Speech / silence</span>
+          <strong>
+            {% if audio_quality.speech_ratio is defined and audio_quality.speech_ratio is not none %}
+              {{ (audio_quality.speech_ratio * 100)|round(0) }}%
+            {% else %}
+              —
+            {% endif %}
+          </strong>
+          <small>
+            speech
+            {% if audio_quality.silence_ratio is defined and audio_quality.silence_ratio is not none %}
+              · {{ (audio_quality.silence_ratio * 100)|round(0) }}% silence
+            {% endif %}
+          </small>
+        </article>
+      </div>
+
+      {% if quality_summary.review_recommendation %}
+        <p class="quality-recommendation">
+          {{ quality_summary.review_recommendation }}
+        </p>
+      {% endif %}
+    </section>
+  {% endif %}
+
   <div id="doneActions" class="actions {% if job.status != 'done' %}hidden{% endif %}">
     <a class="button button-primary" href="/editor/{{ job.id }}">Open transcript editor</a>
 
@@ -47,9 +125,12 @@
 
       <div class="transcript-preview">
         {% for segment in job.result.segments[:8] %}
-          <p>
+          <p class="preview-row quality-{{ 'warning' if segment.quality_flags else 'normal' }}">
             <span>{{ "%.2f"|format(segment.start) }}s</span>
-            {{ segment.speaker or '' }} {{ segment.text }}
+            {% if segment.speaker %}
+              <strong>{{ segment.speaker }}</strong>
+            {% endif %}
+            {{ segment.text }}
           </p>
         {% endfor %}
       </div>

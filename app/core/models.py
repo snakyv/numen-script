@@ -58,8 +58,34 @@ class AudioQualityReport:
     silence_seconds: float | None = None
     mean_volume_db: float | None = None
     peak_volume_db: float | None = None
+    sample_rate: int | None = None
+    channels: int | None = None
+    codec_name: str | None = None
+    format_name: str | None = None
+    bit_rate: int | None = None
+    speech_ratio: float | None = None
+    silence_ratio: float | None = None
+    clipping_risk: bool = False
+    low_volume_risk: bool = False
     risk_level: str = "unknown"
     recommendations: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class AudioPreparationReport:
+    enabled: bool
+    source_path: str
+    prepared_audio_path: str | None = None
+    browser_media_path: str | None = None
+    used_for_transcription: bool = False
+    sample_rate: int | None = None
+    channels: int | None = None
+    filters: list[str] = field(default_factory=list)
+    preview_format: str | None = None
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -110,6 +136,9 @@ class TranscriptResult:
     settings: dict[str, Any]
     created_at_utc: str
     audio_quality: AudioQualityReport | None = None
+    audio_preparation: AudioPreparationReport | None = None
+    prepared_audio_path: str | None = None
+    browser_media_path: str | None = None
     summary: dict[str, Any] | None = None
 
     def full_text(self, include_speakers: bool = False) -> str:
@@ -138,6 +167,9 @@ class TranscriptResult:
             "settings": self.settings,
             "created_at_utc": self.created_at_utc,
             "audio_quality": None if self.audio_quality is None else self.audio_quality.to_dict(),
+            "audio_preparation": None if self.audio_preparation is None else self.audio_preparation.to_dict(),
+            "prepared_audio_path": self.prepared_audio_path,
+            "browser_media_path": self.browser_media_path,
             "summary": self.summary,
             "segments": [s.to_dict() for s in self.segments],
         }

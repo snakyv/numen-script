@@ -66,6 +66,13 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--action-items", action="store_true")
     parser.add_argument("--keywords", action="store_true")
     parser.add_argument("--hf-token")
+    parser.add_argument("--smart-audio-prep", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--create-browser-preview", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--confidence-retry", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--confidence-retry-max-segments", type=int)
+    parser.add_argument("--confidence-retry-padding-seconds", type=float)
+    parser.add_argument("--confidence-retry-min-improvement", type=int)
+    parser.add_argument("--confidence-retry-beam-size", type=int)
     for export in ["txt", "txt-timestamps", "srt", "vtt", "ass", "csv", "json", "markdown", "html", "lrc", "docx"]:
         dest = "export_" + export.replace("-", "_")
         parser.add_argument(f"--export-{export}", dest=dest, type=str_to_bool, nargs="?", const=True)

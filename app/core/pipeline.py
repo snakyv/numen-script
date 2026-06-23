@@ -6,7 +6,7 @@ from typing import Any
 
 from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig
-from app.core.models import TranscriptResult, TranscriptSegment
+from app.core.models import AudioPreparationReport, TranscriptResult, TranscriptSegment
 from app.core.runtime import resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
@@ -14,9 +14,15 @@ from app.export.exporters import export_all, export_txt, export_txt_with_timesta
 from app.media.chunker import build_chunk_plan
 from app.media.decoder import extract_audio_chunk, human_duration, remove_directory_silent, remove_file_silent
 from app.media.file_utils import build_output_paths, detect_media_kind, ensure_directory, sanitize_filename
+from app.media.preprocessor import prepare_audio_for_transcription
 from app.media.probe import analyze_audio_quality, check_ffmpeg, get_media_duration_seconds
 from app.postprocess.corrections import CorrectionDictionary, build_initial_prompt, load_vocabulary
-from app.postprocess.quality_checker import add_quality_flags, result_quality_summary
+from app.postprocess.quality_checker import (
+    add_quality_flags,
+    is_retry_candidate,
+    result_quality_summary,
+    segment_risk_score,
+)
 from app.postprocess.summarizer import build_summary
 from app.postprocess.text_normalizer import normalize_segments_text
 from app.storage.checkpoints import checkpoint_path, load_checkpoint, save_checkpoint
@@ -31,7 +37,6 @@ class LocalTranscriber:
         self.logger = logger
         self.runtime = resolve_runtime_settings(config, logger)
         vocabulary = load_vocabulary(config.vocabulary_files)
-        # Vocabulary is used as an initial prompt. We create a cloned config-like value by assignment intentionally:
         self.initial_prompt = build_initial_prompt(config.initial_prompt, vocabulary)
         self.runtime.initial_prompt = self.initial_prompt
         self.corrections = CorrectionDictionary.from_json(config.correction_dict)
@@ -42,6 +47,7 @@ class LocalTranscriber:
         segments = sorted(segments, key=lambda s: (s.start, s.end))
         result: list[TranscriptSegment] = []
         previous_text = ""
+
         for seg in segments:
             text = seg.text.strip()
             if not text:
@@ -52,13 +58,16 @@ class LocalTranscriber:
                 continue
             result.append(seg)
             previous_text = text
+
         for idx, seg in enumerate(result, start=1):
             seg.id = idx
+
         return result
 
     def _reset_output_state(self, paths) -> None:
         remove_directory_silent(paths.checkpoints_dir)
         ensure_directory(paths.checkpoints_dir)
+
         for path in (
             paths.manifest_path,
             paths.partial_txt_path,
@@ -77,7 +86,53 @@ class LocalTranscriber:
         ):
             remove_file_silent(path)
 
-    def _build_partial_result(self, input_file: Path, total_duration: float, segments: list[TranscriptSegment], detected_language: str | None, language_probability: float | None, audio_quality) -> TranscriptResult:
+    def _settings_payload(
+        self,
+        *,
+        speech_windows_total: int = 0,
+        speech_duration_total: float = 0.0,
+        quality_summary: dict[str, Any] | None = None,
+        manifest_path: Path | None = None,
+        audio_preparation: AudioPreparationReport | None = None,
+        retry_report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            **self.runtime.to_dict(),
+            "sample_rate": self.config.sample_rate,
+            "smart_audio_prep": self.config.smart_audio_prep,
+            "confidence_retry": self.config.confidence_retry,
+            "speech_windows_total": speech_windows_total,
+            "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),
+        }
+
+        if quality_summary is not None:
+            payload["quality_summary"] = quality_summary
+
+        if manifest_path is not None:
+            payload["manifest_path"] = str(manifest_path)
+
+        if audio_preparation is not None:
+            payload["audio_preparation"] = audio_preparation.to_dict()
+
+        if retry_report is not None:
+            payload["retry_report"] = retry_report
+
+        return payload
+
+    def _build_partial_result(
+        self,
+        input_file: Path,
+        total_duration: float,
+        segments: list[TranscriptSegment],
+        detected_language: str | None,
+        language_probability: float | None,
+        audio_quality,
+        audio_preparation: AudioPreparationReport | None,
+        paths,
+    ) -> TranscriptResult:
+        deduped = self._deduplicate_segments(segments)
+        quality_summary = result_quality_summary(deduped, audio_quality)
+
         return TranscriptResult(
             input_file=str(input_file),
             source_stem=input_file.stem,
@@ -88,25 +143,221 @@ class LocalTranscriber:
             model_size=self.runtime.model_size,
             device=self.runtime.device,
             compute_type=self.runtime.compute_type,
-            segments=self._deduplicate_segments(segments),
-            settings={**self.runtime.to_dict(), "sample_rate": self.config.sample_rate, "quality_summary": result_quality_summary(segments)},
+            segments=deduped,
+            settings=self._settings_payload(
+                quality_summary=quality_summary,
+                manifest_path=paths.manifest_path,
+                audio_preparation=audio_preparation,
+            ),
             created_at_utc=now_utc_iso(),
             audio_quality=audio_quality,
+            audio_preparation=audio_preparation,
+            prepared_audio_path=None if audio_preparation is None else audio_preparation.prepared_audio_path,
+            browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
             summary=None,
         )
 
+    def _prepare_audio(self, input_file: Path, paths) -> tuple[Path, AudioPreparationReport | None]:
+        media_dir = ensure_directory(paths.base_dir / "media")
+
+        if not self.config.smart_audio_prep:
+            report = prepare_audio_for_transcription(
+                input_file,
+                media_dir,
+                sample_rate=self.config.sample_rate,
+                enabled=False,
+                create_browser_preview=False,
+            )
+            return input_file, report
+
+        report = prepare_audio_for_transcription(
+            input_file,
+            media_dir,
+            sample_rate=self.config.sample_rate,
+            enabled=True,
+            audio_enhance=self.config.audio_enhance,
+            normalize_audio=True if not self.config.audio_enhance else self.config.normalize_audio,
+            remove_silence=self.config.remove_silence,
+            create_browser_preview=self.config.create_browser_preview,
+        )
+
+        if report.used_for_transcription and report.prepared_audio_path:
+            prepared = Path(report.prepared_audio_path)
+            self.logger.info("Prepared audio: %s", prepared.name if self.config.privacy_mode else prepared)
+            return prepared, report
+
+        if report.error:
+            self.logger.warning("Audio preparation failed, using original media: %s", report.error)
+
+        return input_file, report
+
+    def _retry_candidate_segments(self, segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
+        candidates = [segment for segment in segments if is_retry_candidate(segment)]
+        candidates.sort(key=segment_risk_score, reverse=True)
+        return candidates[: self.config.confidence_retry_max_segments]
+
+    def _replace_segment_with_retry(
+        self,
+        *,
+        source_audio: Path,
+        temp_root: Path,
+        segment: TranscriptSegment,
+        index: int,
+    ) -> tuple[bool, list[TranscriptSegment], dict[str, Any]]:
+        padding = self.config.confidence_retry_padding_seconds
+        retry_start = max(0.0, segment.start - padding)
+        retry_end = segment.end + padding
+        retry_duration = max(0.5, retry_end - retry_start)
+        retry_file = temp_root / "retry" / f"retry_{index:04d}_segment_{segment.id:04d}.wav"
+
+        original_score = segment_risk_score(segment)
+        original_beam = self.runtime.beam_size
+
+        report = {
+            "segment_id": segment.id,
+            "start": round(segment.start, 3),
+            "end": round(segment.end, 3),
+            "original_score": original_score,
+            "replacement_score": None,
+            "replaced": False,
+            "reason": "not_attempted",
+        }
+
+        try:
+            extract_audio_chunk(
+                source_audio,
+                retry_file,
+                retry_start,
+                retry_duration,
+                self.config.sample_rate,
+                audio_enhance=False,
+                normalize_audio=False,
+                remove_silence=False,
+            )
+
+            if self.config.confidence_retry_beam_size is not None:
+                self.runtime.beam_size = max(self.runtime.beam_size, self.config.confidence_retry_beam_size)
+
+            retry_segments, _language, _probability, _stats = self.engine.transcribe_chunk(
+                retry_file,
+                chunk_start_seconds=retry_start,
+                drop_overlap_before=0.0,
+            )
+
+            retry_segments = normalize_segments_text(retry_segments)
+            retry_segments = self.corrections.apply_to_segments(retry_segments)
+            retry_segments = add_quality_flags(retry_segments)
+
+            retry_segments = [
+                candidate
+                for candidate in retry_segments
+                if candidate.text.strip()
+                and candidate.end >= segment.start - 0.15
+                and candidate.start <= segment.end + 0.15
+            ]
+
+            if not retry_segments:
+                report["reason"] = "empty_retry_result"
+                return False, [segment], report
+
+            replacement_score = sum(segment_risk_score(candidate) for candidate in retry_segments)
+            report["replacement_score"] = replacement_score
+
+            min_improvement = self.config.confidence_retry_min_improvement
+            if replacement_score + min_improvement < original_score:
+                report["replaced"] = True
+                report["reason"] = "retry_improved_quality"
+                return True, retry_segments, report
+
+            report["reason"] = "retry_not_better"
+            return False, [segment], report
+
+        except Exception as exc:
+            report["reason"] = f"retry_failed: {exc}"
+            return False, [segment], report
+        finally:
+            self.runtime.beam_size = original_beam
+            if self.config.privacy_mode:
+                remove_file_silent(retry_file)
+
+    def _apply_confidence_retry(
+        self,
+        *,
+        source_audio: Path,
+        temp_root: Path,
+        segments: list[TranscriptSegment],
+    ) -> tuple[list[TranscriptSegment], dict[str, Any]]:
+        report: dict[str, Any] = {
+            "enabled": self.config.confidence_retry,
+            "attempted": 0,
+            "replaced": 0,
+            "skipped": 0,
+            "items": [],
+        }
+
+        if not self.config.confidence_retry or self.config.confidence_retry_max_segments == 0:
+            return segments, report
+
+        candidates = self._retry_candidate_segments(segments)
+        candidate_ids = {id(segment) for segment in candidates}
+
+        if not candidates:
+            report["skipped"] = len(segments)
+            return segments, report
+
+        replacements: dict[int, list[TranscriptSegment]] = {}
+
+        for index, segment in enumerate(candidates, start=1):
+            report["attempted"] += 1
+            replaced, replacement, item = self._replace_segment_with_retry(
+                source_audio=source_audio,
+                temp_root=temp_root,
+                segment=segment,
+                index=index,
+            )
+            report["items"].append(item)
+
+            if replaced:
+                replacements[id(segment)] = replacement
+                report["replaced"] += 1
+
+        updated: list[TranscriptSegment] = []
+        for segment in segments:
+            key = id(segment)
+            if key in replacements:
+                updated.extend(replacements[key])
+            else:
+                updated.append(segment)
+                if key not in candidate_ids:
+                    report["skipped"] += 1
+
+        updated = self._deduplicate_segments(updated)
+        updated = add_quality_flags(updated)
+
+        return updated, report
+
     def transcribe_file(self, input_file: Path) -> tuple[TranscriptResult, dict[str, Path]]:
         check_ffmpeg()
-        total_duration = get_media_duration_seconds(input_file)
+
+        original_duration = get_media_duration_seconds(input_file)
         media_kind = detect_media_kind(input_file)
         paths = build_output_paths(self.config.output_dir, input_file)
         temp_root = ensure_directory(self.config.temp_dir / sanitize_filename(input_file.stem))
-        audio_quality = analyze_audio_quality(input_file, total_duration)
-        chunk_plan = build_chunk_plan(total_duration, self.runtime.chunk_length_seconds, self.runtime.chunk_overlap_seconds)
+        audio_quality = analyze_audio_quality(input_file, original_duration)
+        source_audio, audio_preparation = self._prepare_audio(input_file, paths)
+        transcription_duration = get_media_duration_seconds(source_audio)
+        chunk_plan = build_chunk_plan(transcription_duration, self.runtime.chunk_length_seconds, self.runtime.chunk_overlap_seconds)
 
         safe_input_display = input_file.name if self.config.privacy_mode else str(input_file)
         self.logger.info("Input: %s", safe_input_display)
-        self.logger.info("Kind=%s duration=%s chunks=%d output=%s", media_kind, human_duration(total_duration), len(chunk_plan), paths.base_dir)
+        self.logger.info(
+            "Kind=%s duration=%s transcription_duration=%s chunks=%d output=%s",
+            media_kind,
+            human_duration(original_duration),
+            human_duration(transcription_duration),
+            len(chunk_plan),
+            paths.base_dir,
+        )
 
         store = ManifestStore(paths.manifest_path)
         all_segments: list[TranscriptSegment] = []
@@ -138,8 +389,12 @@ class LocalTranscriber:
             self._reset_output_state(paths)
             manifest = store.create(
                 input_file=input_file,
-                total_duration=total_duration,
-                runtime=self.runtime.to_dict(),
+                total_duration=original_duration,
+                runtime={
+                    **self.runtime.to_dict(),
+                    "audio_preparation": None if audio_preparation is None else audio_preparation.to_dict(),
+                    "transcription_input_file": str(source_audio),
+                },
                 chunks=[
                     {
                         "index": c.index,
@@ -156,24 +411,32 @@ class LocalTranscriber:
                 ],
             )
 
+        retry_report: dict[str, Any] | None = None
+
         try:
             for idx in range(start_idx, len(chunk_plan)):
                 chunk = chunk_plan[idx]
                 chunk_file = temp_root / f"chunk_{chunk.index:04d}.wav"
-                self.logger.info("Chunk %d/%d start=%s duration=%s", idx + 1, len(chunk_plan), human_duration(chunk.start), human_duration(chunk.duration))
+                self.logger.info(
+                    "Chunk %d/%d start=%s duration=%s",
+                    idx + 1,
+                    len(chunk_plan),
+                    human_duration(chunk.start),
+                    human_duration(chunk.duration),
+                )
                 manifest["chunks"][idx]["status"] = "running"
                 store.save(manifest)
 
                 try:
                     extract_audio_chunk(
-                        input_file,
+                        source_audio,
                         chunk_file,
                         chunk.start,
                         chunk.duration,
                         self.config.sample_rate,
-                        audio_enhance=self.config.audio_enhance,
-                        normalize_audio=self.config.normalize_audio,
-                        remove_silence=self.config.remove_silence,
+                        audio_enhance=False,
+                        normalize_audio=False,
+                        remove_silence=False,
                     )
                     speech_count, speech_duration = detect_speech_windows(chunk_file, self.runtime, self.config.sample_rate)
                     segments, detected_language, language_probability, _stats = self.engine.transcribe_chunk(
@@ -211,7 +474,16 @@ class LocalTranscriber:
                     })
                     store.save(manifest)
 
-                    partial = self._build_partial_result(input_file, total_duration, all_segments, first_language, first_language_probability, audio_quality)
+                    partial = self._build_partial_result(
+                        input_file,
+                        original_duration,
+                        all_segments,
+                        first_language,
+                        first_language_probability,
+                        audio_quality,
+                        audio_preparation,
+                        paths,
+                    )
                     export_txt(partial, paths.partial_txt_path)
                     export_txt_with_timestamps(partial, paths.partial_txt_timestamps_path)
                 except Exception as exc:
@@ -226,10 +498,17 @@ class LocalTranscriber:
                         remove_file_silent(chunk_file)
 
             merged_segments = self._deduplicate_segments(all_segments)
+            merged_segments = add_quality_flags(merged_segments)
+
+            merged_segments, retry_report = self._apply_confidence_retry(
+                source_audio=source_audio,
+                temp_root=temp_root,
+                segments=merged_segments,
+            )
 
             if self.config.diarize:
                 diarizer = PyannoteDiarizer(self.config.hf_token)
-                turns = diarizer.diarize(input_file, min_speakers=self.config.min_speakers, max_speakers=self.config.max_speakers)
+                turns = diarizer.diarize(source_audio, min_speakers=self.config.min_speakers, max_speakers=self.config.max_speakers)
                 merged_segments = assign_speakers(merged_segments, turns)
 
             summary_payload = None
@@ -241,10 +520,11 @@ class LocalTranscriber:
                     need_keywords=self.config.keywords,
                 )
 
+            quality_summary = result_quality_summary(merged_segments, audio_quality, retry_report)
             result = TranscriptResult(
                 input_file=str(input_file),
                 source_stem=input_file.stem,
-                total_duration=total_duration,
+                total_duration=original_duration,
                 detected_language=first_language or self.runtime.language,
                 language_probability=first_language_probability,
                 profile_name=self.runtime.profile_name,
@@ -252,22 +532,32 @@ class LocalTranscriber:
                 device=self.runtime.device,
                 compute_type=self.runtime.compute_type,
                 segments=merged_segments,
-                settings={
-                    **self.runtime.to_dict(),
-                    "sample_rate": self.config.sample_rate,
-                    "speech_windows_total": speech_windows_total,
-                    "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),
-                    "quality_summary": result_quality_summary(merged_segments),
-                    "manifest_path": str(paths.manifest_path),
-                },
+                settings=self._settings_payload(
+                    speech_windows_total=speech_windows_total,
+                    speech_duration_total=speech_duration_total,
+                    quality_summary=quality_summary,
+                    manifest_path=paths.manifest_path,
+                    audio_preparation=audio_preparation,
+                    retry_report=retry_report,
+                ),
                 created_at_utc=now_utc_iso(),
                 audio_quality=audio_quality,
+                audio_preparation=audio_preparation,
+                prepared_audio_path=None if audio_preparation is None else audio_preparation.prepared_audio_path,
+                browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
                 summary=summary_payload,
             )
             saved = export_all(result, paths, self.config)
+            if audio_preparation and audio_preparation.prepared_audio_path:
+                saved["prepared_audio"] = Path(audio_preparation.prepared_audio_path)
+            if audio_preparation and audio_preparation.browser_media_path:
+                saved["browser_media"] = Path(audio_preparation.browser_media_path)
+
             manifest["status"] = "done"
             manifest["last_error"] = None
             manifest["final_files"] = {k: str(v) for k, v in saved.items()}
+            manifest["audio_preparation"] = None if audio_preparation is None else audio_preparation.to_dict()
+            manifest["retry_report"] = retry_report
             store.save(manifest)
             return result, saved
         finally:
