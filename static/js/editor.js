@@ -3,15 +3,14 @@
 /**
  * Numen Script Transcript Editor
  *
- * Architecture:
- * - AudioPlayer: isolated audio playback and timeline logic.
- * - HistoryManager: undo / redo snapshots.
- * - SpeakerManager: inline speaker renaming.
- * - TranscriptEditor: segment editing, search, export, keyboard UX.
- *
- * The progress UI is intentionally separated from audio logic.
- * Later, WaveSurfer.js can replace the timeline view without rewriting
- * TranscriptEditor or segment synchronization.
+ * Core modules:
+ * - AudioPlayer: playback, progress, seeking.
+ * - WaveformRenderer: local Web Audio API waveform, click-to-seek, active segment overlay.
+ * - HistoryManager: undo/redo snapshots.
+ * - SpeakerManager: speaker rename + apply-to-all.
+ * - SpeakerFilter: speaker filtering and speaker colors.
+ * - QualityManager: confidence/quality UI state.
+ * - TranscriptEditor: orchestration, editing, search, shortcuts, export.
  */
 
 class TimeFormatter {
@@ -67,6 +66,7 @@ class CaretManager {
     }
 
     const prefixRange = document.createRange();
+
     prefixRange.selectNodeContents(root);
     prefixRange.setEnd(range.startContainer, range.startOffset);
 
@@ -74,6 +74,10 @@ class CaretManager {
   }
 
   static setOffset(root, offset) {
+    if (!root) {
+      return;
+    }
+
     const safeOffset = Math.max(0, offset);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
@@ -111,7 +115,7 @@ class CaretManager {
 }
 
 class HistoryManager {
-  constructor({ maxSize = 80 } = {}) {
+  constructor({ maxSize = 90 } = {}) {
     this.maxSize = maxSize;
     this.undoStack = [];
     this.redoStack = [];
@@ -124,8 +128,9 @@ class HistoryManager {
     }
 
     const last = this.undoStack[this.undoStack.length - 1];
+    const currentSerialized = JSON.stringify(snapshot);
 
-    if (last && JSON.stringify(last) === JSON.stringify(snapshot)) {
+    if (last && JSON.stringify(last) === currentSerialized) {
       return;
     }
 
@@ -149,16 +154,13 @@ class HistoryManager {
     return this.undoStack[this.undoStack.length - 1];
   }
 
-  redo(currentSnapshot) {
+  redo() {
     if (this.redoStack.length === 0) {
       return null;
     }
 
     const next = this.redoStack.pop();
-
-    if (currentSnapshot) {
-      this.undoStack.push(next);
-    }
+    this.undoStack.push(next);
 
     return next;
   }
@@ -187,6 +189,7 @@ class AudioPlayer {
     this.statusLabel = document.getElementById("editorPlayerStatus");
 
     this.timeUpdateCallbacks = [];
+    this.metadataCallbacks = [];
     this.ready = false;
 
     this.bindEvents();
@@ -204,9 +207,10 @@ class AudioPlayer {
     this.audio.addEventListener("loadedmetadata", () => {
       this.ready = true;
       this.updateUi();
+      this.emitMetadata();
 
       if (this.statusLabel) {
-        this.statusLabel.textContent = "Audio loaded. Click any segment to navigate.";
+        this.statusLabel.textContent = "Audio loaded. Click any segment or waveform point to navigate.";
       }
     });
 
@@ -229,7 +233,7 @@ class AudioPlayer {
 
     this.audio.addEventListener("error", () => {
       this.ready = false;
-      this.disablePlayer("Audio source is not available yet. Add a /media/{job_id} route to enable playback.");
+      this.disablePlayer("Audio source is unavailable or browser cannot play this format.");
     });
 
     this.progressTrack?.addEventListener("click", (event) => {
@@ -253,11 +257,21 @@ class AudioPlayer {
     this.timeUpdateCallbacks.push(callback);
   }
 
+  onMetadata(callback) {
+    this.metadataCallbacks.push(callback);
+  }
+
   emitTimeUpdate() {
     const currentTime = this.getCurrentTime();
 
     this.timeUpdateCallbacks.forEach((callback) => {
       callback(currentTime);
+    });
+  }
+
+  emitMetadata() {
+    this.metadataCallbacks.forEach((callback) => {
+      callback(this.getDuration());
     });
   }
 
@@ -283,10 +297,11 @@ class AudioPlayer {
       return;
     }
 
-    this.audio.currentTime = Math.max(0, seconds);
+    this.audio.currentTime = Math.max(0, Math.min(seconds, this.getDuration() || seconds));
     this.updateUi();
+    this.emitTimeUpdate();
 
-    if (shouldPlay) {
+    if (shouldPlay && this.audio.paused) {
       this.toggle();
     }
   }
@@ -307,12 +322,23 @@ class AudioPlayer {
     const rect = this.progressTrack.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
 
-    this.audio.currentTime = ratio * this.audio.duration;
-    this.updateUi();
+    this.jumpTo(ratio * this.audio.duration);
   }
 
   getCurrentTime() {
     return this.audio ? this.audio.currentTime : 0;
+  }
+
+  getDuration() {
+    if (!this.audio || !Number.isFinite(this.audio.duration)) {
+      return 0;
+    }
+
+    return this.audio.duration;
+  }
+
+  getSourceUrl() {
+    return this.audio?.currentSrc || this.audio?.src || "";
   }
 
   updateUi() {
@@ -321,7 +347,7 @@ class AudioPlayer {
     }
 
     const current = this.audio.currentTime || 0;
-    const duration = Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
+    const duration = this.getDuration();
     const progress = duration > 0 ? (current / duration) * 100 : 0;
 
     if (this.currentTimeLabel) {
@@ -360,6 +386,286 @@ class AudioPlayer {
 
     this.playButton?.setAttribute("disabled", "disabled");
     this.progressTrack?.setAttribute("aria-disabled", "true");
+  }
+}
+
+class WaveformRenderer {
+  constructor(audioPlayer, segmentsProvider) {
+    this.audioPlayer = audioPlayer;
+    this.segmentsProvider = segmentsProvider;
+
+    this.canvas = document.getElementById("waveformCanvas");
+    this.playhead = document.getElementById("waveformPlayhead");
+    this.segmentHighlight = document.getElementById("waveformSegmentHighlight");
+    this.status = document.getElementById("waveformStatus");
+    this.container = document.getElementById("waveformMount");
+
+    this.ctx = this.canvas?.getContext("2d") || null;
+    this.peaks = [];
+    this.duration = 0;
+    this.ready = false;
+    this.resizeObserver = null;
+
+    this.bindEvents();
+  }
+
+  bindEvents() {
+    if (!this.canvas || !this.container) {
+      return;
+    }
+
+    this.container.addEventListener("click", (event) => {
+      this.handleClick(event);
+    });
+
+    this.audioPlayer.onTimeUpdate((time) => {
+      this.updatePlayhead(time);
+    });
+
+    this.audioPlayer.onMetadata((duration) => {
+      this.duration = duration;
+      this.updatePlayhead(this.audioPlayer.getCurrentTime());
+      this.draw();
+    });
+
+    window.addEventListener("resize", () => {
+      this.resizeCanvas();
+      this.draw();
+    });
+  }
+
+  async load() {
+    if (!this.canvas || !this.ctx) {
+      return;
+    }
+
+    const sourceUrl = this.audioPlayer.getSourceUrl();
+
+    if (!sourceUrl) {
+      this.setStatus("Waveform unavailable: missing audio source.");
+      return;
+    }
+
+    try {
+      this.setStatus("Building waveform locally...");
+      this.resizeCanvas();
+
+      const response = await fetch(sourceUrl);
+
+      if (!response.ok) {
+        throw new Error("Cannot fetch media file.");
+      }
+
+      const arrayBuffer = await response.arrayBuffer();
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      const audioContext = new AudioContextClass();
+      const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+
+      this.duration = audioBuffer.duration;
+      this.peaks = this.computePeaks(audioBuffer, Math.max(800, this.canvas.width));
+      this.ready = true;
+
+      await audioContext.close();
+
+      this.setStatus("");
+      this.draw();
+    } catch (_error) {
+      this.ready = false;
+      this.setStatus("Waveform preview is not available for this format. Audio sync still works.");
+      this.drawFallback();
+    }
+  }
+
+  computePeaks(audioBuffer, width) {
+    const channelData = audioBuffer.getChannelData(0);
+    const samplesPerPixel = Math.max(1, Math.floor(channelData.length / width));
+    const peaks = [];
+
+    for (let x = 0; x < width; x += 1) {
+      const start = x * samplesPerPixel;
+      const end = Math.min(start + samplesPerPixel, channelData.length);
+
+      let min = 1;
+      let max = -1;
+
+      for (let i = start; i < end; i += 1) {
+        const value = channelData[i];
+
+        if (value < min) {
+          min = value;
+        }
+
+        if (value > max) {
+          max = value;
+        }
+      }
+
+      peaks.push({
+        min,
+        max,
+      });
+    }
+
+    return peaks;
+  }
+
+  resizeCanvas() {
+    if (!this.canvas || !this.container) {
+      return;
+    }
+
+    const rect = this.container.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+
+    this.canvas.width = Math.max(300, Math.floor(rect.width * dpr));
+    this.canvas.height = Math.floor(120 * dpr);
+    this.canvas.style.width = `${Math.max(300, rect.width)}px`;
+    this.canvas.style.height = "120px";
+
+    if (this.ctx) {
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+  }
+
+  draw() {
+    if (!this.canvas || !this.ctx || !this.ready || this.peaks.length === 0) {
+      return;
+    }
+
+    const rect = this.canvas.getBoundingClientRect();
+    const width = rect.width;
+    const height = rect.height;
+    const center = height / 2;
+
+    this.ctx.clearRect(0, 0, width, height);
+
+    this.drawSegments(width, height);
+
+    const barWidth = Math.max(1, width / this.peaks.length);
+    const gradient = this.ctx.createLinearGradient(0, 0, width, 0);
+
+    gradient.addColorStop(0, "rgba(214, 180, 106, 0.55)");
+    gradient.addColorStop(0.55, "rgba(184, 138, 45, 0.85)");
+    gradient.addColorStop(1, "rgba(143, 106, 34, 0.72)");
+
+    this.ctx.fillStyle = gradient;
+
+    this.peaks.forEach((peak, index) => {
+      const peakHeight = Math.max(2, (peak.max - peak.min) * height * 0.42);
+      const x = index * barWidth;
+      const y = center - peakHeight / 2;
+
+      this.ctx.fillRect(x, y, Math.max(1, barWidth * 0.72), peakHeight);
+    });
+
+    this.updatePlayhead(this.audioPlayer.getCurrentTime());
+  }
+
+  drawSegments(width, height) {
+    const duration = this.duration || this.audioPlayer.getDuration();
+
+    if (!duration) {
+      return;
+    }
+
+    const segments = this.segmentsProvider();
+
+    segments.forEach((segment) => {
+      const start = Number(segment.dataset.start || "0");
+      const end = Number(segment.dataset.end || start);
+      const quality = segment.dataset.quality || "normal";
+
+      const x = (start / duration) * width;
+      const w = Math.max(1, ((end - start) / duration) * width);
+
+      if (quality === "danger") {
+        this.ctx.fillStyle = "rgba(182, 93, 76, 0.12)";
+      } else if (quality === "warning") {
+        this.ctx.fillStyle = "rgba(184, 138, 45, 0.13)";
+      } else {
+        this.ctx.fillStyle = "rgba(111, 140, 95, 0.07)";
+      }
+
+      this.ctx.fillRect(x, 0, w, height);
+    });
+  }
+
+  drawFallback() {
+    if (!this.canvas || !this.ctx) {
+      return;
+    }
+
+    this.resizeCanvas();
+
+    const rect = this.canvas.getBoundingClientRect();
+    const width = rect.width;
+    const height = rect.height;
+
+    this.ctx.clearRect(0, 0, width, height);
+
+    for (let x = 0; x < width; x += 10) {
+      const ratio = Math.sin(x * 0.07) * 0.5 + 0.5;
+      const barHeight = 12 + ratio * 60;
+
+      this.ctx.fillStyle = "rgba(184, 138, 45, 0.22)";
+      this.ctx.fillRect(x, height / 2 - barHeight / 2, 3, barHeight);
+    }
+  }
+
+  updatePlayhead(time) {
+    if (!this.playhead) {
+      return;
+    }
+
+    const duration = this.duration || this.audioPlayer.getDuration();
+
+    if (!duration) {
+      this.playhead.style.left = "0%";
+      return;
+    }
+
+    const progress = Math.min(100, Math.max(0, (time / duration) * 100));
+    this.playhead.style.left = `${progress}%`;
+  }
+
+  updateActiveSegment(segmentCard) {
+    if (!this.segmentHighlight || !segmentCard) {
+      return;
+    }
+
+    const duration = this.duration || this.audioPlayer.getDuration();
+
+    if (!duration) {
+      return;
+    }
+
+    const start = Number(segmentCard.dataset.start || "0");
+    const end = Number(segmentCard.dataset.end || start);
+
+    this.segmentHighlight.style.left = `${(start / duration) * 100}%`;
+    this.segmentHighlight.style.width = `${Math.max(0.3, ((end - start) / duration) * 100)}%`;
+  }
+
+  handleClick(event) {
+    const duration = this.duration || this.audioPlayer.getDuration();
+
+    if (!duration || !this.container) {
+      return;
+    }
+
+    const rect = this.container.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+
+    this.audioPlayer.jumpTo(ratio * duration);
+  }
+
+  setStatus(message) {
+    if (!this.status) {
+      return;
+    }
+
+    this.status.textContent = message;
+    this.status.classList.toggle("hidden", !message);
   }
 }
 
@@ -425,7 +731,7 @@ class SpeakerManager {
 
     this.activeButton = button;
     this.activeSegment = segmentCard;
-    this.originalSpeaker = segmentCard.dataset.speaker || "Speaker";
+    this.originalSpeaker = segmentCard.dataset.speaker || "SPEAKER_UNKNOWN";
 
     this.input.value = this.originalSpeaker;
 
@@ -456,6 +762,7 @@ class SpeakerManager {
     }
 
     this.editor.captureHistory();
+    this.editor.rebuildSpeakerUi();
     this.close();
   }
 
@@ -466,6 +773,144 @@ class SpeakerManager {
     this.activeButton = null;
     this.activeSegment = null;
     this.originalSpeaker = null;
+  }
+}
+
+class SpeakerFilter {
+  constructor(editor) {
+    this.editor = editor;
+    this.container = document.getElementById("speakerFilterList");
+    this.resetButton = document.getElementById("speakerFilterReset");
+    this.activeSpeaker = "all";
+    this.speakerColorMap = new Map();
+
+    this.bindEvents();
+  }
+
+  bindEvents() {
+    this.resetButton?.addEventListener("click", () => {
+      this.setActiveSpeaker("all");
+    });
+
+    this.container?.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-speaker-filter]");
+
+      if (!button) {
+        return;
+      }
+
+      this.setActiveSpeaker(button.dataset.speakerFilter || "all");
+    });
+  }
+
+  rebuild() {
+    if (!this.container) {
+      return;
+    }
+
+    const counts = new Map();
+
+    this.editor.getSegments().forEach((segment) => {
+      const speaker = segment.dataset.speaker || "SPEAKER_UNKNOWN";
+      counts.set(speaker, (counts.get(speaker) || 0) + 1);
+    });
+
+    const speakers = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+
+    speakers.forEach((speaker, index) => {
+      if (!this.speakerColorMap.has(speaker)) {
+        this.speakerColorMap.set(speaker, index % 8);
+      }
+    });
+
+    this.applySpeakerColors();
+
+    if (speakers.length === 0) {
+      this.container.innerHTML = `<p class="muted">No speakers detected.</p>`;
+      return;
+    }
+
+    this.container.innerHTML = speakers
+      .map((speaker) => {
+        const colorIndex = this.speakerColorMap.get(speaker) || 0;
+        const activeClass = this.activeSpeaker === speaker ? "is-active" : "";
+
+        return `
+          <button
+            class="speaker-filter-button speaker-color-${colorIndex} ${activeClass}"
+            type="button"
+            data-speaker-filter="${TextUtils.escapeHtml(speaker)}">
+            <span>${TextUtils.escapeHtml(speaker)}</span>
+            <strong>${counts.get(speaker)}</strong>
+          </button>
+        `;
+      })
+      .join("");
+
+    this.applyFilter();
+  }
+
+  applySpeakerColors() {
+    this.editor.getSegments().forEach((segment) => {
+      const speaker = segment.dataset.speaker || "SPEAKER_UNKNOWN";
+      const colorIndex = this.speakerColorMap.get(speaker) || 0;
+      const speakerButton = segment.querySelector("[data-role='speaker']");
+
+      segment.dataset.speakerColor = String(colorIndex);
+
+      for (let index = 0; index < 8; index += 1) {
+        segment.classList.remove(`speaker-color-${index}`);
+        speakerButton?.classList.remove(`speaker-color-${index}`);
+      }
+
+      segment.classList.add(`speaker-color-${colorIndex}`);
+      speakerButton?.classList.add(`speaker-color-${colorIndex}`);
+    });
+  }
+
+  setActiveSpeaker(speaker) {
+    this.activeSpeaker = speaker || "all";
+
+    this.resetButton?.classList.toggle("is-active", this.activeSpeaker === "all");
+
+    this.container?.querySelectorAll("[data-speaker-filter]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.speakerFilter === this.activeSpeaker);
+    });
+
+    this.applyFilter();
+  }
+
+  applyFilter() {
+    this.editor.getSegments().forEach((segment) => {
+      const speaker = segment.dataset.speaker || "SPEAKER_UNKNOWN";
+      const isVisible = this.activeSpeaker === "all" || speaker === this.activeSpeaker;
+
+      segment.classList.toggle("segment-hidden", !isVisible);
+    });
+  }
+}
+
+class QualityManager {
+  constructor(editor) {
+    this.editor = editor;
+    this.scoreElement = document.getElementById("editorQualityScore");
+    this.summaryElement = document.getElementById("editorQualitySummary");
+  }
+
+  refreshFromSegments() {
+    const segments = this.editor.getSegments();
+    const total = segments.length || 1;
+    const warning = segments.filter((segment) => segment.dataset.quality === "warning").length;
+    const danger = segments.filter((segment) => segment.dataset.quality === "danger").length;
+    const score = Math.max(0, Math.round(100 - warning * 4 - danger * 9));
+
+    if (this.scoreElement && this.scoreElement.textContent.trim() === "—") {
+      this.scoreElement.textContent = String(score);
+    }
+
+    if (this.summaryElement && !this.summaryElement.textContent.trim()) {
+      this.summaryElement.textContent = `${warning + danger} segments need review.`;
+    }
   }
 }
 
@@ -481,6 +926,9 @@ class TranscriptEditor {
     this.audioPlayer = new AudioPlayer();
     this.history = new HistoryManager();
     this.speakerManager = new SpeakerManager(this);
+    this.speakerFilter = new SpeakerFilter(this);
+    this.qualityManager = new QualityManager(this);
+    this.waveform = new WaveformRenderer(this.audioPlayer, () => this.getSegments());
 
     this.activeSegment = null;
     this.inputHistoryTimer = null;
@@ -491,7 +939,13 @@ class TranscriptEditor {
     }
 
     this.bindEvents();
+    this.rebuildSpeakerUi();
+    this.qualityManager.refreshFromSegments();
     this.history.capture(this.serialize());
+
+    window.setTimeout(() => {
+      this.waveform.load();
+    }, 250);
   }
 
   bindEvents() {
@@ -517,7 +971,7 @@ class TranscriptEditor {
       const textEl = event.target.closest("[data-role='segment-text']");
 
       if (textEl) {
-        this.clearHighlightsForTextElement(textEl);
+        this.clearHighlightsForTextElement(textEl, false);
       }
     });
 
@@ -544,6 +998,10 @@ class TranscriptEditor {
     document.addEventListener("keydown", (event) => {
       this.handleGlobalKeydown(event);
     });
+  }
+
+  getSegments() {
+    return [...this.segmentsContainer.querySelectorAll(".segment-card")];
   }
 
   handleGlobalKeydown(event) {
@@ -602,6 +1060,7 @@ class TranscriptEditor {
 
       this.setActiveSegment(segmentCard);
       this.audioPlayer.jumpTo(start);
+      this.waveform.updateActiveSegment(segmentCard);
     }
   }
 
@@ -620,6 +1079,7 @@ class TranscriptEditor {
 
     if (event.key === "Enter") {
       event.preventDefault();
+      this.clearHighlightsForTextElement(textEl, true);
       this.splitSegment(segmentCard, CaretManager.getOffset(textEl));
       return;
     }
@@ -635,9 +1095,9 @@ class TranscriptEditor {
   }
 
   serialize() {
-    return [...this.segmentsContainer.querySelectorAll(".segment-card")].map((card, index) => {
+    return this.getSegments().map((card, index) => {
       const textEl = card.querySelector("[data-role='segment-text']");
-      const speaker = card.dataset.speaker || "Speaker";
+      const speaker = card.dataset.speaker || "SPEAKER_UNKNOWN";
 
       return {
         index,
@@ -645,8 +1105,12 @@ class TranscriptEditor {
         end: Number(card.dataset.end || card.dataset.start || "0"),
         speaker,
         originalSpeaker: card.dataset.originalSpeaker || speaker,
+        quality: card.dataset.quality || "normal",
+        qualityFlags: card.dataset.qualityFlags || "",
+        avgLogprob: card.dataset.avgLogprob || "",
+        noSpeechProb: card.dataset.noSpeechProb || "",
+        compressionRatio: card.dataset.compressionRatio || "",
         text: TextUtils.normalizeSpace(textEl?.textContent || ""),
-        flags: card.dataset.flags || "",
       };
     });
   }
@@ -658,24 +1122,37 @@ class TranscriptEditor {
         .join("");
 
       this.activeSegment = null;
+      this.rebuildSpeakerUi();
       this.applySearch(this.lastSearchQuery);
+      this.waveform.draw();
     });
   }
 
   createSegmentHtml(segment, index) {
     const start = Number(segment.start || 0);
     const end = Number(segment.end || start);
-    const speaker = segment.speaker || "Speaker";
+    const speaker = segment.speaker || "SPEAKER_UNKNOWN";
     const text = segment.text || "";
+    const quality = segment.quality || "normal";
+    const qualityFlags = segment.qualityFlags || "";
+
+    const flagChip = qualityFlags
+      ? `<span class="flag-chip">${TextUtils.escapeHtml(qualityFlags.replaceAll(",", ", "))}</span>`
+      : "";
 
     return `
       <article
-        class="segment-card transcript-segment"
+        class="segment-card transcript-segment quality-${TextUtils.escapeHtml(quality)}"
         data-segment-index="${index}"
         data-start="${start}"
         data-end="${end}"
         data-speaker="${TextUtils.escapeHtml(speaker)}"
-        data-original-speaker="${TextUtils.escapeHtml(segment.originalSpeaker || speaker)}">
+        data-original-speaker="${TextUtils.escapeHtml(segment.originalSpeaker || speaker)}"
+        data-quality="${TextUtils.escapeHtml(quality)}"
+        data-quality-flags="${TextUtils.escapeHtml(qualityFlags)}"
+        data-avg-logprob="${TextUtils.escapeHtml(segment.avgLogprob || "")}"
+        data-no-speech-prob="${TextUtils.escapeHtml(segment.noSpeechProb || "")}"
+        data-compression-ratio="${TextUtils.escapeHtml(segment.compressionRatio || "")}">
 
         <div class="segment-top">
           <button
@@ -693,6 +1170,12 @@ class TranscriptEditor {
             title="Rename speaker">
             ${TextUtils.escapeHtml(speaker)}
           </button>
+
+          <span class="quality-chip quality-chip-${TextUtils.escapeHtml(quality)}">
+            ${TextUtils.escapeHtml(quality)}
+          </span>
+
+          ${flagChip}
         </div>
 
         <div
@@ -725,7 +1208,7 @@ class TranscriptEditor {
   }
 
   redo() {
-    const snapshot = this.history.redo(this.serialize());
+    const snapshot = this.history.redo();
 
     if (snapshot) {
       this.restore(snapshot);
@@ -752,13 +1235,16 @@ class TranscriptEditor {
     const ratio = caretOffset / text.length;
     const splitTime = start + (end - start) * ratio;
 
-    const speaker = segmentCard.dataset.speaker || "Speaker";
+    const speaker = segmentCard.dataset.speaker || "SPEAKER_UNKNOWN";
     const originalSpeaker = segmentCard.dataset.originalSpeaker || speaker;
+    const quality = segmentCard.dataset.quality || "normal";
+    const qualityFlags = segmentCard.dataset.qualityFlags || "";
 
     textEl.textContent = before;
     segmentCard.dataset.end = String(splitTime);
 
     const timeChip = segmentCard.querySelector("[data-role='seek']");
+
     if (timeChip) {
       timeChip.textContent = `${start.toFixed(2)}s → ${splitTime.toFixed(2)}s`;
     }
@@ -768,6 +1254,8 @@ class TranscriptEditor {
       end,
       speaker,
       originalSpeaker,
+      quality,
+      qualityFlags,
       text: after,
     };
 
@@ -783,7 +1271,9 @@ class TranscriptEditor {
     CaretManager.setOffset(insertedText, 0);
 
     this.renumberSegments();
+    this.rebuildSpeakerUi();
     this.captureHistory();
+    this.waveform.draw();
   }
 
   mergeWithPrevious(segmentCard) {
@@ -799,6 +1289,9 @@ class TranscriptEditor {
     if (!currentTextEl || !previousTextEl) {
       return;
     }
+
+    this.clearHighlightsForTextElement(currentTextEl, true);
+    this.clearHighlightsForTextElement(previousTextEl, true);
 
     const previousText = TextUtils.normalizeSpace(previousTextEl.textContent || "");
     const currentText = TextUtils.normalizeSpace(currentTextEl.textContent || "");
@@ -821,15 +1314,17 @@ class TranscriptEditor {
     CaretManager.setOffset(previousTextEl, previousText.length + 1);
 
     this.renumberSegments();
+    this.rebuildSpeakerUi();
     this.captureHistory();
+    this.waveform.draw();
   }
 
   getSegmentIndex(segmentCard) {
-    return [...this.segmentsContainer.querySelectorAll(".segment-card")].indexOf(segmentCard);
+    return this.getSegments().indexOf(segmentCard);
   }
 
   renumberSegments() {
-    [...this.segmentsContainer.querySelectorAll(".segment-card")].forEach((card, index) => {
+    this.getSegments().forEach((card, index) => {
       card.dataset.segmentIndex = String(index);
     });
   }
@@ -845,17 +1340,23 @@ class TranscriptEditor {
   }
 
   renameSpeakerEverywhere(oldName, nextName) {
-    [...this.segmentsContainer.querySelectorAll(".segment-card")].forEach((card) => {
-      if ((card.dataset.speaker || "Speaker") === oldName) {
+    this.getSegments().forEach((card) => {
+      if ((card.dataset.speaker || "SPEAKER_UNKNOWN") === oldName) {
         this.renameSpeaker(card, nextName);
       }
     });
   }
 
-  syncActiveSegment(currentTime) {
-    const segments = [...this.segmentsContainer.querySelectorAll(".segment-card")];
+  rebuildSpeakerUi() {
+    this.speakerFilter.rebuild();
+  }
 
-    const active = segments.find((card) => {
+  syncActiveSegment(currentTime) {
+    const active = this.getSegments().find((card) => {
+      if (card.classList.contains("segment-hidden")) {
+        return false;
+      }
+
       const start = Number(card.dataset.start || "0");
       const end = Number(card.dataset.end || start);
 
@@ -864,6 +1365,7 @@ class TranscriptEditor {
 
     if (active && active !== this.activeSegment) {
       this.setActiveSegment(active, true);
+      this.waveform.updateActiveSegment(active);
     }
   }
 
@@ -887,10 +1389,9 @@ class TranscriptEditor {
     this.lastSearchQuery = query || "";
 
     const normalizedQuery = TextUtils.normalizeSpace(query);
-
     let matches = 0;
 
-    [...this.segmentsContainer.querySelectorAll(".segment-card")].forEach((card) => {
+    this.getSegments().forEach((card) => {
       const textEl = card.querySelector("[data-role='segment-text']");
 
       if (!textEl) {
@@ -927,21 +1428,26 @@ class TranscriptEditor {
     }
   }
 
-  clearHighlightsForTextElement(textEl) {
+  clearHighlightsForTextElement(textEl, keepCaret = false) {
+    const offset = CaretManager.getOffset(textEl);
     const plainText = textEl.textContent || "";
 
     textEl.innerHTML = TextUtils.escapeHtml(plainText);
-    CaretManager.setOffset(textEl, plainText.length);
+
+    if (keepCaret) {
+      CaretManager.setOffset(textEl, offset);
+    }
   }
 
   collectEditedText() {
     return this.serialize()
       .map((segment) => {
-        const speaker = segment.speaker && segment.speaker !== "Speaker"
-          ? `${segment.speaker}: `
-          : "";
+        const start = TimeFormatter.format(segment.start);
+        const end = TimeFormatter.format(segment.end);
+        const speaker = segment.speaker || "SPEAKER_UNKNOWN";
+        const flags = segment.qualityFlags ? ` [${segment.qualityFlags.replaceAll(",", " ")}]` : "";
 
-        return `${speaker}${segment.text}`;
+        return `[${start} → ${end}]${flags} ${speaker}: ${segment.text}`;
       })
       .filter(Boolean)
       .join("\n");
@@ -958,7 +1464,7 @@ class TranscriptEditor {
     const link = document.createElement("a");
 
     link.href = URL.createObjectURL(blob);
-    link.download = "edited_transcript.txt";
+    link.download = "edited_transcript_with_speakers.txt";
     link.click();
 
     URL.revokeObjectURL(link.href);

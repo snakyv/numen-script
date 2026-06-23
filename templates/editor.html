@@ -4,6 +4,9 @@
 {% block page_title %}Transcript editor{% endblock %}
 
 {% block content %}
+{% set quality_summary = result.settings.quality_summary or {} %}
+{% set audio_quality = result.audio_quality %}
+
 <section class="editor-toolbar panel">
   <div>
     <h2>{{ job.original_filename }}</h2>
@@ -31,23 +34,98 @@
 
 <section class="editor-studio" id="transcriptEditor">
   <aside class="panel editor-meta">
-    <h3>Quality</h3>
+    <section class="quality-overview" data-risk="{{ quality_summary.risk_level|default('unknown') }}">
+      <span class="quality-label">Quality score</span>
 
-    {% if result.settings.quality_summary %}
-      {% for key, value in result.settings.quality_summary.items() %}
+      <div class="quality-score-ring">
+        <strong id="editorQualityScore">{{ quality_summary.score|default("—") }}</strong>
+        <small>/ 100</small>
+      </div>
+
+      <p id="editorQualitySummary">
+        {{ quality_summary.review_recommendation|default("Quality data will appear after transcription analysis.") }}
+      </p>
+    </section>
+
+    <section class="quality-list">
+      <h3>Quality report</h3>
+
+      <div class="meta-row">
+        <span>Total segments</span>
+        <strong>{{ quality_summary.total_segments|default(result.segments|length) }}</strong>
+      </div>
+
+      <div class="meta-row">
+        <span>Flagged segments</span>
+        <strong>{{ quality_summary.flagged_segments|default(0) }}</strong>
+      </div>
+
+      <div class="meta-row">
+        <span>Low confidence</span>
+        <strong>{{ quality_summary.low_confidence_segments|default(0) }}</strong>
+      </div>
+
+      <div class="meta-row">
+        <span>Possible hallucinations</span>
+        <strong>{{ quality_summary.possible_hallucinations|default(0) }}</strong>
+      </div>
+
+      {% if audio_quality %}
         <div class="meta-row">
-          <span>{{ key }}</span>
-          <strong>{{ value }}</strong>
+          <span>Audio risk</span>
+          <strong>{{ audio_quality.risk_level }}</strong>
         </div>
-      {% endfor %}
-    {% else %}
-      <p class="muted">No quality summary.</p>
-    {% endif %}
 
-    {% if result.summary %}
-      <h3>Summary</h3>
-      <p>{{ result.summary.short_summary }}</p>
-    {% endif %}
+        {% if audio_quality.speech_seconds is not none %}
+          <div class="meta-row">
+            <span>Speech</span>
+            <strong>{{ audio_quality.speech_seconds|round(1) }}s</strong>
+          </div>
+        {% endif %}
+
+        {% if audio_quality.silence_seconds is not none %}
+          <div class="meta-row">
+            <span>Silence</span>
+            <strong>{{ audio_quality.silence_seconds|round(1) }}s</strong>
+          </div>
+        {% endif %}
+      {% endif %}
+    </section>
+
+    <section class="speaker-panel">
+      <div class="speaker-panel-header">
+        <h3>Speakers</h3>
+        <button class="speaker-filter-reset" id="speakerFilterReset" type="button">
+          All
+        </button>
+      </div>
+
+      <div class="speaker-filter-list" id="speakerFilterList">
+        <p class="muted">Speaker filters will be generated automatically.</p>
+      </div>
+    </section>
+
+    <section class="quality-legend">
+      <h3>Review legend</h3>
+
+      <div class="legend-row">
+        <span class="legend-dot quality-normal-dot"></span>
+        <strong>Normal</strong>
+        <small>Looks reliable</small>
+      </div>
+
+      <div class="legend-row">
+        <span class="legend-dot quality-warning-dot"></span>
+        <strong>Warning</strong>
+        <small>Needs review</small>
+      </div>
+
+      <div class="legend-row">
+        <span class="legend-dot quality-danger-dot"></span>
+        <strong>Danger</strong>
+        <small>Possible hallucination</small>
+      </div>
+    </section>
 
     <div class="editor-help">
       <h3>Shortcuts</h3>
@@ -85,7 +163,7 @@
         id="transcriptAudio"
         class="audio-element"
         preload="metadata"
-        src="/media/{{ job.id }}">
+        src="{{ job.media_url|default('/media/' ~ job.id) }}">
       </audio>
 
       <div class="audio-player-shell">
@@ -124,12 +202,24 @@
             <div class="player-progress-handle" id="editorProgressHandle"></div>
           </div>
 
-          <div class="waveform-placeholder" id="waveformMount">
-            <span>Waveform-ready timeline</span>
+          <div class="waveform-shell" id="waveformMount">
+            <canvas
+              id="waveformCanvas"
+              class="waveform-canvas"
+              height="120"
+              aria-label="Audio waveform">
+            </canvas>
+
+            <div class="waveform-playhead" id="waveformPlayhead"></div>
+            <div class="waveform-segment-highlight" id="waveformSegmentHighlight"></div>
+
+            <div class="waveform-loading" id="waveformStatus">
+              Building waveform locally...
+            </div>
           </div>
 
           <p class="player-status" id="editorPlayerStatus">
-            Click a segment to jump to its timestamp.
+            Click a segment or waveform area to jump through the audio.
           </p>
         </div>
       </div>
@@ -153,13 +243,35 @@
 
     <section class="segments" id="segments">
       {% for segment in result.segments %}
+        {% set flags = segment.quality_flags or [] %}
+        {% set danger_flags = ["possible_no_speech_hallucination", "high_compression_ratio", "too_much_text_for_duration", "repetition_risk"] %}
+        {% set is_danger = false %}
+        {% for flag in flags %}
+          {% if flag in danger_flags %}
+            {% set is_danger = true %}
+          {% endif %}
+        {% endfor %}
+
+        {% if is_danger %}
+          {% set quality_level = "danger" %}
+        {% elif flags %}
+          {% set quality_level = "warning" %}
+        {% else %}
+          {% set quality_level = "normal" %}
+        {% endif %}
+
         <article
-          class="segment-card transcript-segment"
+          class="segment-card transcript-segment quality-{{ quality_level }}"
           data-segment-index="{{ loop.index0 }}"
           data-start="{{ segment.start }}"
           data-end="{{ segment.end }}"
-          data-speaker="{{ segment.speaker or 'Speaker' }}"
-          data-original-speaker="{{ segment.speaker or 'Speaker' }}">
+          data-speaker="{{ segment.speaker or 'SPEAKER_UNKNOWN' }}"
+          data-original-speaker="{{ segment.speaker or 'SPEAKER_UNKNOWN' }}"
+          data-quality="{{ quality_level }}"
+          data-quality-flags="{{ flags|join(',') }}"
+          data-avg-logprob="{{ segment.avg_logprob if segment.avg_logprob is not none else '' }}"
+          data-no-speech-prob="{{ segment.no_speech_prob if segment.no_speech_prob is not none else '' }}"
+          data-compression-ratio="{{ segment.compression_ratio if segment.compression_ratio is not none else '' }}">
 
           <div class="segment-top">
             <button
@@ -175,11 +287,15 @@
               type="button"
               data-role="speaker"
               title="Rename speaker">
-              {{ segment.speaker or 'Speaker' }}
+              {{ segment.speaker or 'SPEAKER_UNKNOWN' }}
             </button>
 
-            {% if segment.quality_flags %}
-              <span class="flag-chip">{{ segment.quality_flags|join(', ') }}</span>
+            <span class="quality-chip quality-chip-{{ quality_level }}">
+              {{ quality_level }}
+            </span>
+
+            {% if flags %}
+              <span class="flag-chip">{{ flags|join(', ') }}</span>
             {% endif %}
           </div>
 
