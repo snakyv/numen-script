@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.core.models import AudioPreparationReport
+from app.core.models import AudioPreparationReport, AudioQualityReport
 from app.media.decoder import remove_file_silent
 from app.media.probe import run_command
 
@@ -106,6 +106,7 @@ def prepare_audio_for_transcription(
     normalize_audio: bool = True,
     remove_silence: bool = False,
     create_browser_preview: bool = True,
+    source_quality: AudioQualityReport | None = None,
 ) -> AudioPreparationReport:
     """
     Creates stable audio artifacts for ASR and the web editor.
@@ -124,6 +125,11 @@ def prepare_audio_for_transcription(
         source_path=str(input_path),
         sample_rate=sample_rate,
         channels=1,
+        source_duration_seconds=None if source_quality is None else source_quality.duration_seconds,
+        source_risk_level=None if source_quality is None else source_quality.risk_level,
+        source_speech_ratio=None if source_quality is None else source_quality.speech_ratio,
+        source_silence_ratio=None if source_quality is None else source_quality.silence_ratio,
+        source_estimated_snr_db=None if source_quality is None else source_quality.estimated_snr_db,
     )
 
     if not enabled:
@@ -152,6 +158,13 @@ def prepare_audio_for_transcription(
 
         report.prepared_audio_path = str(prepared_wav)
         report.used_for_transcription = True
+        if prepared_wav.exists():
+            try:
+                from app.media.probe import get_media_duration_seconds
+
+                report.prepared_duration_seconds = round(get_media_duration_seconds(prepared_wav), 3)
+            except Exception:
+                report.prepared_duration_seconds = None
 
         if create_browser_preview and _run_ffmpeg_to_mp3(prepared_wav, browser_mp3):
             report.browser_media_path = str(browser_mp3)

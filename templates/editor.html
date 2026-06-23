@@ -8,6 +8,7 @@
 {% set audio_quality = result.audio_quality or {} %}
 {% set audio_prep = result.audio_preparation or result.settings.audio_preparation or {} %}
 {% set retry_report = result.settings.retry_report or quality_summary.retry_report or {} %}
+{% set adaptive_strategy = result.settings.adaptive_strategy or result.adaptive_strategy or {} %}
 {% set review_priority_segments = quality_summary.review_priority_segments or [] %}
 {% set browser_preview_ready = audio_prep.browser_media_path is defined and audio_prep.browser_media_path %}
 {% set prepared_audio_ready = audio_prep.prepared_audio_path is defined and audio_prep.prepared_audio_path %}
@@ -67,6 +68,18 @@
     </section>
 
     <section class="analysis-dashboard">
+      {% if adaptive_strategy %}
+        <article class="audio-prep-card adaptive-strategy-card">
+          <span class="insight-kicker">Adaptive Strategy</span>
+          <strong>{{ adaptive_strategy.selected_profile|default(result.profile_name) }}</strong>
+          <p>{{ adaptive_strategy.reason|default("Manual profile selection was used.") }}</p>
+          <div class="insight-pills">
+            <span class="insight-pill is-gold">requested {{ adaptive_strategy.requested_profile|default("manual") }}</span>
+            <span class="insight-pill is-ready">{{ adaptive_strategy.selected_by|default("selector") }}</span>
+          </div>
+        </article>
+      {% endif %}
+
       <article class="audio-prep-card">
         <span class="insight-kicker">Smart Audio Prep</span>
 
@@ -482,6 +495,7 @@
   "audio_quality": audio_quality,
   "audio_preparation": audio_prep,
   "retry_report": retry_report,
+  "adaptive_strategy": adaptive_strategy,
   "review_priority_segments": review_priority_segments,
   "media_url": job.media_url|default('/media/' ~ job.id)
 }|tojson }}

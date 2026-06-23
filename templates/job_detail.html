@@ -38,6 +38,7 @@
     {% set audio_quality = job.result.audio_quality or {} %}
     {% set audio_prep = job.result.audio_preparation or job.result.settings.audio_preparation or {} %}
     {% set retry_report = job.result.settings.retry_report or quality_summary.retry_report or {} %}
+    {% set adaptive_strategy = job.result.settings.adaptive_strategy or job.result.adaptive_strategy or {} %}
     {% set audio_prepared = audio_prep.used_for_transcription|default(false) %}
     {% set browser_preview_ready = audio_prep.browser_media_path is defined and audio_prep.browser_media_path %}
     {% set retry_state = "Completed" if retry_report.enabled and retry_report.attempted|default(0) > 0 else ("Skipped" if retry_report.enabled else "Off") %}
@@ -59,6 +60,12 @@
           <span>Quality score</span>
           <strong>{{ quality_summary.score|default("—") }}</strong>
           <small>/ 100</small>
+        </article>
+
+        <article class="quality-insight-card">
+          <span>Adaptive profile</span>
+          <strong>{{ adaptive_strategy.selected_profile|default(job.result.profile_name|default(job.profile)) }}</strong>
+          <small>requested {{ adaptive_strategy.requested_profile|default(job.profile) }}</small>
         </article>
 
         <article class="quality-insight-card">
@@ -102,6 +109,12 @@
           </small>
         </article>
       </div>
+
+      {% if adaptive_strategy.reason %}
+        <p class="quality-recommendation">
+          Adaptive decision: {{ adaptive_strategy.reason }}
+        </p>
+      {% endif %}
 
       {% if quality_summary.review_recommendation %}
         <p class="quality-recommendation">

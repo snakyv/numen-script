@@ -63,6 +63,7 @@ class AudioQualityReport:
     codec_name: str | None = None
     format_name: str | None = None
     bit_rate: int | None = None
+    estimated_snr_db: float | None = None
     speech_ratio: float | None = None
     silence_ratio: float | None = None
     clipping_risk: bool = False
@@ -85,6 +86,12 @@ class AudioPreparationReport:
     channels: int | None = None
     filters: list[str] = field(default_factory=list)
     preview_format: str | None = None
+    source_duration_seconds: float | None = None
+    prepared_duration_seconds: float | None = None
+    source_risk_level: str | None = None
+    source_speech_ratio: float | None = None
+    source_silence_ratio: float | None = None
+    source_estimated_snr_db: float | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -120,6 +127,22 @@ class RuntimeSettings:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+
+
+@dataclass(slots=True)
+class HardwareResources:
+    """Runtime hardware snapshot used by adaptive profile selection."""
+
+    cuda_available: bool
+    cuda_device_count: int
+    cpu_count: int
+    supported_compute_types: dict[str, list[str]] = field(default_factory=dict)
+    cuda_name: str | None = None
+    cuda_vram_total_mb: int | None = None
+    cuda_vram_free_mb: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(slots=True)
@@ -222,6 +245,7 @@ class TranscriptResult:
     browser_media_path: str | None = None
     summary: dict[str, Any] | None = None
     pipeline_telemetry: PipelineTelemetry | None = None
+    adaptive_strategy: dict[str, Any] | None = None
 
     def full_text(self, include_speakers: bool = False) -> str:
         lines: list[str] = []
@@ -254,6 +278,7 @@ class TranscriptResult:
             "browser_media_path": self.browser_media_path,
             "summary": self.summary,
             "pipeline_telemetry": None if self.pipeline_telemetry is None else self.pipeline_telemetry.to_dict(),
+            "adaptive_strategy": self.adaptive_strategy,
             "segments": [s.to_dict() for s in self.segments],
         }
 

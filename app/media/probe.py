@@ -125,6 +125,7 @@ def _risk_from_values(
     *,
     mean_volume: float | None,
     max_volume: float | None,
+    estimated_snr_db: float | None,
     silence_ratio: float | None,
     channels: int | None,
 ) -> tuple[str, list[str], bool, bool]:
@@ -141,6 +142,10 @@ def _risk_from_values(
     if clipping_risk:
         risk_score += 3
         recommendations.append("Пик близко к 0 dB: возможны перегрузка или клиппинг.")
+
+    if estimated_snr_db is not None and estimated_snr_db < 10:
+        risk_score += 2
+        recommendations.append("Оценочный динамический запас низкий: рекомендуется audio enhance и retry.")
 
     if silence_ratio is not None and silence_ratio > 0.65:
         risk_score += 1
@@ -216,6 +221,10 @@ def analyze_audio_quality(input_path: Path, duration_seconds: float) -> AudioQua
         mean_volume = None
         max_volume = None
 
+    estimated_snr_db = None
+    if mean_volume is not None and max_volume is not None:
+        estimated_snr_db = round(max(0.0, max_volume - mean_volume), 3)
+
     silence_seconds = _detect_silence_seconds(input_path)
     speech_seconds = None
     silence_ratio = None
@@ -230,6 +239,7 @@ def analyze_audio_quality(input_path: Path, duration_seconds: float) -> AudioQua
     risk, recommendations, clipping_risk, low_volume_risk = _risk_from_values(
         mean_volume=mean_volume,
         max_volume=max_volume,
+        estimated_snr_db=estimated_snr_db,
         silence_ratio=silence_ratio,
         channels=channels,
     )
@@ -245,6 +255,7 @@ def analyze_audio_quality(input_path: Path, duration_seconds: float) -> AudioQua
         codec_name=codec_name,
         format_name=fmt.get("format_name"),
         bit_rate=bit_rate,
+        estimated_snr_db=estimated_snr_db,
         speech_ratio=speech_ratio,
         silence_ratio=silence_ratio,
         clipping_risk=clipping_risk,

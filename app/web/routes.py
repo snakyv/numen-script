@@ -43,6 +43,42 @@ def _int_or_none(value: str | None) -> int | None:
     return int(value) if value else None
 
 
+def _explicit_web_overrides(
+    *,
+    device: str,
+    engine: str,
+    model_size: str,
+    compute_type: str,
+    beam_size: str,
+    batch_size: str,
+    audio_enhance: str | None,
+    normalize_audio: str | None,
+    remove_silence: str | None,
+) -> tuple[str, ...]:
+    overrides: set[str] = set()
+
+    if device and device != "auto":
+        overrides.add("device")
+    if engine and engine != "profile":
+        overrides.add("engine")
+    if _none_if_blank(model_size):
+        overrides.add("model_size")
+    if _none_if_blank(compute_type):
+        overrides.add("compute_type")
+    if _none_if_blank(beam_size):
+        overrides.add("beam_size")
+    if _none_if_blank(batch_size):
+        overrides.add("batch_size")
+    if _bool_form(audio_enhance):
+        overrides.add("audio_enhance")
+    if _bool_form(normalize_audio):
+        overrides.add("normalize_audio")
+    if _bool_form(remove_silence):
+        overrides.add("remove_silence")
+
+    return tuple(sorted(overrides))
+
+
 def _safe_filename(filename: str) -> str:
     raw = Path(filename or "upload.wav").name.strip() or "upload.wav"
     suffix = Path(raw).suffix.lower()
@@ -120,6 +156,10 @@ def _run_transcription_job(
             progress_message="Completed",
             result=result.to_dict(),
             files={key: str(path) for key, path in saved.items()},
+            profile=result.profile_name,
+            device=result.device,
+            engine=result.settings.get("engine", config.engine or "profile"),
+            settings=result.settings,
             error=None,
         )
 
@@ -200,7 +240,7 @@ def register_web_routes(
     async def upload_file(
         request: Request,
         file: UploadFile = File(...),
-        profile: str = Form("draft"),
+        profile: str = Form("auto"),
         language: str = Form("auto"),
         device: str = Form("auto"),
         engine: str = Form("profile"),
@@ -246,6 +286,17 @@ def register_web_routes(
                 audio_enhance=_bool_form(audio_enhance),
                 normalize_audio=_bool_form(normalize_audio),
                 remove_silence=_bool_form(remove_silence),
+                explicit_overrides=_explicit_web_overrides(
+                    device=device,
+                    engine=engine,
+                    model_size=model_size,
+                    compute_type=compute_type,
+                    beam_size=beam_size,
+                    batch_size=batch_size,
+                    audio_enhance=audio_enhance,
+                    normalize_audio=normalize_audio,
+                    remove_silence=remove_silence,
+                ),
                 word_timestamps=True if _bool_form(word_timestamps) else base_config.word_timestamps,
                 summary=_bool_form(summary),
                 chapters=_bool_form(chapters),

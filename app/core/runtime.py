@@ -1,23 +1,29 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
 from typing import Any
 
 from app.core.config import AppConfig, get_profile_definition
-from app.core.models import RuntimeSettings
+from app.core.models import HardwareResources, RuntimeSettings
 
 
 class RuntimeResolutionError(RuntimeError):
     pass
 
 
-def _detect_cuda() -> bool:
+def _detect_cuda_device_count() -> int:
     try:
         import ctranslate2
 
-        return ctranslate2.get_cuda_device_count() > 0
+        return int(ctranslate2.get_cuda_device_count())
     except Exception:
-        return False
+        return 0
+
+
+def _detect_cuda() -> bool:
+    return _detect_cuda_device_count() > 0
 
 
 def _supported_compute_types(device: str) -> set[str]:
@@ -34,6 +40,104 @@ def _pick_first_supported(candidates: tuple[str, ...], supported: set[str]) -> s
         if candidate == "auto" or not supported or candidate in supported:
             return candidate
     return "auto"
+
+
+def _cuda_memory_from_torch() -> tuple[str | None, int | None, int | None]:
+    """Return CUDA name, total VRAM MB, and free VRAM MB when torch can report it."""
+
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None, None, None
+
+        index = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(index)
+        total_mb = int(props.total_memory // (1024 * 1024))
+        free_mb: int | None = None
+
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info(index)
+            free_mb = int(free_bytes // (1024 * 1024))
+        except Exception:
+            free_mb = None
+
+        return str(props.name), total_mb, free_mb
+    except Exception:
+        return None, None, None
+
+
+def _cuda_memory_from_nvidia_smi() -> tuple[str | None, int | None, int | None]:
+    """Fallback VRAM probe via nvidia-smi."""
+
+    command = [
+        "nvidia-smi",
+        "--query-gpu=name,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ]
+
+    try:
+        completed = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except Exception:
+        return None, None, None
+
+    first_line = (completed.stdout or "").splitlines()[0:1]
+    if not first_line:
+        return None, None, None
+
+    parts = [part.strip() for part in first_line[0].split(",")]
+    if len(parts) < 3:
+        return None, None, None
+
+    try:
+        return parts[0], int(float(parts[1])), int(float(parts[2]))
+    except ValueError:
+        return parts[0], None, None
+
+
+def detect_runtime_resources(logger: logging.Logger | None = None) -> HardwareResources:
+    """Collect lightweight runtime resources for adaptive profile selection."""
+
+    cuda_count = _detect_cuda_device_count()
+    cuda_available = cuda_count > 0
+    supported: dict[str, list[str]] = {
+        "cpu": sorted(_supported_compute_types("cpu")),
+    }
+
+    cuda_name: str | None = None
+    total_mb: int | None = None
+    free_mb: int | None = None
+
+    if cuda_available:
+        supported["cuda"] = sorted(_supported_compute_types("cuda"))
+        cuda_name, total_mb, free_mb = _cuda_memory_from_torch()
+        if total_mb is None:
+            cuda_name, total_mb, free_mb = _cuda_memory_from_nvidia_smi()
+
+    resources = HardwareResources(
+        cuda_available=cuda_available,
+        cuda_device_count=cuda_count,
+        cpu_count=os.cpu_count() or 1,
+        supported_compute_types=supported,
+        cuda_name=cuda_name,
+        cuda_vram_total_mb=total_mb,
+        cuda_vram_free_mb=free_mb,
+    )
+
+    if logger:
+        if resources.cuda_available:
+            logger.info(
+                "Hardware: cuda devices=%d name=%s vram_total=%sMB vram_free=%sMB cpu_cores=%d",
+                resources.cuda_device_count,
+                resources.cuda_name or "unknown",
+                resources.cuda_vram_total_mb if resources.cuda_vram_total_mb is not None else "unknown",
+                resources.cuda_vram_free_mb if resources.cuda_vram_free_mb is not None else "unknown",
+                resources.cpu_count,
+            )
+        else:
+            logger.info("Hardware: CPU only, cpu_cores=%d", resources.cpu_count)
+
+    return resources
 
 
 def resolve_runtime_settings(config: AppConfig, logger: logging.Logger | None = None) -> RuntimeSettings:

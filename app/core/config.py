@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import argparse
 import os
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-PROFILE_NAMES = ("max_quality", "balanced", "balanced_batch", "long_cpu", "draft")
+PROFILE_NAMES = ("auto", "max_quality", "balanced", "balanced_batch", "long_cpu", "draft")
 ENGINE_NAMES = ("standard", "batched")
 
 
@@ -118,6 +118,31 @@ class ProfileDefinition:
 
 
 PROFILE_DEFINITIONS: dict[str, ProfileDefinition] = {
+    "auto": ProfileDefinition(
+        name="auto",
+        description="Adaptive mode. Numen Script selects the best profile from audio quality, duration, and hardware.",
+        default_device="auto",
+        cpu_model_size="medium",
+        cuda_model_size="large-v3",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="standard",
+        batch_size=1,
+        beam_size=5,
+        best_of=5,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=500,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=250,
+        vad_max_speech_duration_s=45.0,
+        vad_speech_pad_ms=400,
+        chunk_length_seconds=900,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
     "max_quality": ProfileDefinition(
         name="max_quality",
         description="Максимальное качество. GPU: large-v3/float16, CPU: large-v3/int8 fallback.",
@@ -258,6 +283,43 @@ def iter_profile_descriptions() -> Iterable[ProfileDefinition]:
         yield PROFILE_DEFINITIONS[name]
 
 
+@dataclass(frozen=True, slots=True)
+class TranscriptionStrategy:
+    """Adaptive routing decision returned by AdaptiveProfileSelector.
+
+    The selector produces a selected profile plus conservative configuration
+    updates. Applying the strategy must respect explicit user overrides: fields
+    listed in ``explicit_overrides`` are never overwritten.
+    """
+
+    requested_profile: str
+    selected_profile: str
+    reason: str
+    reasons: tuple[str, ...]
+    updates: dict[str, Any]
+    explicit_overrides: tuple[str, ...] = ()
+    selected_by: str = "AdaptiveProfileSelector"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def effective_updates(self) -> dict[str, Any]:
+        """Return only updates that are allowed by explicit override rules."""
+
+        explicit = set(self.explicit_overrides)
+        return {key: value for key, value in self.updates.items() if key not in explicit}
+
+    def apply_to(self, config: "AppConfig") -> "AppConfig":
+        """Return a new AppConfig with this strategy applied."""
+
+        updates: dict[str, Any] = {
+            "profile": self.selected_profile,
+            "adaptive_strategy": self,
+        }
+        updates.update(self.effective_updates())
+        return replace(config, **updates)
+
+
 @dataclass(slots=True)
 class AppConfig:
     output_dir: Path
@@ -322,6 +384,8 @@ class AppConfig:
     confidence_retry_padding_seconds: float
     confidence_retry_min_improvement: int
     confidence_retry_beam_size: int | None
+    adaptive_strategy: TranscriptionStrategy | None
+    explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
     benchmark_reference_path: Path | None
     benchmark_output_path: Path | None
@@ -336,7 +400,7 @@ class AppConfig:
             output_dir=Path(_env_str("OUTPUT_DIR", "output")),
             log_dir=Path(_env_str("LOG_DIR", "logs")),
             temp_dir=Path(_env_str("TEMP_DIR", ".temp")),
-            profile=_env_str("PROFILE", "balanced").lower(),
+            profile=_env_str("PROFILE", "auto").lower(),
             resume=_env_bool("RESUME", False),
             language=_env_str("LANGUAGE", "auto").lower(),
             model_size=_env_optional_str("MODEL_SIZE"),
@@ -395,6 +459,8 @@ class AppConfig:
             confidence_retry_padding_seconds=_env_float("CONFIDENCE_RETRY_PADDING_SECONDS", 1.2),
             confidence_retry_min_improvement=_env_int("CONFIDENCE_RETRY_MIN_IMPROVEMENT", 2),
             confidence_retry_beam_size=_env_optional_int("CONFIDENCE_RETRY_BEAM_SIZE"),
+            adaptive_strategy=None,
+            explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
             benchmark_reference_path=None if _env_optional_str("BENCHMARK_REFERENCE_PATH") is None else Path(str(_env_optional_str("BENCHMARK_REFERENCE_PATH"))),
             benchmark_output_path=None if _env_optional_str("BENCHMARK_OUTPUT_PATH") is None else Path(str(_env_optional_str("BENCHMARK_OUTPUT_PATH"))),
@@ -406,11 +472,48 @@ class AppConfig:
 
     def merged_with_namespace(self, args: argparse.Namespace) -> "AppConfig":
         updates: dict[str, object] = {}
+        explicit_override_fields = {
+            "model_size",
+            "device",
+            "compute_type",
+            "engine",
+            "batch_size",
+            "beam_size",
+            "best_of",
+            "patience",
+            "temperature",
+            "vad_filter",
+            "vad_min_silence_duration_ms",
+            "vad_threshold",
+            "vad_min_speech_duration_ms",
+            "vad_max_speech_duration_s",
+            "vad_speech_pad_ms",
+            "chunk_length_seconds",
+            "chunk_overlap_seconds",
+            "word_timestamps",
+            "condition_on_previous_text",
+            "smart_audio_prep",
+            "audio_enhance",
+            "normalize_audio",
+            "remove_silence",
+            "confidence_retry",
+            "confidence_retry_max_segments",
+            "confidence_retry_padding_seconds",
+            "confidence_retry_min_improvement",
+            "confidence_retry_beam_size",
+        }
+        explicit = set(self.explicit_overrides)
+
         for field_name in self.__dataclass_fields__:  # type: ignore[attr-defined]
+            if field_name in {"adaptive_strategy", "explicit_overrides"}:
+                continue
             if hasattr(args, field_name):
                 value = getattr(args, field_name)
                 if value is not None:
                     updates[field_name] = value
+                    if field_name in explicit_override_fields:
+                        explicit.add(field_name)
+
         if "vocabulary_files" in updates:
             raw = updates["vocabulary_files"]
             updates["vocabulary_files"] = tuple(Path(p) for p in raw) if raw else ()
@@ -434,6 +537,8 @@ class AppConfig:
             updates["log_dir"] = Path(str(updates["log_dir"]))
         if "temp_dir" in updates and updates["temp_dir"]:
             updates["temp_dir"] = Path(str(updates["temp_dir"]))
+
+        updates["explicit_overrides"] = tuple(sorted(explicit))
         return replace(self, **updates)
 
     def validate(self) -> None:

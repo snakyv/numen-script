@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from app.asr.model_manager import build_asr_engine
-from app.core.config import AppConfig
+from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.exceptions import OptionalFeatureError
-from app.core.models import AudioPreparationReport, PipelineTelemetry, TranscriptResult, TranscriptSegment
-from app.core.runtime import resolve_runtime_settings
+from app.core.models import AudioPreparationReport, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
+from app.core.profile_selector import AdaptiveProfileSelector
+from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
 from app.export.exporters import export_all, export_txt, export_txt_with_timestamps
@@ -37,12 +38,63 @@ class LocalTranscriber:
         self.config = config
         self.config.validate()
         self.logger = logger
-        self.runtime = resolve_runtime_settings(config, logger)
+        self.requested_profile = config.profile
         vocabulary = load_vocabulary(config.vocabulary_files)
         self.initial_prompt = build_initial_prompt(config.initial_prompt, vocabulary)
-        self.runtime.initial_prompt = self.initial_prompt
         self.corrections = CorrectionDictionary.from_json(config.correction_dict)
-        self.engine = build_asr_engine(self.runtime, config, logger)
+        self.runtime: RuntimeSettings | None = None
+        self.engine = None
+
+        if self.config.profile != "auto":
+            self._configure_runtime_and_engine(self.config)
+
+    def _configure_runtime_and_engine(self, config: AppConfig) -> None:
+        """Resolve runtime settings and lazily load the ASR engine."""
+
+        self.config = config
+        self.config.validate()
+        self.runtime = resolve_runtime_settings(self.config, self.logger)
+        self.runtime.initial_prompt = self.initial_prompt
+        self.engine = build_asr_engine(self.runtime, self.config, self.logger)
+
+    def _ensure_runtime_ready(self) -> None:
+        if self.runtime is None or self.engine is None:
+            if self.config.profile == "auto":
+                raise RuntimeError("Adaptive profile was not resolved before ASR engine initialization.")
+            self._configure_runtime_and_engine(self.config)
+
+    def _select_adaptive_strategy_if_needed(
+        self,
+        *,
+        input_file: Path,
+        audio_quality,
+    ) -> TranscriptionStrategy | None:
+        """Resolve profile=auto after the first audio probe and before model loading."""
+
+        if self.config.profile != "auto":
+            self._ensure_runtime_ready()
+            return None
+
+        hardware = detect_runtime_resources(self.logger)
+        selector = AdaptiveProfileSelector()
+        strategy = selector.select(
+            config=self.config,
+            audio_quality=audio_quality,
+            hardware=hardware,
+        )
+
+        self.logger.info(
+            "Adaptive profile selected: requested=%s selected=%s input=%s",
+            strategy.requested_profile,
+            strategy.selected_profile,
+            input_file.name if self.config.privacy_mode else input_file,
+        )
+        for reason in strategy.reasons:
+            self.logger.info("Adaptive decision: %s", reason)
+
+        effective_config = strategy.apply_to(self.config)
+        self._configure_runtime_and_engine(effective_config)
+        return strategy
 
     @staticmethod
     def _deduplicate_segments(segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
@@ -103,6 +155,7 @@ class LocalTranscriber:
         payload: dict[str, Any] = {
             **self.runtime.to_dict(),
             "sample_rate": self.config.sample_rate,
+            "requested_profile": self.requested_profile,
             "smart_audio_prep": self.config.smart_audio_prep,
             "confidence_retry": self.config.confidence_retry,
             "speech_windows_total": speech_windows_total,
@@ -126,6 +179,9 @@ class LocalTranscriber:
 
         if diarization_report is not None:
             payload["diarization_report"] = diarization_report
+
+        if self.config.adaptive_strategy is not None:
+            payload["adaptive_strategy"] = self.config.adaptive_strategy.to_dict()
 
         return payload
 
@@ -165,9 +221,10 @@ class LocalTranscriber:
             prepared_audio_path=None if audio_preparation is None else audio_preparation.prepared_audio_path,
             browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
             summary=None,
+            adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
         )
 
-    def _prepare_audio(self, input_file: Path, paths) -> tuple[Path, AudioPreparationReport | None]:
+    def _prepare_audio(self, input_file: Path, paths, audio_quality=None) -> tuple[Path, AudioPreparationReport | None]:
         media_dir = ensure_directory(paths.base_dir / "media")
 
         if not self.config.smart_audio_prep:
@@ -177,6 +234,7 @@ class LocalTranscriber:
                 sample_rate=self.config.sample_rate,
                 enabled=False,
                 create_browser_preview=False,
+                source_quality=audio_quality,
             )
             return input_file, report
 
@@ -189,6 +247,7 @@ class LocalTranscriber:
             normalize_audio=True if not self.config.audio_enhance else self.config.normalize_audio,
             remove_silence=self.config.remove_silence,
             create_browser_preview=self.config.create_browser_preview,
+            source_quality=audio_quality,
         )
 
         if report.used_for_transcription and report.prepared_audio_path:
@@ -369,7 +428,9 @@ class LocalTranscriber:
         paths = build_output_paths(self.config.output_dir, input_file)
         temp_root = ensure_directory(self.config.temp_dir / sanitize_filename(input_file.stem))
         audio_quality = analyze_audio_quality(input_file, original_duration)
-        source_audio, audio_preparation = self._prepare_audio(input_file, paths)
+        adaptive_strategy = self._select_adaptive_strategy_if_needed(input_file=input_file, audio_quality=audio_quality)
+        self._ensure_runtime_ready()
+        source_audio, audio_preparation = self._prepare_audio(input_file, paths, audio_quality)
         transcription_duration = get_media_duration_seconds(source_audio)
         chunk_plan = build_chunk_plan(transcription_duration, self.runtime.chunk_length_seconds, self.runtime.chunk_overlap_seconds)
 
@@ -425,6 +486,7 @@ class LocalTranscriber:
                     **self.runtime.to_dict(),
                     "audio_preparation": None if audio_preparation is None else audio_preparation.to_dict(),
                     "transcription_input_file": str(source_audio),
+                    "adaptive_strategy": None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
                 },
                 chunks=[
                     {
@@ -637,6 +699,7 @@ class LocalTranscriber:
                 browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
                 summary=summary_payload,
                 pipeline_telemetry=pipeline_telemetry,
+                adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
             )
             saved = export_all(result, paths, self.config)
             if audio_preparation and audio_preparation.prepared_audio_path:
@@ -652,6 +715,7 @@ class LocalTranscriber:
             manifest["pipeline_metrics"] = pipeline_telemetry.to_dict()
             manifest["chunk_telemetry"] = chunk_telemetry
             manifest["diarization_report"] = diarization_report
+            manifest["adaptive_strategy"] = None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
             store.save(manifest)
             return result, saved
         finally:

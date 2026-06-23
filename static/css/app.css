@@ -2501,3 +2501,15 @@ textarea {
     grid-column: span 1;
   }
 }
+
+/* Adaptive strategy UI */
+.adaptive-strategy-card {
+  border-color: rgba(184, 138, 45, 0.22);
+  background:
+    radial-gradient(circle at 90% 0%, rgba(241, 223, 174, 0.44), transparent 36%),
+    linear-gradient(180deg, #ffffff, #fff8e7);
+}
+
+.adaptive-strategy-card strong {
+  color: var(--gold-deep);
+}

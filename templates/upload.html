@@ -27,7 +27,7 @@
     <div class="panel-header compact">
       <div>
         <h2>Recognition settings</h2>
-        <p>Choose a fast draft mode first, then increase quality once the workflow is verified.</p>
+        <p>Use Auto for adaptive profile selection, or override settings manually when needed.</p>
       </div>
     </div>
 
@@ -36,11 +36,12 @@
         Profile
         <select name="profile">
           {% for profile in profiles %}
-            <option value="{{ profile }}" {% if profile =='draft' %}selected{% endif %}>
+            <option value="{{ profile }}" {% if profile == default_config.profile %}selected{% endif %}>
               {{ profile }}
             </option>
           {% endfor %}
         </select>
+        <small class="muted">Auto chooses the best profile from duration, audio quality, and hardware.</small>
       </label>
 
       <label>
