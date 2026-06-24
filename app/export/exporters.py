@@ -134,6 +134,7 @@ def export_html(result: TranscriptResult, output_path: Path) -> None:
             f"</section>"
         )
     title = html.escape(Path(result.input_file).name)
+    newline_separator = json.dumps("\n")
     doc = f"""<!doctype html>
 <html lang="ru">
 <head>
@@ -157,7 +158,7 @@ button {{ border:0; border-radius:8px; padding:8px 12px; cursor:pointer; }}
 <script>
 function downloadText() {{
   const lines = [...document.querySelectorAll('.segment')].map(s => s.querySelector('textarea').value.trim()).filter(Boolean);
-  const blob = new Blob([lines.join('\n')], {{type:'text/plain;charset=utf-8'}});
+  const blob = new Blob([lines.join({newline_separator})], {{type:'text/plain;charset=utf-8'}});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'edited_transcript.txt';

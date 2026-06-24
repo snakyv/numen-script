@@ -1,5 +1,4 @@
 import mimetypes
-import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,9 +18,11 @@ from fastapi.templating import Jinja2Templates
 
 from app.core.config import AppConfig, ENGINE_NAMES, PROFILE_NAMES
 from app.core.pipeline import LocalTranscriber
+from app.core.exceptions import MediaError
 from app.media.file_utils import MEDIA_EXTENSIONS, validate_input_file
+from app.media.probe import get_media_duration_seconds
+from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob, utc_now
 from app.ui.logger import setup_logger
-from app.web.job_store import LocalJobStore, WebJob, utc_now
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -89,6 +90,85 @@ def _safe_filename(filename: str) -> str:
     return raw
 
 
+
+
+def _format_size_limit(size_bytes: int) -> str:
+    gib = size_bytes / (1024 ** 3)
+    if gib >= 1:
+        return f"{gib:.2f} GB"
+    mib = size_bytes / (1024 ** 2)
+    return f"{mib:.0f} MB"
+
+
+async def _save_upload_with_limit(
+    upload: UploadFile,
+    destination: Path,
+    *,
+    max_bytes: int,
+) -> int:
+    """Stream an UploadFile to disk while enforcing a hard size limit."""
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    bytes_written = 0
+    chunk_size = 1024 * 1024
+
+    try:
+        with destination.open("wb") as target:
+            while True:
+                chunk = await upload.read(chunk_size)
+
+                if not chunk:
+                    break
+
+                bytes_written += len(chunk)
+
+                if bytes_written > max_bytes:
+                    raise ValueError(
+                        "Uploaded file is too large. "
+                        f"Limit: {_format_size_limit(max_bytes)}."
+                    )
+
+                target.write(chunk)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    finally:
+        await upload.close()
+
+    if bytes_written <= 0:
+        destination.unlink(missing_ok=True)
+        raise ValueError("Uploaded file is empty.")
+
+    return bytes_written
+
+
+def _validate_uploaded_media_limits(
+    path: Path,
+    *,
+    max_duration_seconds: int,
+) -> float:
+    """Validate media duration with ffprobe before accepting a job."""
+
+    try:
+        duration = get_media_duration_seconds(path)
+    except MediaError as exc:
+        path.unlink(missing_ok=True)
+        raise ValueError(f"Could not inspect uploaded media with ffprobe: {exc}") from exc
+
+    if duration <= 0:
+        path.unlink(missing_ok=True)
+        raise ValueError("Uploaded file has no measurable media duration.")
+
+    if duration > max_duration_seconds:
+        path.unlink(missing_ok=True)
+        raise ValueError(
+            "Uploaded media is too long. "
+            f"Limit: {max_duration_seconds} seconds, got: {duration:.1f} seconds."
+        )
+
+    return duration
+
+
 def _safe_header_filename(filename: str) -> str:
     return (
         Path(filename).name
@@ -130,13 +210,14 @@ def _run_transcription_job(
     job_id: str,
     input_path: Path,
     config: AppConfig,
-    store: LocalJobStore,
+    store: JobRepository,
 ) -> None:
     store.update(
         job_id,
         status="running",
         progress_message="Loading model and preparing audio...",
     )
+    store.add_event(job_id, "running", "Loading model and preparing audio...")
 
     logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
 
@@ -147,6 +228,7 @@ def _run_transcription_job(
             job_id,
             progress_message="Transcribing audio/video...",
         )
+        store.add_event(job_id, "transcribing", "Transcribing audio/video...")
 
         result, saved = transcriber.transcribe_file(validate_input_file(input_path))
 
@@ -163,6 +245,16 @@ def _run_transcription_job(
             error=None,
         )
 
+        telemetry = result.pipeline_telemetry
+        if telemetry is not None:
+            store.add_metrics(
+                job_id,
+                execution_time=telemetry.processing_seconds,
+                chunks_processed=telemetry.chunk_count,
+            )
+
+        store.add_event(job_id, "done", "Completed")
+
     except Exception as exc:
         store.update(
             job_id,
@@ -170,6 +262,7 @@ def _run_transcription_job(
             progress_message="Failed",
             error=str(exc),
         )
+        store.add_event(job_id, "failed", str(exc))
 
 
 def register_web_routes(
@@ -180,7 +273,7 @@ def register_web_routes(
     executor = executor or ThreadPoolExecutor(max_workers=2)
 
     upload_dir = base_config.temp_dir / "web_uploads"
-    store = LocalJobStore(base_config.temp_dir / "web_jobs" / "jobs.json")
+    store = SQLiteJobRepository(base_config.job_db_path)
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -270,8 +363,15 @@ def register_web_routes(
 
             destination = job_dir / filename
 
-            with destination.open("wb") as target:
-                shutil.copyfileobj(file.file, target)
+            upload_size = await _save_upload_with_limit(
+                file,
+                destination,
+                max_bytes=base_config.max_upload_bytes,
+            )
+            media_duration = _validate_uploaded_media_limits(
+                destination,
+                max_duration_seconds=base_config.max_media_duration_seconds,
+            )
 
             config = replace(
                 base_config,
@@ -342,6 +442,8 @@ def register_web_routes(
                     "keywords": config.keywords,
                     "diarize": config.diarize,
                     "export_docx": config.export_docx,
+                    "upload_size_bytes": upload_size,
+                    "media_duration_seconds": media_duration,
                 },
             )
 
@@ -540,8 +642,15 @@ def register_web_routes(
 
         destination = job_dir / filename
 
-        with destination.open("wb") as target:
-            shutil.copyfileobj(file.file, target)
+        upload_size = await _save_upload_with_limit(
+            file,
+            destination,
+            max_bytes=base_config.max_upload_bytes,
+        )
+        media_duration = _validate_uploaded_media_limits(
+            destination,
+            max_duration_seconds=base_config.max_media_duration_seconds,
+        )
 
         now = utc_now()
 
@@ -556,6 +665,10 @@ def register_web_routes(
             language=base_config.language,
             device=base_config.device or "auto",
             engine=base_config.engine or "profile",
+            settings={
+                "upload_size_bytes": upload_size,
+                "media_duration_seconds": media_duration,
+            },
         )
 
         store.create(job)
@@ -585,8 +698,15 @@ def register_web_routes(
 
         destination = job_dir / filename
 
-        with destination.open("wb") as target:
-            shutil.copyfileobj(file.file, target)
+        await _save_upload_with_limit(
+            file,
+            destination,
+            max_bytes=base_config.max_upload_bytes,
+        )
+        _validate_uploaded_media_limits(
+            destination,
+            max_duration_seconds=base_config.max_media_duration_seconds,
+        )
 
         logger = setup_logger(
             base_config.log_dir,

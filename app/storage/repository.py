@@ -1,0 +1,570 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, select, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+from sqlalchemy.types import JSON
+
+JobStatus = Literal["queued", "running", "processing", "done", "completed", "failed", "cancelled"]
+
+
+def utc_datetime() -> datetime:
+    """Return a timezone-aware UTC datetime."""
+
+    return datetime.now(timezone.utc)
+
+
+def utc_now() -> str:
+    """Return an ISO-8601 UTC timestamp for UI-facing payloads."""
+
+    return utc_datetime().isoformat(timespec="seconds")
+
+
+def _parse_datetime(value: str | datetime | None) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+    if not value:
+        return utc_datetime()
+
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return utc_datetime()
+
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _format_datetime(value: datetime | None) -> str:
+    if value is None:
+        return utc_now()
+
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+@dataclass(slots=True)
+class WebJob:
+    """UI/API DTO for a transcription job.
+
+    The web templates and current API already operate on this shape. Keeping it
+    as a dataclass lets us swap persistence backends without leaking SQLAlchemy
+    ORM objects into the rest of the application.
+    """
+
+    id: str
+    status: str
+    original_filename: str
+    uploaded_path: str
+    created_at: str
+    updated_at: str
+    profile: str = "balanced"
+    language: str = "auto"
+    device: str = "auto"
+    engine: str = "profile"
+    progress_message: str = "Queued"
+    error: str | None = None
+    result: dict[str, Any] | None = None
+    files: dict[str, str] = field(default_factory=dict)
+    settings: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class JobEvent:
+    id: int | None
+    job_id: str
+    stage: str
+    message: str
+    timestamp: str
+
+
+@dataclass(frozen=True, slots=True)
+class JobMetrics:
+    id: int | None
+    job_id: str
+    execution_time: float | None = None
+    chunks_processed: int | None = None
+    created_at: str = field(default_factory=utc_now)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class JobRow(Base):
+    __tablename__ = "jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+    # Required production state fields.
+    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    params: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+
+    # UI/API compatibility fields.
+    original_filename: Mapped[str] = mapped_column(Text, nullable=False)
+    profile: Mapped[str] = mapped_column(String(64), default="balanced", nullable=False)
+    language: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
+    device: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
+    engine: Mapped[str] = mapped_column(String(32), default="profile", nullable=False)
+    progress_message: Mapped[str] = mapped_column(Text, default="Queued", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    files: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, nullable=False)
+    settings: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+
+    events: Mapped[list["JobEventRow"]] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    metrics: Mapped[list["JobMetricRow"]] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class JobEventRow(Base):
+    __tablename__ = "job_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    stage: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+    job: Mapped[JobRow] = relationship(back_populates="events")
+
+
+class JobMetricRow(Base):
+    __tablename__ = "job_metrics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    execution_time: Mapped[float | None] = mapped_column(nullable=True)
+    chunks_processed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+    job: Mapped[JobRow] = relationship(back_populates="metrics")
+
+
+class JobRepository(ABC):
+    """Persistence boundary for web/API transcription jobs.
+
+    Implementations must keep this interface stable so the web layer can move
+    from SQLite to PostgreSQL without changing route handlers or templates.
+    """
+
+    @abstractmethod
+    def create(self, job: WebJob) -> WebJob:
+        raise NotImplementedError
+
+    @abstractmethod
+    def upsert(self, job: WebJob) -> WebJob:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get(self, job_id: str) -> WebJob | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def update(self, job_id: str, **fields: Any) -> WebJob | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list(self, limit: int = 100) -> list[WebJob]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def delete(self, job_id: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
+        raise NotImplementedError
+
+    @abstractmethod
+    def add_metrics(
+        self,
+        job_id: str,
+        *,
+        execution_time: float | None = None,
+        chunks_processed: int | None = None,
+    ) -> JobMetrics:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
+        raise NotImplementedError
+
+
+class SQLiteJobRepository(JobRepository):
+    """SQLite-backed job repository using SQLAlchemy 2.0.
+
+    SQLite is intentionally used as the local production-safety baseline: it is
+    transactional, resilient to process restarts, and close enough to a relational
+    PostgreSQL model to preserve a clean migration path.
+    """
+
+    def __init__(self, db_path: Path | str, *, echo: bool = False) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.engine: Engine = create_engine(
+            f"sqlite:///{self.db_path.as_posix()}",
+            echo=echo,
+            future=True,
+            connect_args={"check_same_thread": False},
+        )
+        self.session_factory = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
+        Base.metadata.create_all(self.engine)
+
+    def create(self, job: WebJob) -> WebJob:
+        with self.session_factory.begin() as session:
+            existing = session.get(JobRow, job.id)
+            if existing is not None:
+                raise ValueError(f"Job already exists: {job.id}")
+
+            row = self._row_from_job(job)
+            session.add(row)
+            session.flush()
+            self._add_event_row(session, job.id, "created", job.progress_message or "Queued")
+
+        return job
+
+    def upsert(self, job: WebJob) -> WebJob:
+        with self.session_factory.begin() as session:
+            existing = session.get(JobRow, job.id)
+            job.updated_at = utc_now()
+
+            if existing is None:
+                session.add(self._row_from_job(job))
+            else:
+                self._apply_job_to_row(existing, job)
+
+            self._add_event_row(session, job.id, "upsert", job.progress_message or job.status)
+
+        return job
+
+    def get(self, job_id: str) -> WebJob | None:
+        with self.session_factory() as session:
+            row = session.get(JobRow, job_id)
+            return self._job_from_row(row) if row is not None else None
+
+    def update(self, job_id: str, **fields: Any) -> WebJob | None:
+        with self.session_factory.begin() as session:
+            row = session.get(JobRow, job_id)
+
+            if row is None:
+                return None
+
+            allowed = {
+                "status",
+                "original_filename",
+                "uploaded_path",
+                "profile",
+                "language",
+                "device",
+                "engine",
+                "progress_message",
+                "error",
+                "result",
+                "files",
+                "settings",
+            }
+
+            for key, value in fields.items():
+                if key == "uploaded_path":
+                    row.file_path = str(value)
+                elif key in allowed and hasattr(row, key):
+                    setattr(row, key, value)
+
+            row.updated_at = utc_datetime()
+
+            stage = str(fields.get("status") or fields.get("stage") or "update")
+            message = str(fields.get("progress_message") or fields.get("error") or stage)
+            self._add_event_row(session, job_id, stage, message)
+            session.flush()
+            return self._job_from_row(row)
+
+    def list(self, limit: int = 100) -> list[WebJob]:
+        with self.session_factory() as session:
+            rows = session.scalars(
+                select(JobRow)
+                .order_by(JobRow.created_at.desc())
+                .limit(max(1, int(limit)))
+            ).all()
+            return [self._job_from_row(row) for row in rows]
+
+    def delete(self, job_id: str) -> bool:
+        with self.session_factory.begin() as session:
+            result = session.execute(delete(JobRow).where(JobRow.id == job_id))
+            return bool(result.rowcount)
+
+    def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
+        with self.session_factory.begin() as session:
+            row = self._add_event_row(session, job_id, stage, message)
+            session.flush()
+            return self._event_from_row(row)
+
+    def add_metrics(
+        self,
+        job_id: str,
+        *,
+        execution_time: float | None = None,
+        chunks_processed: int | None = None,
+    ) -> JobMetrics:
+        with self.session_factory.begin() as session:
+            row = JobMetricRow(
+                job_id=job_id,
+                execution_time=execution_time,
+                chunks_processed=chunks_processed,
+                created_at=utc_datetime(),
+            )
+            session.add(row)
+            session.flush()
+            return self._metrics_from_row(row)
+
+    def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
+        with self.session_factory() as session:
+            rows = session.scalars(
+                select(JobEventRow)
+                .where(JobEventRow.job_id == job_id)
+                .order_by(JobEventRow.timestamp.desc())
+                .limit(max(1, int(limit)))
+            ).all()
+            return [self._event_from_row(row) for row in rows]
+
+    def get_next_queued(self) -> WebJob | None:
+        """Return the oldest queued job.
+
+        This is not used by Sprint 1/2 routes yet, but keeps the repository ready
+        for Phase 3's local worker loop without changing the persistence API.
+        """
+
+        with self.session_factory() as session:
+            row = session.scalars(
+                select(JobRow)
+                .where(JobRow.status == "queued")
+                .order_by(JobRow.created_at.asc())
+                .limit(1)
+            ).first()
+            return self._job_from_row(row) if row is not None else None
+
+    def claim_next_queued(self, *, worker_id: str = "local") -> WebJob | None:
+        """Atomically mark the oldest queued job as processing.
+
+        SQLite does not provide the same row-locking semantics as PostgreSQL, but
+        the transaction is sufficient for the single-process local worker planned
+        in Phase 3. PostgreSQL can later implement SELECT ... FOR UPDATE SKIP LOCKED.
+        """
+
+        with self.session_factory.begin() as session:
+            row = session.scalars(
+                select(JobRow)
+                .where(JobRow.status == "queued")
+                .order_by(JobRow.created_at.asc())
+                .limit(1)
+            ).first()
+
+            if row is None:
+                return None
+
+            row.status = "processing"
+            row.progress_message = f"Claimed by {worker_id}"
+            row.updated_at = utc_datetime()
+            self._add_event_row(session, row.id, "processing", row.progress_message)
+            session.flush()
+            return self._job_from_row(row)
+
+    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
+        """Fail running jobs that were abandoned by a crashed local process."""
+
+        cutoff = utc_datetime().timestamp() - max(0, older_than_seconds)
+        failed = 0
+
+        with self.session_factory.begin() as session:
+            rows = session.scalars(
+                select(JobRow).where(JobRow.status.in_(["running", "processing"]))
+            ).all()
+
+            for row in rows:
+                if row.updated_at.timestamp() >= cutoff:
+                    continue
+                row.status = "failed"
+                row.error = "Job was abandoned by a previous process."
+                row.progress_message = "Failed: abandoned job"
+                row.updated_at = utc_datetime()
+                self._add_event_row(session, row.id, "failed", row.error)
+                failed += 1
+
+        return failed
+
+    def _row_from_job(self, job: WebJob) -> JobRow:
+        return JobRow(
+            id=job.id,
+            status=job.status,
+            created_at=_parse_datetime(job.created_at),
+            updated_at=_parse_datetime(job.updated_at),
+            file_path=job.uploaded_path,
+            params=self._params_from_job(job),
+            original_filename=job.original_filename,
+            profile=job.profile,
+            language=job.language,
+            device=job.device,
+            engine=job.engine,
+            progress_message=job.progress_message,
+            error=job.error,
+            result=job.result,
+            files=job.files or {},
+            settings=job.settings or {},
+        )
+
+    def _apply_job_to_row(self, row: JobRow, job: WebJob) -> None:
+        row.status = job.status
+        row.created_at = _parse_datetime(job.created_at)
+        row.updated_at = _parse_datetime(job.updated_at)
+        row.file_path = job.uploaded_path
+        row.params = self._params_from_job(job)
+        row.original_filename = job.original_filename
+        row.profile = job.profile
+        row.language = job.language
+        row.device = job.device
+        row.engine = job.engine
+        row.progress_message = job.progress_message
+        row.error = job.error
+        row.result = job.result
+        row.files = job.files or {}
+        row.settings = job.settings or {}
+
+    def _job_from_row(self, row: JobRow) -> WebJob:
+        return WebJob(
+            id=row.id,
+            status=row.status,
+            original_filename=row.original_filename,
+            uploaded_path=row.file_path,
+            created_at=_format_datetime(row.created_at),
+            updated_at=_format_datetime(row.updated_at),
+            profile=row.profile,
+            language=row.language,
+            device=row.device,
+            engine=row.engine,
+            progress_message=row.progress_message,
+            error=row.error,
+            result=dict(row.result) if row.result else None,
+            files=dict(row.files or {}),
+            settings=dict(row.settings or {}),
+        )
+
+    def _params_from_job(self, job: WebJob) -> dict[str, Any]:
+        return {
+            "profile": job.profile,
+            "language": job.language,
+            "device": job.device,
+            "engine": job.engine,
+            "settings": job.settings or {},
+            "original_filename": job.original_filename,
+        }
+
+    def _add_event_row(self, session: Session, job_id: str, stage: str, message: str) -> JobEventRow:
+        row = JobEventRow(
+            job_id=job_id,
+            stage=str(stage)[:128] or "event",
+            message=str(message),
+            timestamp=utc_datetime(),
+        )
+        session.add(row)
+        return row
+
+    def _event_from_row(self, row: JobEventRow) -> JobEvent:
+        return JobEvent(
+            id=row.id,
+            job_id=row.job_id,
+            stage=row.stage,
+            message=row.message,
+            timestamp=_format_datetime(row.timestamp),
+        )
+
+    def _metrics_from_row(self, row: JobMetricRow) -> JobMetrics:
+        return JobMetrics(
+            id=row.id,
+            job_id=row.job_id,
+            execution_time=row.execution_time,
+            chunks_processed=row.chunks_processed,
+            created_at=_format_datetime(row.created_at),
+        )
+
+
+class InMemoryJobRepository(JobRepository):
+    """Small test double for repository-level tests and fast local unit tests."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, WebJob] = {}
+        self._events: list[JobEvent] = []
+        self._metrics: list[JobMetrics] = []
+
+    def create(self, job: WebJob) -> WebJob:
+        if job.id in self._jobs:
+            raise ValueError(f"Job already exists: {job.id}")
+        self._jobs[job.id] = job
+        return job
+
+    def upsert(self, job: WebJob) -> WebJob:
+        job.updated_at = utc_now()
+        self._jobs[job.id] = job
+        return job
+
+    def get(self, job_id: str) -> WebJob | None:
+        return self._jobs.get(job_id)
+
+    def update(self, job_id: str, **fields: Any) -> WebJob | None:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        for key, value in fields.items():
+            if key == "uploaded_path":
+                job.uploaded_path = str(value)
+            elif hasattr(job, key):
+                setattr(job, key, value)
+        job.updated_at = utc_now()
+        return job
+
+    def list(self, limit: int = 100) -> list[WebJob]:
+        return sorted(self._jobs.values(), key=lambda item: item.created_at, reverse=True)[:limit]
+
+    def delete(self, job_id: str) -> bool:
+        return self._jobs.pop(job_id, None) is not None
+
+    def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
+        event = JobEvent(len(self._events) + 1, job_id, stage, message, utc_now())
+        self._events.append(event)
+        return event
+
+    def add_metrics(
+        self,
+        job_id: str,
+        *,
+        execution_time: float | None = None,
+        chunks_processed: int | None = None,
+    ) -> JobMetrics:
+        metrics = JobMetrics(len(self._metrics) + 1, job_id, execution_time, chunks_processed)
+        self._metrics.append(metrics)
+        return metrics
+
+    def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
+        return [event for event in self._events if event.job_id == job_id][-limit:]

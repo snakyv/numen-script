@@ -393,6 +393,9 @@ class AppConfig:
     benchmark_compare_prepared_audio: bool
     benchmark_compare_retry: bool
     benchmark_runs_per_case: int
+    job_db_path: Path
+    max_upload_bytes: int
+    max_media_duration_seconds: int
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -468,6 +471,9 @@ class AppConfig:
             benchmark_compare_prepared_audio=_env_bool("BENCHMARK_COMPARE_PREPARED_AUDIO", True),
             benchmark_compare_retry=_env_bool("BENCHMARK_COMPARE_RETRY", True),
             benchmark_runs_per_case=_env_int("BENCHMARK_RUNS_PER_CASE", 1),
+            job_db_path=Path(_env_str("JOB_DB_PATH", ".temp/web_jobs/jobs.sqlite3")),
+            max_upload_bytes=_env_int("MAX_UPLOAD_BYTES", 2 * 1024 * 1024 * 1024),
+            max_media_duration_seconds=_env_int("MAX_MEDIA_DURATION_SECONDS", 4 * 60 * 60),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> "AppConfig":
@@ -537,6 +543,8 @@ class AppConfig:
             updates["log_dir"] = Path(str(updates["log_dir"]))
         if "temp_dir" in updates and updates["temp_dir"]:
             updates["temp_dir"] = Path(str(updates["temp_dir"]))
+        if "job_db_path" in updates and updates["job_db_path"]:
+            updates["job_db_path"] = Path(str(updates["job_db_path"]))
 
         updates["explicit_overrides"] = tuple(sorted(explicit))
         return replace(self, **updates)
@@ -580,5 +588,9 @@ class AppConfig:
             raise ValueError("CONFIDENCE_RETRY_BEAM_SIZE must be >= 1.")
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
+        if self.max_upload_bytes < 1024 * 1024:
+            raise ValueError("MAX_UPLOAD_BYTES must be at least 1 MB.")
+        if self.max_media_duration_seconds < 1:
+            raise ValueError("MAX_MEDIA_DURATION_SECONDS must be >= 1.")
         for profile_name in self.benchmark_profiles:
             get_profile_definition(profile_name)
