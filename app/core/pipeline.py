@@ -14,7 +14,7 @@ from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
 from app.export.exporters import export_all, export_txt, export_txt_with_timestamps
-from app.media.chunker import build_chunk_plan
+from app.media.chunker import build_chunk_plan, build_smart_chunk_plan
 from app.media.decoder import extract_audio_chunk, human_duration, remove_directory_silent, remove_file_silent
 from app.media.file_utils import build_output_paths, detect_media_kind, ensure_directory, sanitize_filename
 from app.media.preprocessor import prepare_audio_for_transcription
@@ -26,11 +26,13 @@ from app.postprocess.quality_checker import (
     result_quality_summary,
     segment_risk_score,
 )
+from app.postprocess.segment_refiner import refine_segments
+from app.postprocess.sentence_splitter import split_segments_into_sentences
 from app.postprocess.summarizer import build_summary
 from app.postprocess.text_normalizer import normalize_segments_text
 from app.storage.checkpoints import checkpoint_path, load_checkpoint, save_checkpoint
 from app.storage.manifest import ManifestStore, now_utc_iso
-from app.vad.speech_windows import detect_speech_windows
+from app.vad.speech_windows import detect_speech_window_plan
 
 
 class LocalTranscriber:
@@ -118,6 +120,55 @@ class LocalTranscriber:
 
         return result
 
+    def _postprocess_segments(
+        self,
+        segments: list[TranscriptSegment],
+        *,
+        split_sentences: bool = True,
+        refine: bool = True,
+        respect_speaker: bool = True,
+        apply_corrections: bool = True,
+        apply_quality: bool = True,
+    ) -> list[TranscriptSegment]:
+        """Run semantic post-processing in a deterministic order.
+
+        Order: SentenceSplitter -> SegmentRefiner -> Normalizer -> corrections
+        -> quality flags. The method is intentionally centralized so chunk-level,
+        retry-level, and final diarized segments use the same behavior.
+        """
+
+        processed = [segment for segment in segments if segment.text and segment.text.strip()]
+
+        if split_sentences:
+            processed = split_segments_into_sentences(processed)
+
+        if refine:
+            processed = refine_segments(processed, respect_speaker=respect_speaker)
+
+        processed = normalize_segments_text(processed)
+
+        if apply_corrections:
+            processed = self.corrections.apply_to_segments(processed)
+            processed = normalize_segments_text(processed)
+
+        if apply_quality:
+            processed = add_quality_flags(processed)
+
+        return self._deduplicate_segments(processed)
+
+    @staticmethod
+    def _build_segmentation_report(speech_plan, chunk_plan) -> dict[str, Any]:
+        durations = [float(chunk.duration) for chunk in chunk_plan]
+        return {
+            "speech_windows": None if speech_plan is None else speech_plan.to_dict(),
+            "chunking_mode": "vad" if any(getattr(chunk, "source", "time") == "vad" for chunk in chunk_plan) else "time",
+            "chunk_count": len(chunk_plan),
+            "max_chunk_duration_seconds": round(max(durations), 3) if durations else 0.0,
+            "avg_chunk_duration_seconds": round(sum(durations) / len(durations), 3) if durations else 0.0,
+            "sentence_splitter": {"enabled": True},
+            "segment_refiner": {"enabled": True},
+        }
+
     def _reset_output_state(self, paths) -> None:
         remove_directory_silent(paths.checkpoints_dir)
         ensure_directory(paths.checkpoints_dir)
@@ -151,6 +202,7 @@ class LocalTranscriber:
         retry_report: dict[str, Any] | None = None,
         pipeline_telemetry: PipelineTelemetry | None = None,
         diarization_report: dict[str, Any] | None = None,
+        segmentation_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             **self.runtime.to_dict(),
@@ -179,6 +231,9 @@ class LocalTranscriber:
 
         if diarization_report is not None:
             payload["diarization_report"] = diarization_report
+
+        if segmentation_report is not None:
+            payload["segmentation_report"] = segmentation_report
 
         if self.config.adaptive_strategy is not None:
             payload["adaptive_strategy"] = self.config.adaptive_strategy.to_dict()
@@ -432,7 +487,22 @@ class LocalTranscriber:
         self._ensure_runtime_ready()
         source_audio, audio_preparation = self._prepare_audio(input_file, paths, audio_quality)
         transcription_duration = get_media_duration_seconds(source_audio)
-        chunk_plan = build_chunk_plan(transcription_duration, self.runtime.chunk_length_seconds, self.runtime.chunk_overlap_seconds)
+        speech_plan = detect_speech_window_plan(
+            source_audio,
+            self.runtime,
+            self.config.sample_rate,
+            total_duration_seconds=transcription_duration,
+        )
+        max_speech_window_seconds = min(30.0, float(self.runtime.vad_max_speech_duration_s or 30.0))
+        chunk_plan = build_smart_chunk_plan(
+            transcription_duration,
+            self.runtime.chunk_length_seconds,
+            self.runtime.chunk_overlap_seconds,
+            speech_plan=speech_plan,
+            max_speech_window_seconds=max_speech_window_seconds,
+            merge_gap_seconds=max(0.4, self.runtime.vad_min_silence_duration_ms / 1000.0),
+        )
+        segmentation_report = self._build_segmentation_report(speech_plan, chunk_plan)
 
         safe_input_display = input_file.name if self.config.privacy_mode else str(input_file)
         self.logger.info("Input: %s", safe_input_display)
@@ -494,6 +564,8 @@ class LocalTranscriber:
                         "start": c.start,
                         "duration": c.duration,
                         "drop_overlap_before": c.drop_overlap_before,
+                        "source": c.source,
+                        "speech_window_index": c.speech_window_index,
                         "status": "pending",
                         "segment_count": 0,
                         "speech_windows_count": 0,
@@ -532,15 +604,18 @@ class LocalTranscriber:
                         normalize_audio=False,
                         remove_silence=False,
                     )
-                    speech_count, speech_duration = detect_speech_windows(chunk_file, self.runtime, self.config.sample_rate)
+                    speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
                     segments, detected_language, language_probability, stats = self.engine.transcribe_chunk(
                         chunk_file,
                         chunk_start_seconds=chunk.start,
                         drop_overlap_before=chunk.drop_overlap_before,
                     )
-                    segments = normalize_segments_text(segments)
-                    segments = self.corrections.apply_to_segments(segments)
-                    segments = add_quality_flags(segments)
+                    segments = self._postprocess_segments(
+                        segments,
+                        split_sentences=True,
+                        refine=True,
+                        respect_speaker=False,
+                    )
 
                     asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
                     chunk_telemetry.append({"index": chunk.index, **stats})
@@ -595,13 +670,23 @@ class LocalTranscriber:
                     if self.config.privacy_mode:
                         remove_file_silent(chunk_file)
 
-            merged_segments = self._deduplicate_segments(all_segments)
-            merged_segments = add_quality_flags(merged_segments)
+            merged_segments = self._postprocess_segments(
+                self._deduplicate_segments(all_segments),
+                split_sentences=True,
+                refine=True,
+                respect_speaker=False,
+            )
 
             merged_segments, retry_report = self._apply_confidence_retry(
                 source_audio=source_audio,
                 temp_root=temp_root,
                 segments=merged_segments,
+            )
+            merged_segments = self._postprocess_segments(
+                merged_segments,
+                split_sentences=True,
+                refine=True,
+                respect_speaker=False,
             )
 
             diarization_report: dict[str, Any] | None = None
@@ -615,6 +700,12 @@ class LocalTranscriber:
                         max_speakers=self.config.max_speakers,
                     )
                     merged_segments = assign_speakers(merged_segments, turns)
+                    merged_segments = self._postprocess_segments(
+                        merged_segments,
+                        split_sentences=False,
+                        refine=True,
+                        respect_speaker=True,
+                    )
                     assigned_segments = sum(1 for segment in merged_segments if segment.speaker)
                     speakers = sorted({turn.speaker for turn in turns})
                     diarization_report = {
@@ -691,6 +782,7 @@ class LocalTranscriber:
                     retry_report=retry_report,
                     pipeline_telemetry=pipeline_telemetry,
                     diarization_report=diarization_report,
+                    segmentation_report=segmentation_report,
                 ),
                 created_at_utc=now_utc_iso(),
                 audio_quality=audio_quality,
@@ -715,6 +807,7 @@ class LocalTranscriber:
             manifest["pipeline_metrics"] = pipeline_telemetry.to_dict()
             manifest["chunk_telemetry"] = chunk_telemetry
             manifest["diarization_report"] = diarization_report
+            manifest["segmentation_report"] = segmentation_report
             manifest["adaptive_strategy"] = None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
             store.save(manifest)
             return result, saved

@@ -45,10 +45,113 @@ class ChunkSpec:
     start: float
     duration: float
     drop_overlap_before: float = 0.0
+    source: str = "time"
+    speech_window_index: int | None = None
 
     @property
     def end(self) -> float:
         return self.start + self.duration
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class SpeechSilenceGap:
+    """Internal silence interval that can be used as a safe split point."""
+
+    start: float
+    end: float
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class SpeechWindow:
+    """Speech interval detected before transcription.
+
+    The interval is already padded with speech_pad_ms, while internal_silences
+    preserve safe split candidates from the raw VAD output.
+    """
+
+    start: float
+    end: float
+    speech_duration_seconds: float
+    internal_silences: list[SpeechSilenceGap] = field(default_factory=list)
+    source: str = "vad"
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start": self.start,
+            "end": self.end,
+            "duration": self.duration,
+            "speech_duration_seconds": self.speech_duration_seconds,
+            "internal_silences": [gap.to_dict() for gap in self.internal_silences],
+            "source": self.source,
+        }
+
+
+@dataclass(slots=True)
+class SpeechWindowPlan:
+    """Pre-transcription VAD analysis used by smart chunking."""
+
+    enabled: bool
+    sample_rate: int
+    total_duration_seconds: float
+    windows: list[SpeechWindow] = field(default_factory=list)
+    raw_window_count: int = 0
+    speech_duration_seconds: float = 0.0
+    algorithm: str = "faster_whisper_vad"
+    error: str | None = None
+
+    @property
+    def count(self) -> int:
+        return len(self.windows)
+
+    @property
+    def speech_ratio(self) -> float | None:
+        if self.total_duration_seconds <= 0:
+            return None
+        return round(self.speech_duration_seconds / self.total_duration_seconds, 4)
+
+    @property
+    def silence_ratio(self) -> float | None:
+        ratio = self.speech_ratio
+        return None if ratio is None else round(max(0.0, 1.0 - ratio), 4)
+
+    def overlap_stats(self, start: float, end: float) -> tuple[int, float]:
+        count = 0
+        duration = 0.0
+        for window in self.windows:
+            overlap = max(0.0, min(end, window.end) - max(start, window.start))
+            if overlap > 0:
+                count += 1
+                duration += overlap
+        return count, round(duration, 3)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "sample_rate": self.sample_rate,
+            "total_duration_seconds": self.total_duration_seconds,
+            "window_count": self.count,
+            "raw_window_count": self.raw_window_count,
+            "speech_duration_seconds": round(self.speech_duration_seconds, 3),
+            "speech_ratio": self.speech_ratio,
+            "silence_ratio": self.silence_ratio,
+            "algorithm": self.algorithm,
+            "error": self.error,
+            "windows": [window.to_dict() for window in self.windows],
+        }
 
 
 @dataclass(slots=True)
