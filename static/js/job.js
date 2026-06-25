@@ -5,6 +5,9 @@ const metaEl = document.getElementById("progressMeta");
 const spinner = document.getElementById("spinner");
 const doneActions = document.getElementById("doneActions");
 
+const COMPLETED_STATUSES = new Set(["done", "completed"]);
+const FINAL_STATUSES = new Set(["done", "completed", "failed", "cancelled"]);
+
 async function pollJob() {
   if (!panel) {
     return;
@@ -25,10 +28,10 @@ async function pollJob() {
   messageEl.textContent = job.progress_message || job.status;
   metaEl.textContent = `${job.profile} · ${job.language} · ${job.device} · ${job.engine}`;
 
-  if (job.status === "done" || job.status === "failed") {
+  if (FINAL_STATUSES.has(job.status)) {
     spinner.classList.add("stopped");
 
-    if (job.status === "done") {
+    if (COMPLETED_STATUSES.has(job.status)) {
       doneActions.classList.remove("hidden");
       window.location.reload();
     }
@@ -39,7 +42,7 @@ async function pollJob() {
   setTimeout(pollJob, 2500);
 }
 
-if (panel && !["done", "failed"].includes(statusEl.textContent.trim())) {
+if (panel && !FINAL_STATUSES.has(statusEl.textContent.trim())) {
   setTimeout(pollJob, 1000);
 } else if (spinner) {
   spinner.classList.add("stopped");

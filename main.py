@@ -18,6 +18,8 @@ if __name__ == "__main__":
             "inspect",
             "benchmark",
             "server",
+            "worker",
+            "clean",
             "clean-cache",
         }
 

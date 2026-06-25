@@ -1,11 +1,12 @@
+from __future__ import annotations
+
 import mimetypes
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile, status
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -17,17 +18,49 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app.core.config import AppConfig, ENGINE_NAMES, PROFILE_NAMES
-from app.core.pipeline import LocalTranscriber
 from app.core.exceptions import MediaError
-from app.media.file_utils import MEDIA_EXTENSIONS, validate_input_file
+from app.media.file_utils import MEDIA_EXTENSIONS
 from app.media.probe import get_media_duration_seconds
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob, utc_now
-from app.ui.logger import setup_logger
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
 STATIC_DIR = PROJECT_ROOT / "static"
+COMPLETED_STATUSES = {"done", "completed"}
+ACTIVE_STATUSES = {"queued", "running", "processing"}
+
+
+WEB_WORKER_CONFIG_FIELDS: tuple[str, ...] = (
+    "profile",
+    "language",
+    "device",
+    "engine",
+    "model_size",
+    "compute_type",
+    "beam_size",
+    "batch_size",
+    "audio_enhance",
+    "normalize_audio",
+    "remove_silence",
+    "explicit_overrides",
+    "word_timestamps",
+    "summary",
+    "chapters",
+    "action_items",
+    "keywords",
+    "diarize",
+    "min_speakers",
+    "max_speakers",
+    "export_docx",
+    "export_html",
+    "export_json",
+    "export_txt",
+    "export_txt_timestamps",
+    "export_srt",
+    "export_vtt",
+    "export_csv",
+)
 
 
 def _bool_form(value: str | None) -> bool:
@@ -88,8 +121,6 @@ def _safe_filename(filename: str) -> str:
         raise ValueError(f"Unsupported media file extension: {suffix or '(empty)'}")
 
     return raw
-
-
 
 
 def _format_size_limit(size_bytes: int) -> str:
@@ -193,6 +224,29 @@ def _is_inside_directory(path: Path, directory: Path) -> bool:
         return False
 
 
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, list):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    return value
+
+
+def _worker_config_overrides(config: AppConfig) -> dict[str, Any]:
+    available = {field.name for field in fields(config)}
+    payload: dict[str, Any] = {}
+
+    for name in WEB_WORKER_CONFIG_FIELDS:
+        if name in available:
+            payload[name] = _jsonable(getattr(config, name))
+
+    return payload
+
+
 def _job_public_payload(job: WebJob) -> dict[str, Any]:
     payload = job.to_dict()
 
@@ -202,78 +256,129 @@ def _job_public_payload(job: WebJob) -> dict[str, Any]:
         payload["segment_count"] = 0
 
     payload["media_url"] = f"/media/{job.id}"
+    payload["is_completed"] = job.status in COMPLETED_STATUSES
+    payload["is_active"] = job.status in ACTIVE_STATUSES
 
     return payload
 
 
-def _run_transcription_job(
-    job_id: str,
-    input_path: Path,
-    config: AppConfig,
-    store: JobRepository,
-) -> None:
-    store.update(
-        job_id,
-        status="running",
-        progress_message="Loading model and preparing audio...",
-    )
-    store.add_event(job_id, "running", "Loading model and preparing audio...")
-
-    logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
-
-    try:
-        transcriber = LocalTranscriber(config, logger)
-
-        store.update(
-            job_id,
-            progress_message="Transcribing audio/video...",
-        )
-        store.add_event(job_id, "transcribing", "Transcribing audio/video...")
-
-        result, saved = transcriber.transcribe_file(validate_input_file(input_path))
-
-        store.update(
-            job_id,
-            status="done",
-            progress_message="Completed",
-            result=result.to_dict(),
-            files={key: str(path) for key, path in saved.items()},
-            profile=result.profile_name,
-            device=result.device,
-            engine=result.settings.get("engine", config.engine or "profile"),
-            settings=result.settings,
-            error=None,
-        )
-
-        telemetry = result.pipeline_telemetry
-        if telemetry is not None:
-            store.add_metrics(
-                job_id,
-                execution_time=telemetry.processing_seconds,
-                chunks_processed=telemetry.chunk_count,
-            )
-
-        store.add_event(job_id, "done", "Completed")
-
-    except Exception as exc:
-        store.update(
-            job_id,
-            status="failed",
-            progress_message="Failed",
-            error=str(exc),
-        )
-        store.add_event(job_id, "failed", str(exc))
-
-
-def register_web_routes(
-    app: FastAPI,
+def _create_web_config_from_form(
     base_config: AppConfig,
-    executor: ThreadPoolExecutor | None = None,
-) -> None:
-    executor = executor or ThreadPoolExecutor(max_workers=2)
+    *,
+    profile: str,
+    language: str,
+    device: str,
+    engine: str,
+    model_size: str,
+    compute_type: str,
+    beam_size: str,
+    batch_size: str,
+    audio_enhance: str | None,
+    normalize_audio: str | None,
+    remove_silence: str | None,
+    word_timestamps: str | None,
+    summary: str | None,
+    chapters: str | None,
+    action_items: str | None,
+    keywords: str | None,
+    diarize: str | None,
+    min_speakers: str,
+    max_speakers: str,
+    export_docx: str | None,
+) -> AppConfig:
+    config = replace(
+        base_config,
+        profile=profile,
+        language=language.lower(),
+        device=device,
+        engine=None if engine == "profile" else engine,
+        model_size=_none_if_blank(model_size),
+        compute_type=_none_if_blank(compute_type),
+        beam_size=_int_or_none(beam_size),
+        batch_size=_int_or_none(batch_size),
+        audio_enhance=_bool_form(audio_enhance),
+        normalize_audio=_bool_form(normalize_audio),
+        remove_silence=_bool_form(remove_silence),
+        explicit_overrides=_explicit_web_overrides(
+            device=device,
+            engine=engine,
+            model_size=model_size,
+            compute_type=compute_type,
+            beam_size=beam_size,
+            batch_size=batch_size,
+            audio_enhance=audio_enhance,
+            normalize_audio=normalize_audio,
+            remove_silence=remove_silence,
+        ),
+        word_timestamps=True if _bool_form(word_timestamps) else base_config.word_timestamps,
+        summary=_bool_form(summary),
+        chapters=_bool_form(chapters),
+        action_items=_bool_form(action_items),
+        keywords=_bool_form(keywords),
+        diarize=_bool_form(diarize),
+        min_speakers=_int_or_none(min_speakers),
+        max_speakers=_int_or_none(max_speakers),
+        export_docx=_bool_form(export_docx),
+        export_html=True,
+        export_json=True,
+        export_txt=True,
+        export_txt_timestamps=True,
+        export_srt=True,
+        export_vtt=True,
+        export_csv=True,
+    )
+    config.validate()
+    return config
 
+
+def _create_queued_job(
+    *,
+    job_id: str,
+    filename: str,
+    destination: Path,
+    config: AppConfig,
+    upload_size: int,
+    media_duration: float,
+) -> WebJob:
+    now = utc_now()
+    settings = {
+        "upload_size_bytes": upload_size,
+        "media_duration_seconds": media_duration,
+        "config_overrides": _worker_config_overrides(config),
+    }
+
+    return WebJob(
+        id=job_id,
+        status="queued",
+        original_filename=filename,
+        uploaded_path=str(destination),
+        created_at=now,
+        updated_at=now,
+        profile=config.profile,
+        language=config.language,
+        device=config.device or "auto",
+        engine=config.engine or "profile",
+        progress_message="Queued. Start the local worker to process this job.",
+        settings=settings,
+    )
+
+
+def _accepted_payload(job: WebJob) -> JSONResponse:
+    return JSONResponse(
+        {
+            "job_id": job.id,
+            "status": "queued",
+            "status_url": f"/api/jobs/{job.id}",
+            "job_url": f"/jobs/{job.id}",
+            "media_url": f"/media/{job.id}",
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+
+
+def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
     upload_dir = base_config.temp_dir / "web_uploads"
-    store = SQLiteJobRepository(base_config.job_db_path)
+    store: JobRepository = SQLiteJobRepository(base_config.job_db_path)
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -310,8 +415,8 @@ def register_web_routes(
 
         stats = {
             "total": len(jobs),
-            "done": sum(1 for job in jobs if job["status"] == "done"),
-            "running": sum(1 for job in jobs if job["status"] == "running"),
+            "done": sum(1 for job in jobs if job["status"] in COMPLETED_STATUSES),
+            "running": sum(1 for job in jobs if job["status"] in {"running", "processing"}),
             "queued": sum(1 for job in jobs if job["status"] == "queued"),
             "failed": sum(1 for job in jobs if job["status"] == "failed"),
         }
@@ -329,7 +434,7 @@ def register_web_routes(
     def upload_page(request: Request):
         return render(request, "upload.html")
 
-    @app.post("/upload", response_class=HTMLResponse, response_model=None)
+    @app.post("/upload", response_model=None)
     async def upload_file(
         request: Request,
         file: UploadFile = File(...),
@@ -356,11 +461,8 @@ def register_web_routes(
     ):
         try:
             filename = _safe_filename(file.filename or "upload.wav")
-
             job_id = uuid.uuid4().hex
             job_dir = upload_dir / job_id
-            job_dir.mkdir(parents=True, exist_ok=True)
-
             destination = job_dir / filename
 
             upload_size = await _save_upload_with_limit(
@@ -372,101 +474,44 @@ def register_web_routes(
                 destination,
                 max_duration_seconds=base_config.max_media_duration_seconds,
             )
-
-            config = replace(
+            config = _create_web_config_from_form(
                 base_config,
                 profile=profile,
-                language=language.lower(),
+                language=language,
                 device=device,
-                engine=None if engine == "profile" else engine,
-                model_size=_none_if_blank(model_size),
-                compute_type=_none_if_blank(compute_type),
-                beam_size=_int_or_none(beam_size),
-                batch_size=_int_or_none(batch_size),
-                audio_enhance=_bool_form(audio_enhance),
-                normalize_audio=_bool_form(normalize_audio),
-                remove_silence=_bool_form(remove_silence),
-                explicit_overrides=_explicit_web_overrides(
-                    device=device,
-                    engine=engine,
-                    model_size=model_size,
-                    compute_type=compute_type,
-                    beam_size=beam_size,
-                    batch_size=batch_size,
-                    audio_enhance=audio_enhance,
-                    normalize_audio=normalize_audio,
-                    remove_silence=remove_silence,
-                ),
-                word_timestamps=True if _bool_form(word_timestamps) else base_config.word_timestamps,
-                summary=_bool_form(summary),
-                chapters=_bool_form(chapters),
-                action_items=_bool_form(action_items),
-                keywords=_bool_form(keywords),
-                diarize=_bool_form(diarize),
-                min_speakers=_int_or_none(min_speakers),
-                max_speakers=_int_or_none(max_speakers),
-                export_docx=_bool_form(export_docx),
-                export_html=True,
-                export_json=True,
-                export_txt=True,
-                export_txt_timestamps=True,
-                export_srt=True,
-                export_vtt=True,
-                export_csv=True,
+                engine=engine,
+                model_size=model_size,
+                compute_type=compute_type,
+                beam_size=beam_size,
+                batch_size=batch_size,
+                audio_enhance=audio_enhance,
+                normalize_audio=normalize_audio,
+                remove_silence=remove_silence,
+                word_timestamps=word_timestamps,
+                summary=summary,
+                chapters=chapters,
+                action_items=action_items,
+                keywords=keywords,
+                diarize=diarize,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                export_docx=export_docx,
             )
-
-            config.validate()
-
-            now = utc_now()
-
-            job = WebJob(
-                id=job_id,
-                status="queued",
-                original_filename=filename,
-                uploaded_path=str(destination),
-                created_at=now,
-                updated_at=now,
-                profile=config.profile,
-                language=config.language,
-                device=config.device or "auto",
-                engine=config.engine or "profile",
-                progress_message="Queued",
-                settings={
-                    "audio_enhance": config.audio_enhance,
-                    "normalize_audio": config.normalize_audio,
-                    "remove_silence": config.remove_silence,
-                    "word_timestamps": config.word_timestamps,
-                    "summary": config.summary,
-                    "chapters": config.chapters,
-                    "action_items": config.action_items,
-                    "keywords": config.keywords,
-                    "diarize": config.diarize,
-                    "export_docx": config.export_docx,
-                    "upload_size_bytes": upload_size,
-                    "media_duration_seconds": media_duration,
-                },
+            job = _create_queued_job(
+                job_id=job_id,
+                filename=filename,
+                destination=destination,
+                config=config,
+                upload_size=upload_size,
+                media_duration=media_duration,
             )
-
             store.create(job)
-
-            executor.submit(
-                _run_transcription_job,
-                job_id,
-                destination,
-                config,
-                store,
-            )
-
-            return RedirectResponse(url=f"/jobs/{job_id}", status_code=303)
+            return _accepted_payload(job)
 
         except Exception as exc:
-            return render(
-                request,
-                "upload.html",
-                {
-                    "error": str(exc),
-                },
-            )
+            if request.headers.get("accept", "").lower().find("application/json") >= 0:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            return render(request, "upload.html", {"error": str(exc)})
 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse, response_model=None)
     def job_detail(request: Request, job_id: str):
@@ -482,13 +527,7 @@ def register_web_routes(
                 },
             )
 
-        return render(
-            request,
-            "job_detail.html",
-            {
-                "job": _job_public_payload(job),
-            },
-        )
+        return render(request, "job_detail.html", {"job": _job_public_payload(job)})
 
     @app.get("/jobs/{job_id}/poll", response_model=None)
     def job_poll(job_id: str):
@@ -518,7 +557,7 @@ def register_web_routes(
                 },
             )
 
-        if job.status != "done" or not job.result:
+        if job.status not in COMPLETED_STATUSES or not job.result:
             return RedirectResponse(url=f"/jobs/{job_id}", status_code=303)
 
         return render(
@@ -593,9 +632,7 @@ def register_web_routes(
 
     @app.get("/api/jobs", response_model=None)
     def api_jobs():
-        return {
-            "jobs": [_job_public_payload(job) for job in store.list(limit=100)]
-        }
+        return {"jobs": [_job_public_payload(job) for job in store.list(limit=100)]}
 
     @app.get("/api/jobs/{job_id}", response_model=None)
     def api_job(job_id: str):
@@ -613,12 +650,9 @@ def register_web_routes(
         if job is None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
-        if job.status != "done" or job.result is None:
+        if job.status not in COMPLETED_STATUSES or job.result is None:
             return JSONResponse(
-                {
-                    "error": "job is not done",
-                    "status": job.status,
-                },
+                {"error": "job is not completed", "status": job.status},
                 status_code=409,
             )
 
@@ -635,11 +669,8 @@ def register_web_routes(
     @app.post("/api/transcribe", response_model=None)
     async def api_transcribe(file: UploadFile = File(...)):
         filename = _safe_filename(file.filename or "upload.wav")
-
         job_id = uuid.uuid4().hex
         job_dir = upload_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-
         destination = job_dir / filename
 
         upload_size = await _save_upload_with_limit(
@@ -651,75 +682,45 @@ def register_web_routes(
             destination,
             max_duration_seconds=base_config.max_media_duration_seconds,
         )
-
-        now = utc_now()
-
-        job = WebJob(
-            id=job_id,
-            status="queued",
-            original_filename=filename,
-            uploaded_path=str(destination),
-            created_at=now,
-            updated_at=now,
-            profile=base_config.profile,
-            language=base_config.language,
-            device=base_config.device or "auto",
-            engine=base_config.engine or "profile",
-            settings={
-                "upload_size_bytes": upload_size,
-                "media_duration_seconds": media_duration,
-            },
+        job = _create_queued_job(
+            job_id=job_id,
+            filename=filename,
+            destination=destination,
+            config=base_config,
+            upload_size=upload_size,
+            media_duration=media_duration,
         )
-
         store.create(job)
-
-        executor.submit(
-            _run_transcription_job,
-            job_id,
-            destination,
-            base_config,
-            store,
-        )
-
-        return {
-            "job_id": job_id,
-            "status": "queued",
-            "status_url": f"/api/jobs/{job_id}",
-            "media_url": f"/media/{job_id}",
-        }
+        return _accepted_payload(job)
 
     @app.post("/v1/audio/transcriptions", response_model=None)
     async def openai_compatible(file: UploadFile = File(...)):
         filename = _safe_filename(file.filename or "upload.wav")
-
         job_id = uuid.uuid4().hex
         job_dir = upload_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-
         destination = job_dir / filename
 
-        await _save_upload_with_limit(
+        upload_size = await _save_upload_with_limit(
             file,
             destination,
             max_bytes=base_config.max_upload_bytes,
         )
-        _validate_uploaded_media_limits(
+        media_duration = _validate_uploaded_media_limits(
             destination,
             max_duration_seconds=base_config.max_media_duration_seconds,
         )
-
-        logger = setup_logger(
-            base_config.log_dir,
-            privacy_mode=base_config.privacy_mode,
+        job = _create_queued_job(
+            job_id=job_id,
+            filename=filename,
+            destination=destination,
+            config=base_config,
+            upload_size=upload_size,
+            media_duration=media_duration,
         )
-
-        transcriber = LocalTranscriber(base_config, logger)
-        result, _saved = transcriber.transcribe_file(validate_input_file(destination))
-
-        return {
-            "text": result.full_text(),
-            "segments": [segment.to_dict() for segment in result.segments],
-        }
+        store.create(job)
+        payload = _accepted_payload(job)
+        payload.headers["X-Numen-Compatibility-Mode"] = "async-job"
+        return payload
 
     @app.get("/robots.txt", response_class=PlainTextResponse, response_model=None)
     def robots():

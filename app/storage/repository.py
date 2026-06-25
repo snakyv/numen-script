@@ -212,6 +212,14 @@ class JobRepository(ABC):
     def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
         raise NotImplementedError
 
+    @abstractmethod
+    def claim_next_queued(self, *, worker_id: str = "local") -> WebJob | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
+        raise NotImplementedError
+
 
 class SQLiteJobRepository(JobRepository):
     """SQLite-backed job repository using SQLAlchemy 2.0.

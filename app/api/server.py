@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor
+from __future__ import annotations
 
 from fastapi import FastAPI
 
@@ -6,15 +6,12 @@ from app.core.config import AppConfig
 from app.web.routes import register_web_routes
 
 
-EXECUTOR = ThreadPoolExecutor(max_workers=2)
-
-
 def create_app(config: AppConfig | None = None) -> FastAPI:
     config = config or AppConfig.from_env()
 
     app = FastAPI(
         title="Numen Script",
-        version="2.1.0",
+        version="2.2.0",
         description="Local-first speech intelligence web interface and API.",
     )
 
@@ -25,7 +22,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "app": "Numen Script",
         }
 
-    register_web_routes(app, config, EXECUTOR)
+    register_web_routes(app, config)
 
     return app
 

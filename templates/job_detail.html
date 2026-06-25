@@ -124,7 +124,7 @@
     </section>
   {% endif %}
 
-  <div id="doneActions" class="actions {% if job.status != 'done' %}hidden{% endif %}">
+  <div id="doneActions" class="actions {% if not job.is_completed %}hidden{% endif %}">
     <a class="button button-primary" href="/editor/{{ job.id }}">Open transcript editor</a>
 
     {% for kind, path in job.files.items() %}

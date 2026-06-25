@@ -9,7 +9,9 @@ from app.core.pipeline import LocalTranscriber
 from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
 from app.media.file_utils import iter_media_files, validate_input_file
 from app.media.probe import inspect_media
+from app.storage.retention import cleanup_old_outputs, cleanup_old_temp_files
 from app.ui.logger import setup_logger
+from app.worker.local_worker import run_local_worker
 
 
 DEFAULT_BENCHMARK_PROFILES = ("draft", "balanced", "max_quality")
@@ -170,8 +172,20 @@ def build_parser() -> argparse.ArgumentParser:
     server.add_argument("--port", type=int, default=8000)
     add_common_options(server)
 
-    clean = sub.add_parser("clean-cache", help="Очистить временную папку")
-    clean.add_argument("--temp-dir", default=".temp")
+    worker = sub.add_parser("worker", help="Запустить локальный SQLite worker для queued jobs")
+    worker.add_argument("--worker-id", default="local-worker")
+    worker.add_argument("--poll-interval", type=float, default=2.0)
+    worker.add_argument("--stale-timeout-seconds", type=int, default=6 * 60 * 60)
+    worker.add_argument("--once", action="store_true")
+    add_common_options(worker)
+
+    clean = sub.add_parser("clean", help="Очистить старые temp/output файлы по retention policy")
+    clean.add_argument("--temp-hours", type=int, default=48)
+    clean.add_argument("--outputs-days", type=int, default=7)
+    add_common_options(clean)
+
+    clean_cache = sub.add_parser("clean-cache", help="Legacy: очистить временную папку полностью")
+    clean_cache.add_argument("--temp-dir", default=".temp")
 
     return parser
 
@@ -310,6 +324,46 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "server":
         config = _config_from_args(args)
         run_server(args.host, args.port, config)
+
+        return 0
+
+    if args.command == "worker":
+        config = _config_from_args(args)
+        run_local_worker(
+            config,
+            worker_id=args.worker_id,
+            poll_interval_seconds=args.poll_interval,
+            stale_job_timeout_seconds=args.stale_timeout_seconds,
+            once=args.once,
+        )
+
+        return 0
+
+    if args.command == "clean":
+        config = _config_from_args(args)
+        temp_report = cleanup_old_temp_files(
+            max_age_hours=args.temp_hours,
+            temp_dir=config.temp_dir,
+            job_db_path=config.job_db_path,
+        )
+        output_report = cleanup_old_outputs(
+            max_age_days=args.outputs_days,
+            output_dir=config.output_dir,
+        )
+
+        print("Cleanup completed.")
+        print(f"Temp: scanned={temp_report.scanned}, deleted={temp_report.deleted_items}, bytes={temp_report.deleted_bytes}")
+        print(f"Output: scanned={output_report.scanned}, deleted={output_report.deleted_items}, bytes={output_report.deleted_bytes}")
+
+        if temp_report.skipped or output_report.skipped:
+            print("Skipped:")
+            for item in [*temp_report.skipped, *output_report.skipped][:20]:
+                print(f"  - {item}")
+
+        if temp_report.errors or output_report.errors:
+            print("Errors:")
+            for item in [*temp_report.errors, *output_report.errors][:20]:
+                print(f"  - {item}")
 
         return 0
 

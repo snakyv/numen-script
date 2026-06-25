@@ -2513,3 +2513,21 @@ textarea {
 .adaptive-strategy-card strong {
   color: var(--gold-deep);
 }
+
+.status-completed {
+  border-color: rgba(111, 140, 95, 0.25);
+  background: var(--green-bg);
+  color: var(--green);
+}
+
+.status-processing {
+  border-color: rgba(184, 138, 45, 0.27);
+  background: var(--yellow-bg);
+  color: var(--gold-deep);
+}
+
+.status-cancelled {
+  border-color: rgba(120, 120, 120, 0.25);
+  background: rgba(120, 120, 120, 0.08);
+  color: var(--muted);
+}
