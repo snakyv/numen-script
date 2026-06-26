@@ -506,7 +506,11 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
                 media_duration=media_duration,
             )
             store.create(job)
-            return _accepted_payload(job)
+
+            if "application/json" in request.headers.get("accept", "").lower():
+                return _accepted_payload(job)
+
+            return RedirectResponse(url=f"/jobs/{job.id}", status_code=303)
 
         except Exception as exc:
             if request.headers.get("accept", "").lower().find("application/json") >= 0:
@@ -642,6 +646,54 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
         return _job_public_payload(job)
+
+    @app.patch("/api/jobs/{job_id}", response_model=None)
+    async def api_update_job(job_id: str, request: Request):
+        job = store.get(job_id)
+
+        if job is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON payload"}, status_code=400)
+
+        updates: dict[str, Any] = {}
+
+        if "original_filename" in payload:
+            next_name = str(payload.get("original_filename") or "").strip()
+
+            if not next_name:
+                return JSONResponse({"error": "original_filename cannot be empty"}, status_code=400)
+
+            updates["original_filename"] = _safe_header_filename(next_name)
+
+        if not updates:
+            return JSONResponse({"error": "no supported fields to update"}, status_code=400)
+
+        updated = store.update(job_id, **updates)
+
+        if updated is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        store.add_event(job_id, "metadata", "Job metadata updated from web dashboard.")
+
+        return _job_public_payload(updated)
+
+    @app.delete("/api/jobs/{job_id}", response_model=None)
+    def api_delete_job(job_id: str):
+        job = store.get(job_id)
+
+        if job is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        deleted = store.delete(job_id)
+
+        if not deleted:
+            return JSONResponse({"error": "job could not be deleted"}, status_code=500)
+
+        return {"job_id": job_id, "status": "deleted"}
 
     @app.get("/api/jobs/{job_id}/result", response_model=None)
     def api_job_result(job_id: str):

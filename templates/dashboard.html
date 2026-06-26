@@ -31,7 +31,7 @@
   </article>
 </section>
 
-<section class="panel">
+<section class="panel" data-dashboard>
   <div class="panel-header">
     <div>
       <h2>Recent works</h2>
@@ -45,16 +45,46 @@
   </div>
 
   {% if jobs %}
-    <div class="job-list">
+    <div class="job-list" data-job-list>
       {% for job in jobs %}
-        <a class="job-row" href="/jobs/{{ job.id }}">
-          <div>
-            <strong>{{ job.original_filename }}</strong>
-            <small>{{ job.created_at }} · {{ job.profile }} · {{ job.language }} · {{ job.device }}</small>
-          </div>
+        <article
+          class="job-row"
+          data-job-row
+          data-job-id="{{ job.id }}"
+          data-filename="{{ job.original_filename }}"
+          data-job-open-url="/jobs/{{ job.id }}"
+          data-job-update-url="/api/jobs/{{ job.id }}"
+          data-job-delete-url="/api/jobs/{{ job.id }}">
+          <a class="job-row-main" href="/jobs/{{ job.id }}">
+            <div>
+              <strong data-job-title>{{ job.original_filename }}</strong>
+              <small>{{ job.created_at }} · {{ job.profile }} · {{ job.language }} · {{ job.device }}</small>
+            </div>
+          </a>
 
-          <span class="badge status-{{ job.status }}">{{ job.status }}</span>
-        </a>
+          <div class="job-row-side">
+            <span class="badge status-{{ job.status }}">{{ job.status }}</span>
+
+            <div class="context-menu-wrap" data-context-menu-wrap>
+              <button
+                class="icon-button"
+                type="button"
+                aria-label="Open job actions"
+                aria-expanded="false"
+                aria-haspopup="menu"
+                aria-controls="job-actions-{{ job.id }}"
+                data-context-trigger>
+                ⋯
+              </button>
+
+              <div id="job-actions-{{ job.id }}" class="context-menu hidden" role="menu" aria-label="Job actions" data-context-menu>
+                <button type="button" role="menuitem" data-context-action="open">Open</button>
+                <button type="button" role="menuitem" data-context-action="rename">Rename</button>
+                <button type="button" role="menuitem" class="danger" data-context-action="delete">Delete</button>
+              </div>
+            </div>
+          </div>
+        </article>
       {% endfor %}
     </div>
   {% else %}

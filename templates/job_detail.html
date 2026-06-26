@@ -4,7 +4,7 @@
 {% block page_title %}Job details{% endblock %}
 
 {% block content %}
-<section class="panel" data-job-id="{{ job.id }}" id="jobPanel">
+<section class="panel {% if job.is_active %}is-processing{% endif %}" data-job-id="{{ job.id }}" id="jobPanel">
   <div class="panel-header">
     <div>
       <h2>{{ job.original_filename }}</h2>
@@ -16,7 +16,7 @@
     </span>
   </div>
 
-  <div class="progress-card">
+  <div class="progress-card {% if job.is_active %}is-processing{% endif %}" id="progressCard">
     <div class="spinner" id="spinner"></div>
 
     <div>
@@ -24,7 +24,18 @@
       <p id="progressMeta">
         {{ job.profile }} · {{ job.language }} · {{ job.device }} · {{ job.engine }}
       </p>
+
+      <div class="processing-skeleton" aria-hidden="true">
+        <span></span>
+        <span></span>
+        <span></span>
+      </div>
     </div>
+  </div>
+
+  <div id="workerHint" class="worker-hint {% if job.status != 'queued' %}hidden{% endif %}">
+    <strong>Queued and waiting for the local worker.</strong>
+    <span>Run <code>python main.py worker --profile auto</code> in a second terminal to process this job.</span>
   </div>
 
   {% if job.error %}

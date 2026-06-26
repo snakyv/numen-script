@@ -8,7 +8,14 @@
   <div class="alert alert-error">{{ error }}</div>
 {% endif %}
 
-<form class="upload-layout" method="post" action="/upload" enctype="multipart/form-data">
+<form
+  id="uploadForm"
+  class="upload-layout"
+  method="post"
+  action="/upload"
+  enctype="multipart/form-data"
+  data-max-upload-bytes="{{ default_config.max_upload_bytes|default(0) }}"
+  data-max-upload-label="{{ ((default_config.max_upload_bytes|default(0)) / 1024 / 1024 / 1024)|round(2) }} GB">
   <section class="panel upload-panel">
     <label class="dropzone" id="dropzone">
       <input id="fileInput" type="file" name="file" accept="audio/*,video/*" required>
@@ -127,7 +134,9 @@
       </div>
     </details>
 
-    <button class="button button-primary wide" type="submit">
+    <div id="uploadFeedback" class="upload-feedback" aria-live="polite"></div>
+
+    <button id="uploadSubmit" class="button button-primary wide" type="submit">
       Start transcription
     </button>
   </section>

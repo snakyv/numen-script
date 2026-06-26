@@ -1222,7 +1222,7 @@ class TranscriptEditor {
     });
 
     this.downloadButton?.addEventListener("click", () => {
-      this.downloadEditedText();
+      this.openExportModal();
     });
 
     this.copyButton?.addEventListener("click", async () => {
@@ -1712,36 +1712,199 @@ class TranscriptEditor {
     }
   }
 
-  collectEditedText() {
-    return this.serialize()
-      .map((segment) => {
-        const start = TimeFormatter.format(segment.start);
-        const end = TimeFormatter.format(segment.end);
-        const speaker = segment.speaker || "SPEAKER_UNKNOWN";
-        const flags = segment.qualityFlags ? ` [${segment.qualityFlags.replaceAll(",", " ")}]` : "";
-        const retry = segment.retryState === "improved" ? " [retry-improved]" : "";
+  collectEditedText(options = {}) {
+    const includeTimestamps = options.includeTimestamps !== false;
+    const includeSpeakers = options.includeSpeakers !== false;
 
-        return `[${start} → ${end}]${flags}${retry} ${speaker}: ${segment.text}`;
-      })
+    return this.serialize()
+      .map((segment) => this.formatPlainTextSegment(segment, { includeTimestamps, includeSpeakers }))
       .filter(Boolean)
       .join("\n");
   }
 
-  downloadEditedText() {
-    const blob = new Blob(
-      [this.collectEditedText() + "\n"],
-      {
-        type: "text/plain;charset=utf-8",
-      }
-    );
+  formatPlainTextSegment(segment, { includeTimestamps = true, includeSpeakers = true } = {}) {
+    const pieces = [];
+    const flags = segment.qualityFlags ? ` [${segment.qualityFlags.replaceAll(",", " ")}]` : "";
+    const retry = segment.retryState === "improved" ? " [retry-improved]" : "";
 
+    if (includeTimestamps) {
+      pieces.push(`[${TimeFormatter.format(segment.start)} → ${TimeFormatter.format(segment.end)}]${flags}${retry}`);
+    }
+
+    if (includeSpeakers && segment.speaker) {
+      pieces.push(`${segment.speaker}:`);
+    }
+
+    pieces.push(segment.text || "");
+
+    return pieces.join(" ").trim();
+  }
+
+  openExportModal() {
+    const modal = window.Numen?.modal;
+
+    if (!modal) {
+      this.downloadEditedExport({
+        format: "txt",
+        includeTimestamps: true,
+        includeSpeakers: true,
+      });
+      return;
+    }
+
+    modal.open({
+      title: "Export edited transcript",
+      description: "Choose a clean export format for the edited transcript in your browser.",
+      confirmLabel: "Export",
+      size: "lg",
+      content: this.buildExportModalContent(),
+      onConfirm: (overlay) => {
+        const format = overlay.querySelector("input[name='exportFormat']:checked")?.value || "txt";
+        const includeTimestamps = Boolean(overlay.querySelector("#exportIncludeTimestamps")?.checked);
+        const includeSpeakers = Boolean(overlay.querySelector("#exportIncludeSpeakers")?.checked);
+
+        this.downloadEditedExport({
+          format,
+          includeTimestamps,
+          includeSpeakers,
+        });
+
+        window.Numen?.toast?.success(`Exported ${format.toUpperCase()} file.`);
+      },
+    });
+  }
+
+  buildExportModalContent() {
+    const wrapper = document.createElement("div");
+
+    wrapper.className = "export-modal-content";
+    wrapper.innerHTML = `
+      <div class="export-format-grid" role="radiogroup" aria-label="Export format">
+        <label class="format-card">
+          <input type="radio" name="exportFormat" value="txt" checked>
+          <span>
+            <strong>TXT</strong>
+            <small>Readable transcript for notes</small>
+          </span>
+        </label>
+
+        <label class="format-card">
+          <input type="radio" name="exportFormat" value="srt">
+          <span>
+            <strong>SRT</strong>
+            <small>Subtitle format with cue numbers</small>
+          </span>
+        </label>
+
+        <label class="format-card">
+          <input type="radio" name="exportFormat" value="vtt">
+          <span>
+            <strong>VTT</strong>
+            <small>Web captions and browser players</small>
+          </span>
+        </label>
+      </div>
+
+      <div class="export-switches">
+        <label class="switch-option">
+          <input id="exportIncludeTimestamps" type="checkbox" checked>
+          <span>Include timestamps</span>
+        </label>
+
+        <label class="switch-option">
+          <input id="exportIncludeSpeakers" type="checkbox" checked>
+          <span>Include speaker names</span>
+        </label>
+      </div>
+    `;
+
+    return wrapper;
+  }
+
+  downloadEditedExport({ format = "txt", includeTimestamps = true, includeSpeakers = true } = {}) {
+    const normalizedFormat = String(format || "txt").toLowerCase();
+    const builders = {
+      txt: () => this.collectEditedText({ includeTimestamps, includeSpeakers }) + "\n",
+      srt: () => this.buildSrtExport({ includeSpeakers }) + "\n",
+      vtt: () => this.buildVttExport({ includeSpeakers }) + "\n",
+    };
+
+    const build = builders[normalizedFormat] || builders.txt;
+    const mimeType = {
+      txt: "text/plain;charset=utf-8",
+      srt: "application/x-subrip;charset=utf-8",
+      vtt: "text/vtt;charset=utf-8",
+    }[normalizedFormat] || "text/plain;charset=utf-8";
+
+    const blob = new Blob([build()], { type: mimeType });
     const link = document.createElement("a");
 
     link.href = URL.createObjectURL(blob);
-    link.download = "edited_transcript_with_quality_insights.txt";
+    link.download = `edited_transcript.${normalizedFormat}`;
     link.click();
 
     URL.revokeObjectURL(link.href);
+  }
+
+  buildSrtExport({ includeSpeakers = true } = {}) {
+    return this.serialize()
+      .map((segment, index) => {
+        const text = this.formatSubtitleText(segment, { includeSpeakers });
+
+        return [
+          String(index + 1),
+          `${this.formatSrtTime(segment.start)} --> ${this.formatSrtTime(segment.end)}`,
+          text,
+        ].join("\n");
+      })
+      .join("\n\n");
+  }
+
+  buildVttExport({ includeSpeakers = true } = {}) {
+    const cues = this.serialize()
+      .map((segment) => {
+        const text = this.formatSubtitleText(segment, { includeSpeakers });
+
+        return [
+          `${this.formatVttTime(segment.start)} --> ${this.formatVttTime(segment.end)}`,
+          text,
+        ].join("\n");
+      })
+      .join("\n\n");
+
+    return `WEBVTT\n\n${cues}`;
+  }
+
+  formatSubtitleText(segment, { includeSpeakers = true } = {}) {
+    const text = TextUtils.normalizeSpace(segment.text || "");
+
+    if (includeSpeakers && segment.speaker) {
+      return `${segment.speaker}: ${text}`;
+    }
+
+    return text;
+  }
+
+  formatSrtTime(seconds) {
+    return this.formatSubtitleTime(seconds, ",");
+  }
+
+  formatVttTime(seconds) {
+    return this.formatSubtitleTime(seconds, ".");
+  }
+
+  formatSubtitleTime(seconds, millisecondSeparator) {
+    const safeSeconds = Math.max(0, Number(seconds) || 0);
+    const hours = Math.floor(safeSeconds / 3600);
+    const minutes = Math.floor((safeSeconds % 3600) / 60);
+    const secs = Math.floor(safeSeconds % 60);
+    const millis = Math.round((safeSeconds - Math.floor(safeSeconds)) * 1000);
+
+    return [
+      String(hours).padStart(2, "0"),
+      String(minutes).padStart(2, "0"),
+      String(secs).padStart(2, "0"),
+    ].join(":") + `${millisecondSeparator}${String(millis).padStart(3, "0")}`;
   }
 
   async copyEditedText() {
