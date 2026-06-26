@@ -262,6 +262,89 @@ def _job_public_payload(job: WebJob) -> dict[str, Any]:
     return payload
 
 
+def _event_label(stage: str) -> str:
+    labels = {
+        "created": "Queued",
+        "queued": "Queued",
+        "processing": "Claimed by worker",
+        "claimed": "Claimed by worker",
+        "worker": "Worker started",
+        "preparing": "Preparing runtime",
+        "validating": "Validating media",
+        "model": "Loading model",
+        "transcribing": "Transcribing audio",
+        "diarization": "Running diarization",
+        "exporting": "Saving exports",
+        "finalizing": "Finalizing result",
+        "completed": "Completed",
+        "done": "Completed",
+        "failed": "Failed",
+        "traceback": "Traceback",
+        "metadata": "Metadata updated",
+        "update": "Updated",
+        "upsert": "Updated",
+    }
+    normalized = str(stage or "event").strip().lower()
+    return labels.get(normalized, normalized.replace("_", " ").replace("-", " ").title())
+
+
+def _event_state(stage: str) -> str:
+    normalized = str(stage or "event").strip().lower()
+
+    if normalized in {"failed", "traceback", "error"}:
+        return "danger"
+
+    if normalized in {"completed", "done"}:
+        return "success"
+
+    if normalized in {"processing", "claimed", "worker", "preparing", "validating", "model", "transcribing", "diarization", "exporting", "finalizing"}:
+        return "active"
+
+    return "neutral"
+
+
+def _timestamp_display(timestamp: str) -> str:
+    value = str(timestamp or "").strip()
+
+    if not value:
+        return "—"
+
+    # Keep this client-friendly and timezone-safe without introducing a new dependency.
+    # Example: 2026-06-27T01:54:17+00:00 -> 2026-06-27 01:54:17 UTC
+    return value.replace("T", " ").replace("+00:00", " UTC")
+
+
+def _event_public_payload(event: Any) -> dict[str, Any]:
+    stage = str(getattr(event, "stage", "event") or "event")
+    message = str(getattr(event, "message", "") or "")
+    timestamp = str(getattr(event, "timestamp", "") or "")
+
+    return {
+        "id": getattr(event, "id", None),
+        "job_id": getattr(event, "job_id", ""),
+        "stage": stage,
+        "stage_label": _event_label(stage),
+        "state": _event_state(stage),
+        "message": message,
+        "timestamp": timestamp,
+        "timestamp_display": _timestamp_display(timestamp),
+        "is_traceback": stage.lower() == "traceback",
+    }
+
+
+def _job_events_payload(store: JobRepository, job_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    safe_limit = min(500, max(1, int(limit)))
+    events = [_event_public_payload(event) for event in store.list_events(job_id, limit=safe_limit)]
+
+    return sorted(
+        events,
+        key=lambda item: (
+            str(item.get("timestamp") or ""),
+            int(item.get("id") or 0),
+        ),
+    )
+
+
 def _create_web_config_from_form(
     base_config: AppConfig,
     *,
@@ -531,7 +614,14 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
                 },
             )
 
-        return render(request, "job_detail.html", {"job": _job_public_payload(job)})
+        return render(
+            request,
+            "job_detail.html",
+            {
+                "job": _job_public_payload(job),
+                "job_events": _job_events_payload(store, job_id, limit=100),
+            },
+        )
 
     @app.get("/jobs/{job_id}/poll", response_model=None)
     def job_poll(job_id: str):
@@ -646,6 +736,22 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
         return _job_public_payload(job)
+
+    @app.get("/api/jobs/{job_id}/events", response_model=None)
+    def api_job_events(job_id: str, limit: int = 100):
+        job = store.get(job_id)
+
+        if job is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        events = _job_events_payload(store, job_id, limit=limit)
+
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "count": len(events),
+            "events": events,
+        }
 
     @app.patch("/api/jobs/{job_id}", response_model=None)
     async def api_update_job(job_id: str, request: Request):

@@ -138,19 +138,29 @@ class LocalTranscriptionWorker:
                 error=None,
             )
             self.repository.add_event(job.id, "worker", f"Started by {self.worker_config.worker_id}")
+            self.repository.add_event(job.id, "preparing", "Preparing runtime configuration from saved job settings.")
 
             job_config = self._build_job_config(job)
             job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
             transcriber = LocalTranscriber(job_config, job_logger)
 
+            self.repository.add_event(job.id, "validating", "Validating uploaded media path.")
+            input_path = validate_input_file(job.uploaded_path)
+
+            self.repository.update(
+                job.id,
+                progress_message="Loading ASR model and preparing audio...",
+            )
+            self.repository.add_event(job.id, "model", "Loading ASR model and preparing audio pipeline.")
+
             self.repository.update(
                 job.id,
                 progress_message="Transcribing audio/video...",
             )
-            self.repository.add_event(job.id, "transcribing", "Transcribing audio/video...")
+            self.repository.add_event(job.id, "transcribing", "Transcribing audio/video and running configured analysis stages.")
 
-            input_path = validate_input_file(job.uploaded_path)
             result, saved = transcriber.transcribe_file(input_path)
+            self.repository.add_event(job.id, "exporting", "Saving transcript results and export metadata.")
 
             telemetry = result.pipeline_telemetry
             execution_time = (

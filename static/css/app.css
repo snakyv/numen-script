@@ -3316,3 +3316,313 @@ button[aria-busy="true"] {
     transform: translateY(0) scale(1);
   }
 }
+
+
+/* --------------------------------------------------------------------------
+   Sprint 2: Job Activity Timeline
+   -------------------------------------------------------------------------- */
+
+.activity-timeline-card {
+  position: relative;
+  margin: 18px 0 22px;
+  border: 1px solid rgba(143, 106, 34, 0.12);
+  border-radius: 28px;
+  padding: clamp(18px, 2.4vw, 26px);
+  background:
+    radial-gradient(circle at 94% 0%, rgba(241, 223, 174, 0.5), transparent 34%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 248, 231, 0.58));
+  box-shadow:
+    0 18px 48px rgba(126, 96, 46, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  overflow: hidden;
+}
+
+.activity-timeline-card::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  pointer-events: none;
+  border-radius: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+}
+
+.activity-timeline-card.is-live::after {
+  content: "";
+  position: absolute;
+  top: -80px;
+  right: -70px;
+  width: 180px;
+  height: 180px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(184, 138, 45, 0.18), transparent 68%);
+  animation: timelinePulseGlow 2.8s ease-in-out infinite;
+}
+
+.activity-timeline-header {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 18px;
+}
+
+.activity-timeline-header h3 {
+  margin-bottom: 7px;
+}
+
+.activity-timeline-header p {
+  max-width: 720px;
+  margin-bottom: 0;
+  color: var(--muted);
+}
+
+.timeline-live-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  border: 1px solid rgba(143, 106, 34, 0.16);
+  border-radius: 999px;
+  padding: 7px 12px;
+  color: var(--gold-deep);
+  background: rgba(255, 250, 240, 0.85);
+  font-size: 11px;
+  font-weight: 850;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.timeline-live-badge::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 4px rgba(184, 138, 45, 0.12);
+}
+
+.timeline-live-badge.is-live {
+  color: var(--gold-deep);
+  background: var(--yellow-bg);
+}
+
+.timeline-live-badge.is-live::before {
+  animation: timelineDotPulse 1.5s ease-in-out infinite;
+}
+
+.timeline-live-badge.is-success {
+  color: var(--green);
+  background: var(--green-bg);
+}
+
+.timeline-live-badge.is-danger {
+  color: var(--red);
+  background: var(--red-bg);
+}
+
+.activity-timeline-list {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.activity-timeline-item,
+.activity-timeline-empty {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 13px;
+  padding: 0 0 19px;
+}
+
+.activity-timeline-item:not(:last-child)::after,
+.activity-timeline-empty:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 25px;
+  left: 12px;
+  width: 2px;
+  height: calc(100% - 22px);
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(184, 138, 45, 0.22), rgba(143, 106, 34, 0.08));
+}
+
+.timeline-dot {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgba(143, 106, 34, 0.18);
+  border-radius: 50%;
+  background:
+    linear-gradient(180deg, #ffffff, #fff8e7);
+  box-shadow:
+    0 8px 18px rgba(126, 96, 46, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.timeline-dot::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: inherit;
+  background: var(--gold);
+}
+
+.timeline-success .timeline-dot {
+  border-color: rgba(111, 140, 95, 0.22);
+  background: var(--green-bg);
+}
+
+.timeline-success .timeline-dot::after {
+  background: var(--green);
+}
+
+.timeline-danger .timeline-dot {
+  border-color: rgba(182, 93, 76, 0.28);
+  background: var(--red-bg);
+}
+
+.timeline-danger .timeline-dot::after {
+  background: var(--red);
+}
+
+.timeline-active.is-latest .timeline-dot::before,
+.timeline-active:last-child .timeline-dot::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: inherit;
+  border: 1px solid rgba(184, 138, 45, 0.28);
+  animation: timelineDotRing 1.6s ease-in-out infinite;
+}
+
+.timeline-content {
+  min-width: 0;
+  border: 1px solid rgba(143, 106, 34, 0.1);
+  border-radius: 20px;
+  padding: 14px 15px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.88), rgba(255, 253, 248, 0.78));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+.timeline-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 7px;
+}
+
+.timeline-row strong {
+  color: var(--text);
+  font-size: 14px;
+}
+
+.timeline-row time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.timeline-content p {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.timeline-details summary {
+  color: var(--gold-deep);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.timeline-details pre {
+  overflow: auto;
+  max-height: 280px;
+  border: 1px solid rgba(182, 93, 76, 0.18);
+  border-radius: 16px;
+  margin: 12px 0 0;
+  padding: 13px;
+  color: var(--red);
+  background: rgba(255, 240, 235, 0.75);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.timeline-refresh-note {
+  position: relative;
+  z-index: 1;
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@keyframes timelineDotPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 4px rgba(184, 138, 45, 0.12);
+  }
+
+  50% {
+    transform: scale(0.86);
+    box-shadow: 0 0 0 7px rgba(184, 138, 45, 0.18);
+  }
+}
+
+@keyframes timelineDotRing {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.85;
+  }
+
+  100% {
+    transform: scale(1.34);
+    opacity: 0;
+  }
+}
+
+@keyframes timelinePulseGlow {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.95;
+    transform: scale(1.08);
+  }
+}
+
+@media (max-width: 760px) {
+  .activity-timeline-header,
+  .timeline-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .timeline-row {
+    gap: 4px;
+  }
+
+  .timeline-row time {
+    white-space: normal;
+  }
+}

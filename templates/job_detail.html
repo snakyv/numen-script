@@ -38,6 +38,68 @@
     <span>Run <code>python main.py worker --profile auto</code> in a second terminal to process this job.</span>
   </div>
 
+  <section
+    class="activity-timeline-card {% if job.is_active %}is-live{% endif %}"
+    aria-labelledby="jobTimelineTitle"
+    data-job-timeline>
+    <div class="activity-timeline-header">
+      <div>
+        <p class="eyebrow">Activity timeline</p>
+        <h3 id="jobTimelineTitle">Job lifecycle</h3>
+        <p>Live worker events from SQLite job_events. This makes long processing visible instead of silent.</p>
+      </div>
+
+      <span
+        id="jobTimelineBadge"
+        class="timeline-live-badge {% if job.is_active %}is-live{% endif %}">
+        {% if job.is_active %}Live{% elif job.is_completed %}Completed{% elif job.status == 'failed' %}Failed{% else %}Idle{% endif %}
+      </span>
+    </div>
+
+    <ol class="activity-timeline-list" id="jobTimelineList">
+      {% for event in job_events %}
+        <li
+          class="activity-timeline-item timeline-{{ event.state }}"
+          data-event-id="{{ event.id }}"
+          data-event-stage="{{ event.stage }}">
+          <span class="timeline-dot" aria-hidden="true"></span>
+
+          <div class="timeline-content">
+            <div class="timeline-row">
+              <strong>{{ event.stage_label }}</strong>
+              <time datetime="{{ event.timestamp }}">{{ event.timestamp_display }}</time>
+            </div>
+
+            {% if event.is_traceback %}
+              <details class="timeline-details">
+                <summary>Show traceback</summary>
+                <pre>{{ event.message }}</pre>
+              </details>
+            {% else %}
+              <p>{{ event.message }}</p>
+            {% endif %}
+          </div>
+        </li>
+      {% else %}
+        <li class="activity-timeline-empty" id="jobTimelineEmpty">
+          <span class="timeline-dot" aria-hidden="true"></span>
+          <div class="timeline-content">
+            <strong>No events yet</strong>
+            <p>The timeline will update as soon as the worker touches this job.</p>
+          </div>
+        </li>
+      {% endfor %}
+    </ol>
+
+    <p class="timeline-refresh-note" id="jobTimelineRefreshNote">
+      {% if job.is_active %}
+        Updating every few seconds while the job is active.
+      {% else %}
+        Showing the latest stored events.
+      {% endif %}
+    </p>
+  </section>
+
   {% if job.error %}
     <div class="alert alert-error">
       <strong>Error:</strong> {{ job.error }}
@@ -164,5 +226,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/job.js"></script>
+<script src="/static/js/job.js?v=sprint2-timeline"></script>
 {% endblock %}
