@@ -43,6 +43,35 @@
     <span>Run <code>python main.py worker --profile auto</code> in a second terminal to process this job.</span>
   </div>
 
+  <div class="job-action-bar" data-job-actions aria-label="Job actions">
+    <div>
+      <strong>Job controls</strong>
+      <span>Cancel queued work or retry a failed/cancelled transcription without losing history.</span>
+    </div>
+
+    <div class="job-action-buttons">
+      <button
+        type="button"
+        class="button button-danger-soft {% if not job.is_active %}hidden{% endif %}"
+        id="cancelJobButton"
+        data-job-cancel
+        data-cancel-url="/api/jobs/{{ job.id }}/cancel"
+        aria-hidden="{% if job.is_active %}false{% else %}true{% endif %}">
+        Cancel job
+      </button>
+
+      <button
+        type="button"
+        class="button button-primary {% if job.status != 'failed' and job.status != 'cancelled' %}hidden{% endif %}"
+        id="retryJobButton"
+        data-job-retry
+        data-retry-url="/api/jobs/{{ job.id }}/retry"
+        aria-hidden="{% if job.status == 'failed' or job.status == 'cancelled' %}false{% else %}true{% endif %}">
+        Retry job
+      </button>
+    </div>
+  </div>
+
   <section
     class="compact-activity-monitor {% if job.is_active %}is-live{% endif %}{% if job.is_completed %} is-completed{% endif %}{% if job.status == 'failed' %} is-failed{% endif %}"
     aria-labelledby="jobTimelineTitle"

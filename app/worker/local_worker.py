@@ -148,8 +148,16 @@ class LocalTranscriptionWorker:
                 event_callback=lambda stage, message: self._record_pipeline_event(job.id, stage, message),
             )
 
+            if self._job_was_cancelled(job.id):
+                self.repository.add_event(job.id, "cancelled", "Worker skipped job after user cancellation.")
+                return
+
             self.repository.add_event(job.id, "validating", "Validating uploaded media path.")
             input_path = validate_input_file(job.uploaded_path)
+
+            if self._job_was_cancelled(job.id):
+                self.repository.add_event(job.id, "cancelled", "Worker stopped before transcription pipeline after user cancellation.")
+                return
 
             self.repository.update(
                 job.id,
@@ -158,6 +166,12 @@ class LocalTranscriptionWorker:
             self.repository.add_event(job.id, "processing", "Worker handed off to the transcription pipeline.")
 
             result, saved = transcriber.transcribe_file(input_path)
+
+            if self._job_was_cancelled(job.id):
+                self.repository.add_event(job.id, "cancelled", "Worker finished current safe section and preserved cancelled status.")
+                self.logger.info("Job cancelled after pipeline returned: id=%s", job.id)
+                return
+
             self.repository.add_event(job.id, "exporting", "Saving transcript results and export metadata.")
 
             telemetry = result.pipeline_telemetry
@@ -190,6 +204,11 @@ class LocalTranscriptionWorker:
             self.logger.info("Job completed: id=%s execution_time=%.2fs", job.id, execution_time or 0.0)
 
         except Exception as exc:
+            if self._job_was_cancelled(job.id):
+                self.logger.info("Job raised after cancellation; preserving cancelled status: id=%s", job.id)
+                self.repository.add_event(job.id, "cancelled", "Pipeline stopped after user cancellation.")
+                return
+
             tb = traceback.format_exc()
             self.logger.error("Job failed: id=%s error=%s", job.id, exc)
             self.logger.debug("Job traceback: id=%s\n%s", job.id, tb)
@@ -203,6 +222,15 @@ class LocalTranscriptionWorker:
             self.repository.add_event(job.id, "failed", str(exc))
             self.repository.add_event(job.id, "traceback", tb)
 
+    def _job_was_cancelled(self, job_id: str) -> bool:
+        try:
+            current = self.repository.get(job_id)
+        except Exception:
+            self.logger.exception("Failed to read cancellation state: job_id=%s", job_id)
+            return False
+
+        return current is not None and current.status == "cancelled"
+
     def _record_pipeline_event(self, job_id: str, stage: str, message: str) -> None:
         """Persist pipeline-level telemetry and keep the job headline fresh.
 
@@ -212,6 +240,9 @@ class LocalTranscriptionWorker:
         """
 
         try:
+            if self._job_was_cancelled(job_id):
+                return
+
             self.repository.add_event(job_id, stage, message)
 
             if stage in {

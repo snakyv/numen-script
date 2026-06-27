@@ -10,7 +10,8 @@
 class EventTimeline {
   static ACTIVE_JOB_STATUSES = new Set(["queued", "running", "processing"]);
   static COMPLETED_JOB_STATUSES = new Set(["done", "completed"]);
-  static FAILED_JOB_STATUSES = new Set(["failed", "cancelled"]);
+  static CANCELLED_JOB_STATUSES = new Set(["cancelled"]);
+  static FAILED_JOB_STATUSES = new Set(["failed"]);
 
   static STAGE_LABELS = {
     created: "Queued",
@@ -39,6 +40,7 @@ class EventTimeline {
     update: "Updated",
     completed: "Completed",
     done: "Completed",
+    cancelled: "Cancelled",
     failed: "Failed",
     traceback: "Traceback",
   };
@@ -65,6 +67,7 @@ class EventTimeline {
     summary: 94,
     finalizing: 96,
     exporting: 98,
+    cancelled: 0,
     completed: 100,
     done: 100,
   };
@@ -182,14 +185,17 @@ class EventTimeline {
 
     const isActive = EventTimeline.ACTIVE_JOB_STATUSES.has(status);
     const isCompleted = EventTimeline.COMPLETED_JOB_STATUSES.has(status);
+    const isCancelled = EventTimeline.CANCELLED_JOB_STATUSES.has(status);
     const isFailed = EventTimeline.FAILED_JOB_STATUSES.has(status);
 
     this.badge.classList.toggle("is-live", isActive);
     this.badge.classList.toggle("is-success", isCompleted);
     this.badge.classList.toggle("is-danger", isFailed);
+    this.badge.classList.toggle("is-muted", isCancelled);
     this.root.classList.toggle("is-live", isActive);
     this.root.classList.toggle("is-completed", isCompleted);
     this.root.classList.toggle("is-failed", isFailed);
+    this.root.classList.toggle("is-cancelled", isCancelled);
 
     if (isActive) {
       this.badge.textContent = status === "queued" ? "Queued" : "Live";
@@ -197,6 +203,9 @@ class EventTimeline {
     } else if (isCompleted) {
       this.badge.textContent = "Completed";
       this.setNote("Completed without a page reload. Full job log is still available.");
+    } else if (isCancelled) {
+      this.badge.textContent = "Cancelled";
+      this.setNote("Cancelled by user. The full log is preserved for audit and retry remains available.");
     } else if (isFailed) {
       this.badge.textContent = "Failed";
       this.setNote("Processing stopped. Open the full log to inspect failure details and traceback.");
@@ -245,6 +254,10 @@ class EventTimeline {
       return "Transcript is ready";
     }
 
+    if (EventTimeline.CANCELLED_JOB_STATUSES.has(status)) {
+      return "Job cancelled";
+    }
+
     if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
       return "Processing stopped";
     }
@@ -263,6 +276,10 @@ class EventTimeline {
   messageForHero(event, status, progress) {
     if (EventTimeline.COMPLETED_JOB_STATUSES.has(status)) {
       return "All processing stages have completed. You can open the editor or download exports.";
+    }
+
+    if (EventTimeline.CANCELLED_JOB_STATUSES.has(status)) {
+      return event?.message || "This job was cancelled by the user. Retry is available if you want to queue it again.";
     }
 
     if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
@@ -301,7 +318,7 @@ class EventTimeline {
       return "100%";
     }
 
-    if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
+    if (EventTimeline.CANCELLED_JOB_STATUSES.has(status) || EventTimeline.FAILED_JOB_STATUSES.has(status)) {
       return "Stopped";
     }
 
@@ -627,7 +644,7 @@ class EventTimeline {
       return "Done";
     }
 
-    if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
+    if (EventTimeline.CANCELLED_JOB_STATUSES.has(status) || EventTimeline.FAILED_JOB_STATUSES.has(status)) {
       return "Stopped";
     }
 
@@ -822,6 +839,7 @@ class JobPoller {
     this.finalized = false;
     this.lastStatus = this.normalizeStatus(this.statusEl?.textContent || "unknown");
     this.timeline = this.panel ? new EventTimeline(this.panel.dataset.jobId) : null;
+    this.actions = this.panel ? new JobActions(this) : null;
 
     if (!this.panel || !this.statusEl) {
       return;
@@ -928,7 +946,8 @@ class JobPoller {
   updateVisualState(status, job) {
     const isActive = JobPoller.ACTIVE_STATUSES.has(status);
     const isCompleted = JobPoller.COMPLETED_STATUSES.has(status);
-    const isFailed = status === "failed" || status === "cancelled";
+    const isCancelled = status === "cancelled";
+    const isFailed = status === "failed";
 
     this.setSpinner(status);
     this.updateWorkerHint(status);
@@ -937,9 +956,12 @@ class JobPoller {
     this.progressCard?.classList.toggle("is-processing", isActive);
     this.progressCard?.classList.toggle("is-completed", isCompleted);
     this.progressCard?.classList.toggle("is-failed", isFailed);
+    this.progressCard?.classList.toggle("is-cancelled", isCancelled);
     this.panel?.classList.toggle("is-processing", isActive);
     this.panel?.classList.toggle("is-completed", isCompleted);
     this.panel?.classList.toggle("is-failed", isFailed);
+    this.panel?.classList.toggle("is-cancelled", isCancelled);
+    this.actions?.update(status);
   }
 
   setText(element, value) {
@@ -964,12 +986,14 @@ class JobPoller {
 
     const isFinal = JobPoller.FINAL_STATUSES.has(status);
     const isCompleted = JobPoller.COMPLETED_STATUSES.has(status);
-    const isFailed = status === "failed" || status === "cancelled";
+    const isCancelled = status === "cancelled";
+    const isFailed = status === "failed";
 
     this.spinner.classList.toggle("stopped", isFinal);
     this.spinner.classList.toggle("is-success", isCompleted);
     this.spinner.classList.toggle("is-error", isFailed);
-    this.spinner.setAttribute("aria-label", isCompleted ? "Completed" : isFailed ? "Failed" : "Processing");
+    this.spinner.classList.toggle("is-cancelled", isCancelled);
+    this.spinner.setAttribute("aria-label", isCompleted ? "Completed" : isFailed ? "Failed" : isCancelled ? "Cancelled" : "Processing");
   }
 
   updateWorkerHint(status) {
@@ -1046,6 +1070,11 @@ class JobPoller {
 
     if (status === "failed") {
       window.Numen?.toast?.error("The job failed. Check the Activity Timeline for details.");
+      return;
+    }
+
+    if (status === "cancelled") {
+      window.Numen?.toast?.info("The job was cancelled.", "Cancelled");
     }
   }
 
@@ -1072,6 +1101,170 @@ class JobPoller {
     }
   }
 }
+
+
+class JobActions {
+  constructor(poller) {
+    this.poller = poller;
+    this.panel = poller?.panel || document.getElementById("jobPanel");
+    this.cancelButton = document.getElementById("cancelJobButton");
+    this.retryButton = document.getElementById("retryJobButton");
+
+    this.bindEvents();
+    this.update(poller?.lastStatus || this.panel?.dataset.jobStatus || "unknown");
+  }
+
+  bindEvents() {
+    this.cancelButton?.addEventListener("click", () => this.confirmCancel());
+    this.retryButton?.addEventListener("click", () => this.retryJob());
+  }
+
+  update(status) {
+    const normalized = String(status || "unknown").trim().toLowerCase();
+    const canCancel = JobPoller.ACTIVE_STATUSES.has(normalized);
+    const canRetry = normalized === "failed" || normalized === "cancelled";
+
+    this.setVisible(this.cancelButton, canCancel);
+    this.setVisible(this.retryButton, canRetry);
+  }
+
+  setVisible(button, shouldShow) {
+    if (!button) {
+      return;
+    }
+
+    button.classList.toggle("hidden", !shouldShow);
+    button.setAttribute("aria-hidden", shouldShow ? "false" : "true");
+    button.disabled = !shouldShow || button.getAttribute("aria-busy") === "true";
+  }
+
+  confirmCancel() {
+    if (!this.cancelButton || this.cancelButton.disabled) {
+      return;
+    }
+
+    const runCancel = async () => {
+      await this.cancelJob();
+      return true;
+    };
+
+    if (window.Numen?.modal?.confirm) {
+      window.Numen.modal.confirm({
+        title: "Cancel transcription?",
+        description: "Are you sure? This will stop the queued job now. If the worker already started, Numen Script will preserve the cancelled state at the next safe checkpoint.",
+        confirmLabel: "Cancel job",
+        danger: true,
+        onConfirm: runCancel,
+      });
+      return;
+    }
+
+    if (window.confirm("Cancel transcription?")) {
+      runCancel().catch((error) => window.Numen?.toast?.error(error.message || "Job could not be cancelled."));
+    }
+  }
+
+  async cancelJob() {
+    const url = this.cancelButton?.dataset.cancelUrl;
+
+    if (!url) {
+      throw new Error("Cancel endpoint is not configured.");
+    }
+
+    this.setBusy(this.cancelButton, true);
+
+    try {
+      const payload = await this.postJson(url);
+      const job = payload.job || { status: payload.status };
+      const status = String(job.status || payload.status || "cancelled").toLowerCase();
+
+      if (this.panel) {
+        this.panel.dataset.jobStatus = status;
+      }
+
+      if (this.poller && payload.job) {
+        this.poller.updateJobView(payload.job);
+        this.poller.lastStatus = status;
+        await this.poller.refreshTimeline().catch(() => null);
+        await this.poller.handleFinalState(status, payload.job).catch(() => null);
+      } else {
+        this.update(status);
+      }
+
+      window.Numen?.toast?.info("Job cancelled.", "Cancelled");
+    } catch (error) {
+      window.Numen?.toast?.error(error.message || "Job could not be cancelled.", "Cancel failed");
+      throw error;
+    } finally {
+      this.setBusy(this.cancelButton, false);
+      this.update(this.panel?.dataset.jobStatus || this.poller?.lastStatus || "unknown");
+    }
+  }
+
+  async retryJob() {
+    const url = this.retryButton?.dataset.retryUrl;
+
+    if (!url || !this.retryButton || this.retryButton.disabled) {
+      return;
+    }
+
+    this.setBusy(this.retryButton, true);
+
+    try {
+      const payload = await this.postJson(url);
+
+      if (!payload.job_url) {
+        throw new Error("Retry endpoint did not return a job URL.");
+      }
+
+      window.Numen?.toast?.success("Job duplicated and queued.", "Retry created");
+      window.setTimeout(() => {
+        window.location.assign(payload.job_url);
+      }, 180);
+    } catch (error) {
+      this.setBusy(this.retryButton, false);
+      window.Numen?.toast?.error(error.message || "Job could not be retried.", "Retry failed");
+    }
+  }
+
+  async postJson(url) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+
+    const contentType = response.headers.get("content-type") || "";
+    const payload = contentType.includes("application/json") ? await response.json() : {};
+
+    if (!response.ok) {
+      throw new Error(payload.error || `HTTP ${response.status}`);
+    }
+
+    return payload;
+  }
+
+  setBusy(button, isBusy) {
+    if (!button) {
+      return;
+    }
+
+    button.disabled = isBusy;
+
+    if (isBusy) {
+      button.setAttribute("aria-busy", "true");
+      button.dataset.originalText = button.dataset.originalText || button.textContent || "";
+      button.textContent = "Working...";
+      return;
+    }
+
+    button.removeAttribute("aria-busy");
+    if (button.dataset.originalText) {
+      button.textContent = button.dataset.originalText;
+    }
+  }
+}
+
 
 function bootJobPage() {
   if (window.NumenJobPoller) {

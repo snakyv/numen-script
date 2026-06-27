@@ -195,6 +195,14 @@ class JobRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def cancel_job(self, job_id: str) -> WebJob | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def retry_job(self, job_id: str, new_job_id: str) -> WebJob | None:
+        raise NotImplementedError
+
+    @abstractmethod
     def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
         raise NotImplementedError
 
@@ -323,6 +331,83 @@ class SQLiteJobRepository(JobRepository):
         with self.session_factory.begin() as session:
             result = session.execute(delete(JobRow).where(JobRow.id == job_id))
             return bool(result.rowcount)
+
+    def cancel_job(self, job_id: str) -> WebJob | None:
+        """Cancel a queued/running job without deleting its history.
+
+        Hard cancellation is immediate for queued jobs because the worker has not
+        claimed them yet. For processing/running jobs this records a durable
+        cancellation request by moving the row to ``cancelled``; the current
+        local worker checks this state at safe boundaries and avoids overwriting
+        the user's decision with a later completed/failed result.
+        """
+
+        with self.session_factory.begin() as session:
+            row = session.get(JobRow, job_id)
+
+            if row is None:
+                return None
+
+            if row.status in {"done", "completed", "failed", "cancelled"}:
+                return self._job_from_row(row)
+
+            row.status = "cancelled"
+            row.progress_message = "Cancelled by user"
+            row.error = None
+            row.updated_at = utc_datetime()
+            self._add_event_row(session, job_id, "cancelled", "Job cancelled by user")
+            session.flush()
+            return self._job_from_row(row)
+
+    def retry_job(self, job_id: str, new_job_id: str) -> WebJob | None:
+        """Create a fresh queued job from a failed/cancelled source job.
+
+        The original row and its events remain immutable for auditing. The new
+        row reuses the uploaded media path and saved worker settings, but starts
+        with empty result/files/error state and a new primary key.
+        """
+
+        with self.session_factory.begin() as session:
+            source = session.get(JobRow, job_id)
+
+            if source is None or source.status not in {"failed", "cancelled"}:
+                return None
+
+            if session.get(JobRow, new_job_id) is not None:
+                raise ValueError(f"Job already exists: {new_job_id}")
+
+            now = utc_datetime()
+            settings = dict(source.settings or {})
+            retry_history = list(settings.get("retry_history") or [])
+            retry_history.append({"source_job_id": source.id, "created_at": _format_datetime(now)})
+            settings["retry_of"] = source.id
+            settings["retry_history"] = retry_history
+
+            row = JobRow(
+                id=new_job_id,
+                status="queued",
+                created_at=now,
+                updated_at=now,
+                file_path=source.file_path,
+                params=dict(source.params or {}),
+                original_filename=source.original_filename,
+                profile=source.profile,
+                language=source.language,
+                device=source.device,
+                engine=source.engine,
+                progress_message=f"Queued retry from job {source.id}",
+                error=None,
+                result=None,
+                files={},
+                settings=settings,
+            )
+            row.params = self._params_from_job(self._job_from_row(row))
+            session.add(row)
+            session.flush()
+            self._add_event_row(session, new_job_id, "created", f"Retry queued from job {source.id}")
+            self._add_event_row(session, source.id, "retry", f"Retry created as job {new_job_id}")
+            session.flush()
+            return self._job_from_row(row)
 
     def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
         with self.session_factory.begin() as session:
@@ -558,6 +643,53 @@ class InMemoryJobRepository(JobRepository):
     def delete(self, job_id: str) -> bool:
         return self._jobs.pop(job_id, None) is not None
 
+    def cancel_job(self, job_id: str) -> WebJob | None:
+        job = self._jobs.get(job_id)
+
+        if job is None:
+            return None
+
+        if job.status not in {"done", "completed", "failed", "cancelled"}:
+            job.status = "cancelled"
+            job.progress_message = "Cancelled by user"
+            job.error = None
+            job.updated_at = utc_now()
+            self.add_event(job_id, "cancelled", "Job cancelled by user")
+
+        return job
+
+    def retry_job(self, job_id: str, new_job_id: str) -> WebJob | None:
+        source = self._jobs.get(job_id)
+
+        if source is None or source.status not in {"failed", "cancelled"}:
+            return None
+
+        now = utc_now()
+        settings = dict(source.settings or {})
+        retry_history = list(settings.get("retry_history") or [])
+        retry_history.append({"source_job_id": source.id, "created_at": now})
+        settings["retry_of"] = source.id
+        settings["retry_history"] = retry_history
+
+        job = WebJob(
+            id=new_job_id,
+            status="queued",
+            original_filename=source.original_filename,
+            uploaded_path=source.uploaded_path,
+            created_at=now,
+            updated_at=now,
+            profile=source.profile,
+            language=source.language,
+            device=source.device,
+            engine=source.engine,
+            progress_message=f"Queued retry from job {source.id}",
+            settings=settings,
+        )
+        self._jobs[new_job_id] = job
+        self.add_event(new_job_id, "created", f"Retry queued from job {source.id}")
+        self.add_event(source.id, "retry", f"Retry created as job {new_job_id}")
+        return job
+
     def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
         event = JobEvent(len(self._events) + 1, job_id, stage, message, utc_now())
         self._events.append(event)
@@ -576,3 +708,22 @@ class InMemoryJobRepository(JobRepository):
 
     def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
         return [event for event in self._events if event.job_id == job_id][-limit:]
+
+    def claim_next_queued(self, *, worker_id: str = "local") -> WebJob | None:
+        queued = sorted(
+            (job for job in self._jobs.values() if job.status == "queued"),
+            key=lambda item: item.created_at,
+        )
+
+        if not queued:
+            return None
+
+        job = queued[0]
+        job.status = "processing"
+        job.progress_message = f"Claimed by {worker_id}"
+        job.updated_at = utc_now()
+        self.add_event(job.id, "processing", job.progress_message)
+        return job
+
+    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
+        return 0

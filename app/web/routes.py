@@ -289,6 +289,7 @@ def _event_label(stage: str) -> str:
         "finalizing": "Finalizing result",
         "completed": "Completed",
         "done": "Completed",
+        "cancelled": "Cancelled",
         "failed": "Failed",
         "traceback": "Traceback",
         "metadata": "Metadata updated",
@@ -304,6 +305,9 @@ def _event_state(stage: str) -> str:
 
     if normalized in {"failed", "traceback", "error"}:
         return "danger"
+
+    if normalized == "cancelled":
+        return "neutral"
 
     if normalized in {"completed", "done"}:
         return "success"
@@ -784,6 +788,88 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
             "status": job.status,
             "count": len(events),
             "events": events,
+        }
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=None)
+    def api_cancel_job(job_id: str):
+        job = store.get(job_id)
+
+        if job is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        if job.status in COMPLETED_STATUSES:
+            return JSONResponse(
+                {"error": "completed jobs cannot be cancelled", "status": job.status},
+                status_code=409,
+            )
+
+        if job.status in {"failed", "cancelled"}:
+            return {
+                "job_id": job.id,
+                "status": job.status,
+                "job": _job_public_payload(job),
+                "events_url": f"/api/jobs/{job.id}/events",
+            }
+
+        canceler = getattr(store, "cancel_job", None)
+        if not callable(canceler):
+            return JSONResponse({"error": "job repository does not support cancellation"}, status_code=501)
+
+        updated = canceler(job_id)
+
+        if updated is None:
+            return JSONResponse(
+                {"error": "job could not be cancelled", "status": job.status},
+                status_code=409,
+            )
+
+        return {
+            "job_id": updated.id,
+            "status": updated.status,
+            "job": _job_public_payload(updated),
+            "events_url": f"/api/jobs/{updated.id}/events",
+        }
+
+    @app.post("/api/jobs/{job_id}/retry", response_model=None)
+    def api_retry_job(job_id: str):
+        source = store.get(job_id)
+
+        if source is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        if source.status not in {"failed", "cancelled"}:
+            return JSONResponse(
+                {"error": "only failed or cancelled jobs can be retried", "status": source.status},
+                status_code=409,
+            )
+
+        if not Path(source.uploaded_path).exists():
+            return JSONResponse(
+                {"error": "original uploaded media file is missing", "status": source.status},
+                status_code=409,
+            )
+
+        retryer = getattr(store, "retry_job", None)
+        if not callable(retryer):
+            return JSONResponse({"error": "job repository does not support retry"}, status_code=501)
+
+        new_job_id = uuid.uuid4().hex
+        new_job = retryer(job_id, new_job_id)
+
+        if new_job is None:
+            return JSONResponse(
+                {"error": "job could not be retried", "status": source.status},
+                status_code=409,
+            )
+
+        return {
+            "source_job_id": source.id,
+            "job_id": new_job.id,
+            "status": new_job.status,
+            "job_url": f"/jobs/{new_job.id}",
+            "status_url": f"/api/jobs/{new_job.id}",
+            "events_url": f"/api/jobs/{new_job.id}/events",
+            "job": _job_public_payload(new_job),
         }
 
     @app.patch("/api/jobs/{job_id}", response_model=None)
