@@ -59,14 +59,15 @@
     <ol class="activity-timeline-list" id="jobTimelineList">
       {% for event in job_events %}
         <li
-          class="activity-timeline-item timeline-{{ event.state }}"
+          class="activity-timeline-item timeline-{{ event.state }}{% if loop.last %} is-latest{% endif %}{% if job.is_active and loop.last %} is-current{% endif %}"
           data-event-id="{{ event.id }}"
-          data-event-stage="{{ event.stage }}">
+          data-event-stage="{{ event.stage }}"
+          data-event-timestamp="{{ event.timestamp }}">
           <span class="timeline-dot" aria-hidden="true"></span>
 
           <div class="timeline-content">
             <div class="timeline-row">
-              <strong>{{ event.stage_label }}</strong>
+              <strong data-timeline-title>{{ event.stage_label }}</strong>
               <time datetime="{{ event.timestamp }}">{{ event.timestamp_display }}</time>
             </div>
 
@@ -76,7 +77,15 @@
                 <pre>{{ event.message }}</pre>
               </details>
             {% else %}
-              <p>{{ event.message }}</p>
+              <p data-timeline-message>{{ event.message }}</p>
+            {% endif %}
+
+            {% if job.is_active and loop.last %}
+              <div class="timeline-event-skeleton" data-timeline-skeleton aria-hidden="true">
+                <span></span>
+                <span></span>
+                <span></span>
+              </div>
             {% endif %}
           </div>
         </li>
@@ -197,12 +206,17 @@
     </section>
   {% endif %}
 
-  <div id="doneActions" class="actions {% if not job.is_completed %}hidden{% endif %}">
+  <div
+    id="doneActions"
+    class="actions completion-actions {% if job.is_completed %}is-revealed{% endif %}"
+    aria-hidden="{{ 'false' if job.is_completed else 'true' }}">
     <a class="button button-primary" href="/editor/{{ job.id }}">Open transcript editor</a>
 
-    {% for kind, path in job.files.items() %}
-      <a class="button" href="/downloads/{{ job.id }}/{{ kind }}">{{ kind }}</a>
-    {% endfor %}
+    <div class="completion-downloads" id="doneDownloads">
+      {% for kind, path in job.files.items() %}
+        <a class="button" href="/downloads/{{ job.id }}/{{ kind }}" data-download-kind="{{ kind }}">{{ kind }}</a>
+      {% endfor %}
+    </div>
   </div>
 
   {% if job.result %}
@@ -226,5 +240,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/job.js?v=sprint2-timeline"></script>
+<script src="/static/js/job.js?v=sprint2-live-diff"></script>
 {% endblock %}

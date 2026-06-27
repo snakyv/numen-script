@@ -271,9 +271,19 @@ def _event_label(stage: str) -> str:
         "worker": "Worker started",
         "preparing": "Preparing runtime",
         "validating": "Validating media",
+        "probe": "Inspecting media",
+        "runtime": "Resolving runtime",
         "model": "Loading model",
+        "audio": "Preparing audio",
+        "vad": "Detecting speech",
+        "chunking": "Splitting audio",
+        "chunk_extract": "Extracting chunk",
         "transcribing": "Transcribing audio",
+        "chunk_done": "Chunk completed",
+        "postprocess": "Post-processing",
+        "retry": "Confidence retry",
         "diarization": "Running diarization",
+        "summary": "Building summary",
         "exporting": "Saving exports",
         "finalizing": "Finalizing result",
         "completed": "Completed",
@@ -297,7 +307,28 @@ def _event_state(stage: str) -> str:
     if normalized in {"completed", "done"}:
         return "success"
 
-    if normalized in {"processing", "claimed", "worker", "preparing", "validating", "model", "transcribing", "diarization", "exporting", "finalizing"}:
+    if normalized in {
+        "processing",
+        "claimed",
+        "worker",
+        "preparing",
+        "validating",
+        "probe",
+        "runtime",
+        "model",
+        "audio",
+        "vad",
+        "chunking",
+        "chunk_extract",
+        "transcribing",
+        "chunk_done",
+        "postprocess",
+        "retry",
+        "diarization",
+        "summary",
+        "exporting",
+        "finalizing",
+    }:
         return "active"
 
     return "neutral"

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig, TranscriptionStrategy
@@ -36,10 +36,16 @@ from app.vad.speech_windows import detect_speech_window_plan
 
 
 class LocalTranscriber:
-    def __init__(self, config: AppConfig, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        logger: logging.Logger,
+        event_callback: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.config = config
         self.config.validate()
         self.logger = logger
+        self.event_callback = event_callback
         self.requested_profile = config.profile
         vocabulary = load_vocabulary(config.vocabulary_files)
         self.initial_prompt = build_initial_prompt(config.initial_prompt, vocabulary)
@@ -50,14 +56,33 @@ class LocalTranscriber:
         if self.config.profile != "auto":
             self._configure_runtime_and_engine(self.config)
 
+    def _emit_event(self, stage: str, message: str) -> None:
+        """Send a lightweight pipeline event to the worker/repository boundary.
+
+        CLI transcriptions do not pass an event callback, so this method is a
+        no-op outside the web worker. Event failures are intentionally swallowed
+        because telemetry must never break transcription.
+        """
+
+        if self.event_callback is None:
+            return
+
+        try:
+            self.event_callback(stage, message)
+        except Exception:
+            self.logger.debug("Pipeline event callback failed: %s | %s", stage, message, exc_info=True)
+
     def _configure_runtime_and_engine(self, config: AppConfig) -> None:
         """Resolve runtime settings and lazily load the ASR engine."""
 
         self.config = config
         self.config.validate()
+        self._emit_event("runtime", "Resolving runtime settings and hardware profile.")
         self.runtime = resolve_runtime_settings(self.config, self.logger)
         self.runtime.initial_prompt = self.initial_prompt
+        self._emit_event("model", f"Loading Faster-Whisper engine: model={self.runtime.model_size}, device={self.runtime.device}, compute={self.runtime.compute_type}.")
         self.engine = build_asr_engine(self.runtime, self.config, self.logger)
+        self._emit_event("model", "ASR engine is ready.")
 
     def _ensure_runtime_ready(self) -> None:
         if self.runtime is None or self.engine is None:
@@ -85,6 +110,7 @@ class LocalTranscriber:
             hardware=hardware,
         )
 
+        self._emit_event("runtime", f"Adaptive profile selected: {strategy.requested_profile} → {strategy.selected_profile}.")
         self.logger.info(
             "Adaptive profile selected: requested=%s selected=%s input=%s",
             strategy.requested_profile,
@@ -476,17 +502,22 @@ class LocalTranscriber:
 
     def transcribe_file(self, input_file: Path) -> tuple[TranscriptResult, dict[str, Path]]:
         pipeline_started = time.perf_counter()
+        self._emit_event("preparing", "Checking FFmpeg and preparing transcription workspace.")
         check_ffmpeg()
 
+        self._emit_event("probe", "Inspecting media duration and type with FFprobe.")
         original_duration = get_media_duration_seconds(input_file)
         media_kind = detect_media_kind(input_file)
         paths = build_output_paths(self.config.output_dir, input_file)
         temp_root = ensure_directory(self.config.temp_dir / sanitize_filename(input_file.stem))
+        self._emit_event("probe", "Analyzing audio quality and speech risk before transcription.")
         audio_quality = analyze_audio_quality(input_file, original_duration)
         adaptive_strategy = self._select_adaptive_strategy_if_needed(input_file=input_file, audio_quality=audio_quality)
         self._ensure_runtime_ready()
+        self._emit_event("audio", "Preparing smart audio source and browser preview if needed.")
         source_audio, audio_preparation = self._prepare_audio(input_file, paths, audio_quality)
         transcription_duration = get_media_duration_seconds(source_audio)
+        self._emit_event("vad", "Starting VAD speech window detection.")
         speech_plan = detect_speech_window_plan(
             source_audio,
             self.runtime,
@@ -494,6 +525,7 @@ class LocalTranscriber:
             total_duration_seconds=transcription_duration,
         )
         max_speech_window_seconds = min(30.0, float(self.runtime.vad_max_speech_duration_s or 30.0))
+        self._emit_event("chunking", "Splitting audio into smart VAD-aware chunks.")
         chunk_plan = build_smart_chunk_plan(
             transcription_duration,
             self.runtime.chunk_length_seconds,
@@ -503,6 +535,7 @@ class LocalTranscriber:
             merge_gap_seconds=max(0.4, self.runtime.vad_min_silence_duration_ms / 1000.0),
         )
         segmentation_report = self._build_segmentation_report(speech_plan, chunk_plan)
+        self._emit_event("chunking", f"Chunk plan ready: {len(chunk_plan)} chunk(s), mode={segmentation_report.get('chunking_mode', 'unknown')}.")
 
         safe_input_display = input_file.name if self.config.privacy_mode else str(input_file)
         self.logger.info("Input: %s", safe_input_display)
@@ -547,8 +580,10 @@ class LocalTranscriber:
                     chunk_telemetry.append({"index": int(entry["index"]), **stats})
                 start_idx = int(entry["index"]) + 1
             self.logger.info("Resume: starting from chunk %d", start_idx)
+            self._emit_event("preparing", f"Resume enabled: starting from chunk {start_idx + 1}.")
         else:
             self._reset_output_state(paths)
+            self._emit_event("preparing", "Creating fresh manifest and checkpoint state.")
             manifest = store.create(
                 input_file=input_file,
                 total_duration=original_duration,
@@ -583,6 +618,7 @@ class LocalTranscriber:
             for idx in range(start_idx, len(chunk_plan)):
                 chunk = chunk_plan[idx]
                 chunk_file = temp_root / f"chunk_{chunk.index:04d}.wav"
+                chunk_label = f"Chunk {idx + 1}/{len(chunk_plan)}"
                 self.logger.info(
                     "Chunk %d/%d start=%s duration=%s",
                     idx + 1,
@@ -590,6 +626,7 @@ class LocalTranscriber:
                     human_duration(chunk.start),
                     human_duration(chunk.duration),
                 )
+                self._emit_event("transcribing", f"{chunk_label}: extracting audio window {human_duration(chunk.start)}–{human_duration(chunk.end)}.")
                 manifest["chunks"][idx]["status"] = "running"
                 store.save(manifest)
 
@@ -605,11 +642,13 @@ class LocalTranscriber:
                         remove_silence=False,
                     )
                     speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
+                    self._emit_event("transcribing", f"{chunk_label}: running Faster-Whisper inference.")
                     segments, detected_language, language_probability, stats = self.engine.transcribe_chunk(
                         chunk_file,
                         chunk_start_seconds=chunk.start,
                         drop_overlap_before=chunk.drop_overlap_before,
                     )
+                    self._emit_event("postprocess", f"{chunk_label}: normalizing and refining {len(segments)} raw segment(s).")
                     segments = self._postprocess_segments(
                         segments,
                         split_sentences=True,
@@ -659,6 +698,7 @@ class LocalTranscriber:
                     )
                     export_txt(partial, paths.partial_txt_path)
                     export_txt_with_timestamps(partial, paths.partial_txt_timestamps_path)
+                    self._emit_event("chunk_done", f"{chunk_label}: completed with {len(segments)} segment(s).")
                 except Exception as exc:
                     manifest["chunks"][idx]["status"] = "failed"
                     manifest["chunks"][idx]["error"] = str(exc)
@@ -670,6 +710,7 @@ class LocalTranscriber:
                     if self.config.privacy_mode:
                         remove_file_silent(chunk_file)
 
+            self._emit_event("postprocess", "Merging chunk transcripts and removing duplicate segments.")
             merged_segments = self._postprocess_segments(
                 self._deduplicate_segments(all_segments),
                 split_sentences=True,
@@ -677,6 +718,7 @@ class LocalTranscriber:
                 respect_speaker=False,
             )
 
+            self._emit_event("retry", "Checking low-confidence segments for optional confidence retry.")
             merged_segments, retry_report = self._apply_confidence_retry(
                 source_audio=source_audio,
                 temp_root=temp_root,
@@ -692,6 +734,7 @@ class LocalTranscriber:
             diarization_report: dict[str, Any] | None = None
             if self.config.diarize:
                 diarization_started = time.perf_counter()
+                self._emit_event("diarization", "Starting speaker diarization with pyannote.")
                 try:
                     diarizer = PyannoteDiarizer(self.config.hf_token, logger=self.logger)
                     turns = diarizer.diarize(
@@ -717,6 +760,7 @@ class LocalTranscriber:
                         "assigned_segments": assigned_segments,
                         "processing_seconds": round(time.perf_counter() - diarization_started, 4),
                     }
+                    self._emit_event("diarization", f"Diarization completed: speakers={len(speakers)}, turns={len(turns)}, assigned_segments={assigned_segments}.")
                     self.logger.info(
                         "Diarization completed: speakers=%d turns=%d assigned_segments=%d",
                         len(speakers),
@@ -736,10 +780,12 @@ class LocalTranscriber:
                         "processing_seconds": round(time.perf_counter() - diarization_started, 4),
                     }
                     first_line = message.splitlines()[0] if message else "unknown diarization error"
+                    self._emit_event("diarization", f"Diarization skipped: {first_line}")
                     self.logger.warning("Diarization skipped: %s", first_line)
 
             summary_payload = None
             if self.config.summary or self.config.chapters or self.config.action_items or self.config.keywords:
+                self._emit_event("summary", "Building summary, chapters, action items, or keywords.")
                 summary_payload = build_summary(
                     merged_segments,
                     need_chapters=self.config.chapters,
@@ -761,6 +807,7 @@ class LocalTranscriber:
                 engine=self.runtime.engine,
             )
 
+            self._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
             quality_summary = result_quality_summary(merged_segments, audio_quality, retry_report)
             result = TranscriptResult(
                 input_file=str(input_file),
@@ -793,6 +840,7 @@ class LocalTranscriber:
                 pipeline_telemetry=pipeline_telemetry,
                 adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
             )
+            self._emit_event("exporting", "Writing transcript exports to disk.")
             saved = export_all(result, paths, self.config)
             if audio_preparation and audio_preparation.prepared_audio_path:
                 saved["prepared_audio"] = Path(audio_preparation.prepared_audio_path)
@@ -810,6 +858,7 @@ class LocalTranscriber:
             manifest["segmentation_report"] = segmentation_report
             manifest["adaptive_strategy"] = None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
             store.save(manifest)
+            self._emit_event("completed", "Pipeline completed and manifest saved.")
             return result, saved
         finally:
             if self.config.privacy_mode:

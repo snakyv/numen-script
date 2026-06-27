@@ -142,7 +142,11 @@ class LocalTranscriptionWorker:
 
             job_config = self._build_job_config(job)
             job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
-            transcriber = LocalTranscriber(job_config, job_logger)
+            transcriber = LocalTranscriber(
+                job_config,
+                job_logger,
+                event_callback=lambda stage, message: self._record_pipeline_event(job.id, stage, message),
+            )
 
             self.repository.add_event(job.id, "validating", "Validating uploaded media path.")
             input_path = validate_input_file(job.uploaded_path)
@@ -204,6 +208,14 @@ class LocalTranscriptionWorker:
             )
             self.repository.add_event(job.id, "failed", str(exc))
             self.repository.add_event(job.id, "traceback", tb)
+
+    def _record_pipeline_event(self, job_id: str, stage: str, message: str) -> None:
+        """Persist a pipeline-level event without allowing telemetry to kill the worker."""
+
+        try:
+            self.repository.add_event(job_id, stage, message)
+        except Exception:
+            self.logger.exception("Failed to record pipeline event: job_id=%s stage=%s", job_id, stage)
 
     def _build_job_config(self, job: WebJob) -> AppConfig:
         """Reconstruct job-specific AppConfig from stored DB params.

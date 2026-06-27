@@ -3626,3 +3626,290 @@ button[aria-busy="true"] {
     white-space: normal;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Sprint 2 Live Timeline Pro Max Patch
+   Smart DOM diffing, zero-jank finalization, and live micro-interactions.
+   -------------------------------------------------------------------------- */
+
+.progress-card,
+.worker-hint,
+.activity-timeline-card,
+.activity-timeline-item,
+.timeline-content,
+.completion-actions {
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.progress-card {
+  position: relative;
+  overflow: hidden;
+}
+
+.progress-card.is-completed {
+  border-color: rgba(111, 140, 95, 0.24);
+  background:
+    radial-gradient(circle at 98% 0%, rgba(111, 140, 95, 0.16), transparent 34%),
+    linear-gradient(180deg, #ffffff, var(--green-bg));
+}
+
+.spinner {
+  position: relative;
+  display: grid;
+  place-items: center;
+  transition:
+    border-color 0.2s cubic-bezier(0.16, 1, 0.3, 1),
+    background 0.2s cubic-bezier(0.16, 1, 0.3, 1),
+    transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.spinner.is-success,
+.spinner.is-error {
+  animation: none;
+  transform: scale(1.03);
+}
+
+.spinner.is-success {
+  border-color: rgba(111, 140, 95, 0.28);
+  background: var(--green-bg);
+}
+
+.spinner.is-error {
+  border-color: rgba(182, 93, 76, 0.28);
+  background: var(--red-bg);
+}
+
+.spinner.is-success::after,
+.spinner.is-error::after {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  font-size: 16px;
+  font-weight: 950;
+  animation: completionScaleIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.spinner.is-success::after {
+  content: "✓";
+  color: var(--green);
+}
+
+.spinner.is-error::after {
+  content: "!";
+  color: var(--red);
+}
+
+.worker-hint {
+  position: relative;
+  overflow: hidden;
+  border-color: rgba(184, 138, 45, 0.24);
+  background:
+    radial-gradient(circle at 94% 0%, rgba(241, 223, 174, 0.62), transparent 38%),
+    linear-gradient(180deg, #ffffff, #fff8e7);
+  box-shadow:
+    0 18px 48px rgba(184, 138, 45, 0.12),
+    0 0 0 6px rgba(184, 138, 45, 0.045),
+    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+}
+
+.worker-hint::after {
+  content: "";
+  position: absolute;
+  inset: auto 18px 0;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, rgba(184, 138, 45, 0.42), transparent);
+  animation: workerHintSweep 2.2s ease-in-out infinite;
+}
+
+.worker-hint.is-dismissing {
+  opacity: 0;
+  transform: translateY(-8px) scale(0.985);
+}
+
+.activity-timeline-card {
+  isolation: isolate;
+}
+
+.activity-timeline-card.is-completed::after {
+  content: "";
+  position: absolute;
+  top: -90px;
+  right: -70px;
+  width: 190px;
+  height: 190px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(111, 140, 95, 0.18), transparent 68%);
+}
+
+.activity-timeline-list {
+  overflow: visible;
+}
+
+.activity-timeline-item {
+  opacity: 1;
+  transform: translateY(0);
+  will-change: opacity, transform;
+}
+
+.activity-timeline-item.is-entering {
+  opacity: 0;
+  transform: translateY(14px);
+}
+
+.activity-timeline-item.is-visible {
+  animation: slideInUp 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.activity-timeline-item.is-current .timeline-content {
+  border-color: rgba(184, 138, 45, 0.24);
+  background:
+    radial-gradient(circle at 100% 0%, rgba(241, 223, 174, 0.42), transparent 36%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(255, 248, 231, 0.78));
+  box-shadow:
+    0 14px 38px rgba(126, 96, 46, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.86);
+}
+
+.activity-timeline-item.is-current .timeline-row strong::after {
+  content: "Live";
+  display: inline-flex;
+  align-items: center;
+  margin-left: 9px;
+  border: 1px solid rgba(184, 138, 45, 0.2);
+  border-radius: 999px;
+  padding: 2px 7px;
+  color: var(--gold-deep);
+  background: var(--yellow-bg);
+  font-size: 9px;
+  font-family: var(--font-ui);
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.activity-timeline-item.is-current .timeline-dot {
+  border-color: rgba(184, 138, 45, 0.42);
+  box-shadow:
+    0 0 0 5px rgba(184, 138, 45, 0.08),
+    0 12px 24px rgba(184, 138, 45, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.activity-timeline-item.is-current .timeline-dot::before {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border-radius: inherit;
+  border: 1px solid rgba(184, 138, 45, 0.34);
+  animation: timelineDotRing 1.45s ease-in-out infinite;
+}
+
+.timeline-event-skeleton {
+  display: grid;
+  gap: 7px;
+  margin-top: 12px;
+}
+
+.timeline-event-skeleton span {
+  display: block;
+  height: 8px;
+  border-radius: 999px;
+  background:
+    linear-gradient(90deg, rgba(143, 106, 34, 0.06), rgba(184, 138, 45, 0.18), rgba(143, 106, 34, 0.06));
+  background-size: 220% 100%;
+  animation: skeletonFlow 1.25s ease-in-out infinite;
+}
+
+.timeline-event-skeleton span:nth-child(1) {
+  width: 86%;
+}
+
+.timeline-event-skeleton span:nth-child(2) {
+  width: 64%;
+  animation-delay: 0.08s;
+}
+
+.timeline-event-skeleton span:nth-child(3) {
+  width: 42%;
+  animation-delay: 0.16s;
+}
+
+.completion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  transform: translateY(-8px);
+  pointer-events: none;
+  margin-top: 0;
+}
+
+.completion-actions.is-revealed {
+  max-height: 260px;
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  margin-top: 18px;
+}
+
+.completion-downloads {
+  display: contents;
+}
+
+@keyframes slideInUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes completionScaleIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.62);
+  }
+
+  70% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes skeletonFlow {
+  0% {
+    background-position: 120% 0;
+  }
+
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+@keyframes workerHintSweep {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: translateX(-18%);
+  }
+
+  50% {
+    opacity: 0.85;
+    transform: translateX(18%);
+  }
+}
