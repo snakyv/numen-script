@@ -134,7 +134,7 @@ class LocalTranscriptionWorker:
             self.repository.update(
                 job.id,
                 status="processing",
-                progress_message="Loading model and preparing audio...",
+                progress_message="Worker claimed job. Preparing runtime...",
                 error=None,
             )
             self.repository.add_event(job.id, "worker", f"Started by {self.worker_config.worker_id}")
@@ -153,15 +153,9 @@ class LocalTranscriptionWorker:
 
             self.repository.update(
                 job.id,
-                progress_message="Loading ASR model and preparing audio...",
+                progress_message="Running transcription pipeline...",
             )
-            self.repository.add_event(job.id, "model", "Loading ASR model and preparing audio pipeline.")
-
-            self.repository.update(
-                job.id,
-                progress_message="Transcribing audio/video...",
-            )
-            self.repository.add_event(job.id, "transcribing", "Transcribing audio/video and running configured analysis stages.")
+            self.repository.add_event(job.id, "processing", "Worker handed off to the transcription pipeline.")
 
             result, saved = transcriber.transcribe_file(input_path)
             self.repository.add_event(job.id, "exporting", "Saving transcript results and export metadata.")
@@ -210,10 +204,35 @@ class LocalTranscriptionWorker:
             self.repository.add_event(job.id, "traceback", tb)
 
     def _record_pipeline_event(self, job_id: str, stage: str, message: str) -> None:
-        """Persist a pipeline-level event without allowing telemetry to kill the worker."""
+        """Persist pipeline-level telemetry and keep the job headline fresh.
+
+        The compact frontend reads raw events for the activity monitor, while
+        ``progress_message`` powers the small status card at the top of the page.
+        Failures in telemetry must never interrupt the transcription pipeline.
+        """
 
         try:
             self.repository.add_event(job_id, stage, message)
+
+            if stage in {
+                "preparing",
+                "probe",
+                "runtime",
+                "model",
+                "audio",
+                "vad",
+                "chunking",
+                "transcribing",
+                "progress",
+                "postprocess",
+                "retry",
+                "diarization",
+                "summary",
+                "finalizing",
+                "exporting",
+                "completed",
+            }:
+                self.repository.update(job_id, progress_message=message)
         except Exception:
             self.logger.exception("Failed to record pipeline event: job_id=%s stage=%s", job_id, stage)
 

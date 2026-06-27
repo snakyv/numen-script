@@ -12,97 +12,127 @@ class EventTimeline {
   static COMPLETED_JOB_STATUSES = new Set(["done", "completed"]);
   static FAILED_JOB_STATUSES = new Set(["failed", "cancelled"]);
 
-  static ACTIVE_STAGES = new Set([
-    "created",
-    "queued",
-    "claimed",
-    "worker",
-    "processing",
-    "preparing",
-    "validating",
-    "probe",
-    "runtime",
-    "model",
-    "audio",
-    "vad",
-    "chunking",
-    "chunk_extract",
-    "transcribing",
-    "chunk_done",
-    "postprocess",
-    "retry",
-    "diarization",
-    "summary",
-    "exporting",
-    "finalizing",
-    "metadata",
-    "update",
-  ]);
+  static STAGE_LABELS = {
+    created: "Queued",
+    queued: "Queued",
+    worker: "Worker started",
+    claimed: "Claimed by worker",
+    processing: "Processing",
+    preparing: "Preparing runtime",
+    validating: "Validating media",
+    probe: "Inspecting media",
+    runtime: "Preparing runtime",
+    model: "Loading model",
+    audio: "Preparing audio",
+    vad: "Detecting speech",
+    chunking: "Planning chunks",
+    transcribing: "Transcribing audio",
+    progress: "Transcribing audio",
+    chunk_done: "Chunk completed",
+    postprocess: "Post-processing",
+    retry: "Confidence retry",
+    diarization: "Speaker diarization",
+    summary: "Building summary",
+    finalizing: "Finalizing transcript",
+    exporting: "Saving exports",
+    metadata: "Metadata updated",
+    update: "Updated",
+    completed: "Completed",
+    done: "Completed",
+    failed: "Failed",
+    traceback: "Traceback",
+  };
 
-  static SUCCESS_STAGES = new Set(["completed", "done"]);
-  static DANGER_STAGES = new Set(["failed", "traceback", "error", "cancelled"]);
+  static STAGE_PROGRESS = {
+    created: 2,
+    queued: 4,
+    worker: 8,
+    processing: 10,
+    preparing: 14,
+    validating: 16,
+    probe: 20,
+    runtime: 24,
+    model: 30,
+    audio: 34,
+    vad: 38,
+    chunking: 42,
+    transcribing: 48,
+    progress: 48,
+    chunk_done: 50,
+    postprocess: 86,
+    retry: 88,
+    diarization: 92,
+    summary: 94,
+    finalizing: 96,
+    exporting: 98,
+    completed: 100,
+    done: 100,
+  };
 
   constructor(jobId) {
     this.jobId = jobId;
     this.root = document.querySelector("[data-job-timeline]");
-    this.list = document.getElementById("jobTimelineList");
+    this.panel = document.getElementById("jobPanel");
+
+    this.heroTitle = document.getElementById("timelineCurrentStage");
+    this.heroMessage = document.getElementById("timelineCurrentMessage");
+    this.progressFill = document.getElementById("timelineProgressFill");
+    this.progressValue = document.getElementById("timelineProgressValue");
+    this.elapsedValue = document.getElementById("timelineElapsedValue");
+    this.etaValue = document.getElementById("timelineEtaValue");
+    this.compactList = document.getElementById("compactTimelineList");
     this.badge = document.getElementById("jobTimelineBadge");
     this.note = document.getElementById("jobTimelineRefreshNote");
-    this.emptyItem = document.getElementById("jobTimelineEmpty");
-    this.lastSignature = "";
-    this.nodeByEventId = new Map();
+    this.fullLogButton = document.getElementById("viewFullLogButton");
+    this.seedScript = document.getElementById("jobTimelineSeed");
 
-    if (!this.jobId || !this.root || !this.list) {
+    this.jobCreatedAt = this.parseDate(this.root?.dataset.jobCreatedAt || this.panel?.dataset.jobCreatedAt || "");
+    this.status = this.normalizeStatus(this.root?.dataset.jobStatus || this.panel?.dataset.jobStatus || "unknown");
+    this.events = [];
+    this.lastSignature = "";
+    this.nodeByGroupKey = new Map();
+    this.timerId = null;
+    this.currentProgress = null;
+
+    if (!this.jobId || !this.root || !this.compactList) {
       return;
     }
 
-    this.indexExistingNodes();
-    this.captureInitialSignature();
+    this.events = this.readSeedEvents();
+    this.lastSignature = this.signatureFromEvents(this.events);
+    this.bindEvents();
+    this.applyEvents(this.events, this.status, { initial: true });
+    this.startLiveTimer();
   }
 
-  indexExistingNodes() {
-    this.nodeByEventId.clear();
-
-    this.list.querySelectorAll("[data-event-id]").forEach((node) => {
-      const eventId = node.getAttribute("data-event-id");
-
-      if (eventId) {
-        this.nodeByEventId.set(eventId, node);
-      }
-    });
+  bindEvents() {
+    this.fullLogButton?.addEventListener("click", () => this.openFullLogModal());
   }
 
-  captureInitialSignature() {
-    this.lastSignature = Array.from(this.list.querySelectorAll("[data-event-id]"))
-      .map((item) => this.signatureFromElement(item))
-      .join("|");
+  readSeedEvents() {
+    if (!this.seedScript?.textContent?.trim()) {
+      return [];
+    }
+
+    try {
+      const parsed = JSON.parse(this.seedScript.textContent);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_error) {
+      return [];
+    }
   }
 
-  signatureFromElement(item) {
-    return [
-      item.getAttribute("data-event-id") || "",
-      item.getAttribute("data-event-stage") || "",
-      item.getAttribute("data-event-timestamp") || "",
-    ].join(":");
-  }
-
-  signatureFromEvent(event) {
-    return [
-      String(event.id || ""),
-      String(event.stage || ""),
-      String(event.timestamp || ""),
-    ].join(":");
+  normalizeStatus(status) {
+    return String(status || "unknown").trim().toLowerCase();
   }
 
   async refresh() {
-    if (!this.jobId || !this.root || !this.list) {
+    if (!this.jobId || !this.root) {
       return null;
     }
 
-    const response = await fetch(`/api/jobs/${encodeURIComponent(this.jobId)}/events`, {
-      headers: {
-        Accept: "application/json",
-      },
+    const response = await fetch(`/api/jobs/${encodeURIComponent(this.jobId)}/events?limit=500`, {
+      headers: { Accept: "application/json" },
       cache: "no-store",
     });
 
@@ -112,19 +142,37 @@ class EventTimeline {
 
     const payload = await response.json();
     const events = Array.isArray(payload.events) ? payload.events : [];
-    const status = String(payload.status || "unknown").toLowerCase();
-    const signature = events.map((event) => this.signatureFromEvent(event)).join("|");
+    const status = this.normalizeStatus(payload.status || "unknown");
+    const signature = this.signatureFromEvents(events);
 
+    this.status = status;
+    this.root.dataset.jobStatus = status;
     this.updateBadge(status);
 
     if (signature !== this.lastSignature) {
       this.lastSignature = signature;
+      this.events = events;
       this.applyEvents(events, status);
     } else {
-      this.updateLiveState(status);
+      this.updateHero(events, status);
+      this.updateCompactLiveState(status);
     }
 
+    this.updateLiveTimer();
     return payload;
+  }
+
+  signatureFromEvents(events) {
+    return events
+      .map((event) => [event.id ?? "", event.stage ?? "", event.message ?? "", event.timestamp ?? ""].join("::"))
+      .join("|");
+  }
+
+  applyEvents(events, status, { initial = false } = {}) {
+    this.updateBadge(status);
+    this.updateHero(events, status);
+    this.renderCompactGroups(events, status, { initial });
+    this.updateLiveTimer();
   }
 
   updateBadge(status) {
@@ -145,24 +193,17 @@ class EventTimeline {
 
     if (isActive) {
       this.badge.textContent = status === "queued" ? "Queued" : "Live";
-      this.setNote("Streaming worker events in real time. New steps appear without page reloads.");
-      return;
-    }
-
-    if (isCompleted) {
+      this.setNote("Showing a compact live activity monitor. Full raw logs stay available on demand.");
+    } else if (isCompleted) {
       this.badge.textContent = "Completed";
-      this.setNote("Timeline completed. The transcript is ready.");
-      return;
-    }
-
-    if (isFailed) {
+      this.setNote("Completed without a page reload. Full job log is still available.");
+    } else if (isFailed) {
       this.badge.textContent = "Failed";
-      this.setNote("Timeline stopped because the job failed. Expand traceback events for details.");
-      return;
+      this.setNote("Processing stopped. Open the full log to inspect failure details and traceback.");
+    } else {
+      this.badge.textContent = "Idle";
+      this.setNote("Showing the latest stored job activity.");
     }
-
-    this.badge.textContent = "Idle";
-    this.setNote("Showing the latest stored events.");
   }
 
   setNote(value) {
@@ -171,183 +212,374 @@ class EventTimeline {
     }
   }
 
-  applyEvents(events, status) {
-    if (events.length === 0) {
-      this.showEmptyState();
-      return;
+  updateHero(events, status) {
+    const latest = this.latestMeaningfulEvent(events);
+    const progress = this.extractProgress(events);
+    this.currentProgress = progress;
+
+    const title = this.titleForHero(latest, status, progress);
+    const message = this.messageForHero(latest, status, progress);
+    const percent = this.progressPercent(latest, status, progress);
+
+    this.setText(this.heroTitle, title);
+    this.setText(this.heroMessage, message);
+    this.setText(this.progressValue, this.progressValueText(status, progress, percent));
+
+    if (this.progressFill) {
+      this.progressFill.style.width = `${Math.max(0, Math.min(100, percent)).toFixed(1)}%`;
+      this.progressFill.parentElement?.setAttribute("aria-valuenow", String(Math.round(percent)));
+    }
+  }
+
+  latestMeaningfulEvent(events) {
+    if (!events.length) {
+      return null;
     }
 
-    this.removeEmptyState();
+    const nonTraceback = [...events].reverse().find((event) => String(event.stage || "").toLowerCase() !== "traceback");
+    return nonTraceback || events[events.length - 1];
+  }
+
+  titleForHero(event, status, progress) {
+    if (EventTimeline.COMPLETED_JOB_STATUSES.has(status)) {
+      return "Transcript is ready";
+    }
+
+    if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
+      return "Processing stopped";
+    }
+
+    if (progress?.total) {
+      return "Transcribing audio";
+    }
+
+    if (!event) {
+      return status === "queued" ? "Waiting for worker" : "Preparing job";
+    }
+
+    return event.stage_label || EventTimeline.STAGE_LABELS[this.stageOf(event)] || this.humanizeStage(this.stageOf(event));
+  }
+
+  messageForHero(event, status, progress) {
+    if (EventTimeline.COMPLETED_JOB_STATUSES.has(status)) {
+      return "All processing stages have completed. You can open the editor or download exports.";
+    }
+
+    if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
+      return event?.message || "The worker reported a failure. Open the full log for details.";
+    }
+
+    if (progress?.total) {
+      return `Processing chunk ${progress.current} of ${progress.total}. New transcript data is being assembled in the background.`;
+    }
+
+    if (!event) {
+      return "The timeline will start as soon as the local worker claims this job.";
+    }
+
+    return event.message || "Worker is preparing the next stage.";
+  }
+
+  progressPercent(event, status, progress) {
+    if (EventTimeline.COMPLETED_JOB_STATUSES.has(status)) {
+      return 100;
+    }
+
+    if (progress?.total) {
+      // Transcription usually lives in the middle of the pipeline. Map chunk progress
+      // into 44–84% so post-processing, diarization and exporting still have room.
+      const chunkRatio = progress.total > 0 ? progress.current / progress.total : 0;
+      return 44 + chunkRatio * 40;
+    }
+
+    const stage = event ? this.stageOf(event) : status;
+    return EventTimeline.STAGE_PROGRESS[stage] ?? (EventTimeline.ACTIVE_JOB_STATUSES.has(status) ? 12 : 0);
+  }
+
+  progressValueText(status, progress, percent) {
+    if (EventTimeline.COMPLETED_JOB_STATUSES.has(status)) {
+      return "100%";
+    }
+
+    if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
+      return "Stopped";
+    }
+
+    if (progress?.total) {
+      return `${progress.current}/${progress.total} chunks`;
+    }
+
+    return `${Math.round(percent)}%`;
+  }
+
+  renderCompactGroups(events, status, { initial = false } = {}) {
+    const groups = this.compactGroups(events).slice(-4);
+    const activeKey = EventTimeline.ACTIVE_JOB_STATUSES.has(status) && groups.length ? groups[groups.length - 1].key : null;
+    const visibleKeys = new Set(groups.map((group) => group.key));
+
+    if (!groups.length) {
+      this.ensureEmptyState();
+    } else {
+      this.removeCompactEmptyState();
+    }
+
+    groups.forEach((group) => {
+      let node = this.nodeByGroupKey.get(group.key);
+      const isNew = !node;
+
+      if (!node) {
+        node = this.createCompactItem(group);
+        this.nodeByGroupKey.set(group.key, node);
+        this.compactList.appendChild(node);
+      } else {
+        this.updateCompactItem(node, group);
+        this.compactList.appendChild(node);
+      }
+
+      node.classList.toggle("is-current", group.key === activeKey);
+      node.classList.toggle("is-final", EventTimeline.COMPLETED_JOB_STATUSES.has(status));
+
+      if (isNew && !initial) {
+        node.classList.add("is-entering");
+        window.requestAnimationFrame(() => {
+          node.classList.add("is-visible");
+          node.classList.remove("is-entering");
+        });
+      } else {
+        node.classList.add("is-visible");
+      }
+    });
+
+    Array.from(this.nodeByGroupKey.entries()).forEach(([key, node]) => {
+      if (!visibleKeys.has(key)) {
+        node.classList.add("is-collapsing");
+        window.setTimeout(() => node.remove(), 180);
+        this.nodeByGroupKey.delete(key);
+      }
+    });
+
+    this.updateCompactLiveState(status);
+  }
+
+  compactGroups(events) {
+    const result = [];
 
     events.forEach((event) => {
-      const eventId = String(event.id || this.fallbackEventId(event));
-      let item = this.nodeByEventId.get(eventId);
+      const stage = this.compactStage(event);
+      const state = event.state || this.resolveState(stage);
+      const previous = result[result.length - 1];
 
-      if (item) {
-        this.updateExistingItem(item, event);
+      if (previous && previous.stage === stage) {
+        previous.count += 1;
+        previous.latest = event;
+        previous.state = state;
+        previous.endTimestamp = event.timestamp || previous.endTimestamp;
+        previous.message = this.compactMessage(event);
+        previous.hasTraceback = previous.hasTraceback || Boolean(event.is_traceback || stage === "traceback");
         return;
       }
 
-      item = this.createEventItem(event, { entering: true });
-      this.nodeByEventId.set(eventId, item);
-      this.list.appendChild(item);
-
-      window.requestAnimationFrame(() => {
-        item.classList.add("is-visible");
-        item.classList.remove("is-entering");
+      result.push({
+        key: `${stage}-${event.id || event.timestamp || result.length}`,
+        stage,
+        state,
+        count: 1,
+        first: event,
+        latest: event,
+        startTimestamp: event.timestamp || "",
+        endTimestamp: event.timestamp || "",
+        message: this.compactMessage(event),
+        hasTraceback: Boolean(event.is_traceback || stage === "traceback"),
       });
     });
 
-    this.updateLiveState(status);
+    return result;
   }
 
-  showEmptyState() {
-    if (this.emptyItem && this.emptyItem.isConnected) {
-      return;
+  compactStage(event) {
+    const stage = this.stageOf(event);
+
+    // Keep chunk-level telemetry visually compact. The exact chunk count still
+    // feeds ETA/progress parsing, while the compact list shows one transcription row.
+    if (["progress", "chunk_done"].includes(stage)) {
+      return "transcribing";
     }
 
-    this.list.appendChild(this.createEmptyItem());
+    return stage;
   }
 
-  removeEmptyState() {
-    const empty = document.getElementById("jobTimelineEmpty");
+  compactMessage(event) {
+    const stage = this.stageOf(event);
+    const progress = this.parseProgressFromMessage(event.message || "");
 
-    if (empty) {
-      empty.remove();
+    if (progress) {
+      return `Chunk ${progress.current} of ${progress.total} is being processed.`;
     }
+
+    if (stage === "chunk_done") {
+      const parsed = this.parseChunkDone(event.message || "");
+      if (parsed) {
+        return `Chunk ${parsed.current} of ${parsed.total} completed${parsed.segments !== null ? ` with ${parsed.segments} segment(s)` : ""}.`;
+      }
+    }
+
+    return event.message || "Stage updated.";
   }
 
-  updateExistingItem(item, event) {
-    const stage = String(event.stage || "event").toLowerCase();
-    const state = event.state || this.resolveState(stage);
-
-    item.className = `activity-timeline-item timeline-${state}`;
-    item.dataset.eventStage = stage;
-    item.dataset.eventTimestamp = String(event.timestamp || "");
-
-    const title = item.querySelector("[data-timeline-title]");
-    const time = item.querySelector("time");
-    const message = item.querySelector("[data-timeline-message]");
-
-    if (title) {
-      title.textContent = event.stage_label || this.labelForStage(stage);
-    }
-
-    if (time) {
-      time.dateTime = event.timestamp || "";
-      time.textContent = event.timestamp_display || this.formatTimestamp(event.timestamp);
-    }
-
-    if (message && !event.is_traceback && stage !== "traceback") {
-      message.textContent = event.message || "";
-    }
-  }
-
-  updateLiveState(status) {
-    if (!this.list) {
-      return;
-    }
-
-    const items = Array.from(this.list.querySelectorAll(".activity-timeline-item"));
-    const isJobActive = EventTimeline.ACTIVE_JOB_STATUSES.has(String(status || "").toLowerCase());
-    const latest = items[items.length - 1] || null;
-
-    items.forEach((item) => {
-      const isCurrent = isJobActive && item === latest;
-
-      item.classList.toggle("is-latest", item === latest);
-      item.classList.toggle("is-current", isCurrent);
-      this.setEventSkeleton(item, isCurrent);
-    });
-  }
-
-  setEventSkeleton(item, shouldShow) {
-    const existing = item.querySelector("[data-timeline-skeleton]");
-
-    if (!shouldShow) {
-      existing?.remove();
-      return;
-    }
-
-    if (existing) {
-      return;
-    }
-
-    const skeleton = document.createElement("div");
-    skeleton.className = "timeline-event-skeleton";
-    skeleton.dataset.timelineSkeleton = "true";
-    skeleton.setAttribute("aria-hidden", "true");
-
-    skeleton.append(document.createElement("span"), document.createElement("span"), document.createElement("span"));
-
-    const content = item.querySelector(".timeline-content");
-    content?.appendChild(skeleton);
-  }
-
-  createEmptyItem() {
+  createCompactItem(group) {
     const item = document.createElement("li");
-    item.className = "activity-timeline-empty";
-    item.id = "jobTimelineEmpty";
+    item.className = `compact-timeline-item timeline-${group.state}`;
+    item.dataset.groupKey = group.key;
+    item.dataset.stage = group.stage;
 
-    const dot = document.createElement("span");
-    dot.className = "timeline-dot";
-    dot.setAttribute("aria-hidden", "true");
+    const marker = document.createElement("span");
+    marker.className = "compact-timeline-marker";
+    marker.setAttribute("aria-hidden", "true");
 
-    const content = document.createElement("div");
-    content.className = "timeline-content";
+    const body = document.createElement("div");
+    body.className = "compact-timeline-body";
+
+    const row = document.createElement("div");
+    row.className = "compact-timeline-row";
 
     const title = document.createElement("strong");
-    title.textContent = "No events yet";
+    title.dataset.compactTitle = "true";
+
+    const meta = document.createElement("span");
+    meta.className = "compact-timeline-time";
+    meta.dataset.compactTime = "true";
+
+    row.append(title, meta);
 
     const message = document.createElement("p");
-    message.textContent = "The timeline will update as soon as the worker touches this job.";
+    message.dataset.compactMessage = "true";
 
-    content.append(title, message);
-    item.append(dot, content);
-    this.emptyItem = item;
+    const footer = document.createElement("div");
+    footer.className = "compact-timeline-footer";
 
+    const badge = document.createElement("span");
+    badge.className = "compact-update-badge";
+    badge.dataset.compactUpdates = "true";
+
+    footer.appendChild(badge);
+    body.append(row, message, footer);
+    item.append(marker, body);
+
+    this.updateCompactItem(item, group);
     return item;
   }
 
-  createEventItem(event, { entering = false } = {}) {
-    const stage = String(event.stage || "event").toLowerCase();
-    const state = event.state || this.resolveState(stage);
-    const eventId = String(event.id || this.fallbackEventId(event));
+  updateCompactItem(item, group) {
+    item.className = `compact-timeline-item timeline-${group.state}`;
+    item.dataset.stage = group.stage;
 
-    const item = document.createElement("li");
-    item.className = `activity-timeline-item timeline-${state}`;
-    item.dataset.eventId = eventId;
-    item.dataset.eventStage = stage;
-    item.dataset.eventTimestamp = String(event.timestamp || "");
+    const title = item.querySelector("[data-compact-title]");
+    const time = item.querySelector("[data-compact-time]");
+    const message = item.querySelector("[data-compact-message]");
+    const updates = item.querySelector("[data-compact-updates]");
 
-    if (entering) {
-      item.classList.add("is-entering");
+    this.setText(title, EventTimeline.STAGE_LABELS[group.stage] || this.humanizeStage(group.stage));
+    this.setText(time, this.shortTime(group.endTimestamp || group.startTimestamp));
+    this.setText(message, group.message || "Stage updated.");
+
+    if (updates) {
+      const extra = Math.max(0, group.count - 1);
+      updates.textContent = extra > 0 ? `+${extra} updates` : "Latest";
+      updates.classList.toggle("is-muted", extra === 0);
+    }
+  }
+
+  updateCompactLiveState(status) {
+    if (!this.compactList) {
+      return;
     }
 
-    const dot = document.createElement("span");
-    dot.className = "timeline-dot";
-    dot.setAttribute("aria-hidden", "true");
+    const items = Array.from(this.compactList.querySelectorAll(".compact-timeline-item"));
+    const active = EventTimeline.ACTIVE_JOB_STATUSES.has(status);
+    const latest = items[items.length - 1] || null;
 
+    items.forEach((item) => {
+      item.classList.toggle("is-current", active && item === latest);
+    });
+  }
+
+  ensureEmptyState() {
+    if (this.compactList.querySelector("[data-compact-empty]")) {
+      return;
+    }
+
+    const item = document.createElement("li");
+    item.className = "compact-timeline-empty";
+    item.dataset.compactEmpty = "true";
+    item.innerHTML = "<strong>No activity yet</strong><p>The worker has not written events for this job yet.</p>";
+    this.compactList.appendChild(item);
+  }
+
+  removeCompactEmptyState() {
+    this.compactList.querySelector("[data-compact-empty]")?.remove();
+  }
+
+  openFullLogModal() {
     const content = document.createElement("div");
-    content.className = "timeline-content";
+    content.className = "full-log-modal-content";
 
-    const row = document.createElement("div");
-    row.className = "timeline-row";
+    const list = document.createElement("ol");
+    list.className = "full-log-list";
+
+    if (!this.events.length) {
+      const empty = document.createElement("li");
+      empty.className = "full-log-empty";
+      empty.textContent = "No events have been recorded yet.";
+      list.appendChild(empty);
+    } else {
+      this.events.forEach((event) => list.appendChild(this.createFullLogItem(event)));
+    }
+
+    content.appendChild(list);
+
+    if (window.Numen?.modal?.open) {
+      window.Numen.modal.open({
+        title: "Full job log",
+        description: "Raw worker events from SQLite. Compact view stays optimized; full details are rendered only when needed.",
+        content,
+        confirmLabel: "Close",
+        cancelLabel: "Dismiss",
+        size: "lg",
+        onConfirm: () => true,
+      });
+      return;
+    }
+
+    // Fallback for pages where the global modal runtime is unavailable.
+    const fallback = window.open("", "_blank", "noopener,noreferrer");
+    if (fallback) {
+      fallback.document.write(`<pre>${this.escapeHtml(JSON.stringify(this.events, null, 2))}</pre>`);
+      fallback.document.close();
+    }
+  }
+
+  createFullLogItem(event) {
+    const stage = this.stageOf(event);
+    const item = document.createElement("li");
+    item.className = `full-log-item timeline-${event.state || this.resolveState(stage)}`;
+
+    const header = document.createElement("div");
+    header.className = "full-log-header";
 
     const title = document.createElement("strong");
-    title.dataset.timelineTitle = "true";
-    title.textContent = event.stage_label || this.labelForStage(stage);
+    title.textContent = event.stage_label || EventTimeline.STAGE_LABELS[stage] || this.humanizeStage(stage);
 
     const time = document.createElement("time");
     time.dateTime = event.timestamp || "";
     time.textContent = event.timestamp_display || this.formatTimestamp(event.timestamp);
 
-    row.append(title, time);
-    content.appendChild(row);
+    header.append(title, time);
+    item.appendChild(header);
 
     if (event.is_traceback || stage === "traceback") {
       const details = document.createElement("details");
       details.className = "timeline-details";
+      details.open = false;
 
       const summary = document.createElement("summary");
       summary.textContent = "Show traceback";
@@ -356,42 +588,170 @@ class EventTimeline {
       pre.textContent = event.message || "";
 
       details.append(summary, pre);
-      content.appendChild(details);
+      item.appendChild(details);
     } else {
       const message = document.createElement("p");
-      message.dataset.timelineMessage = "true";
       message.textContent = event.message || "";
-      content.appendChild(message);
+      item.appendChild(message);
     }
 
-    item.append(dot, content);
     return item;
   }
 
-  fallbackEventId(event) {
-    return `${event.timestamp || "no-time"}-${event.stage || "event"}-${event.message || ""}`;
+  startLiveTimer() {
+    this.stopLiveTimer();
+    this.updateLiveTimer();
+    this.timerId = window.setInterval(() => this.updateLiveTimer(), 1000);
+  }
+
+  stopLiveTimer() {
+    if (this.timerId) {
+      window.clearInterval(this.timerId);
+      this.timerId = null;
+    }
+  }
+
+  updateLiveTimer() {
+    const now = Date.now();
+    const startedAt = this.jobCreatedAt || this.firstEventTime() || now;
+    const elapsedMs = Math.max(0, now - startedAt);
+
+    this.setText(this.elapsedValue, this.formatDuration(elapsedMs / 1000));
+    this.setText(this.etaValue, this.etaText(now));
+  }
+
+  etaText(now = Date.now()) {
+    const status = this.status;
+
+    if (EventTimeline.COMPLETED_JOB_STATUSES.has(status)) {
+      return "Done";
+    }
+
+    if (EventTimeline.FAILED_JOB_STATUSES.has(status)) {
+      return "Stopped";
+    }
+
+    const progress = this.currentProgress || this.extractProgress(this.events);
+    if (!progress || !progress.total || progress.current <= 0 || progress.current >= progress.total) {
+      return "Calculating...";
+    }
+
+    const firstProgressAt = this.firstProgressTime();
+    if (!firstProgressAt) {
+      return "Calculating...";
+    }
+
+    // ETA calculation:
+    // 1. Find the first persisted `Progress: x/y` event.
+    // 2. Use elapsed time since that event as the sample window.
+    // 3. Divide by completed/current chunks to get average seconds per chunk.
+    // 4. Multiply by remaining chunks. This keeps the estimate responsive while
+    //    avoiding backend coupling or external timing libraries.
+    const sampleMs = Math.max(1000, now - firstProgressAt);
+    const averageMsPerChunk = sampleMs / progress.current;
+    const remainingChunks = Math.max(0, progress.total - progress.current);
+    const etaSeconds = (averageMsPerChunk * remainingChunks) / 1000;
+
+    if (!Number.isFinite(etaSeconds) || etaSeconds < 0) {
+      return "Calculating...";
+    }
+
+    return this.formatDuration(etaSeconds);
+  }
+
+  extractProgress(events) {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const parsed = this.parseProgressFromMessage(events[index]?.message || "");
+      if (parsed) {
+        return parsed;
+      }
+    }
+
+    return null;
+  }
+
+  parseProgressFromMessage(message) {
+    const match = String(message || "").match(/Progress:\s*(\d+)\s*\/\s*(\d+)/i);
+
+    if (!match) {
+      return null;
+    }
+
+    const current = Number.parseInt(match[1], 10);
+    const total = Number.parseInt(match[2], 10);
+
+    if (!Number.isFinite(current) || !Number.isFinite(total) || total <= 0) {
+      return null;
+    }
+
+    return {
+      current: Math.max(0, Math.min(current, total)),
+      total,
+    };
+  }
+
+  parseChunkDone(message) {
+    const match = String(message || "").match(/Chunk done:\s*(\d+)\s*\/\s*(\d+)(?:;\s*segments=(\d+))?/i);
+
+    if (!match) {
+      return null;
+    }
+
+    return {
+      current: Number.parseInt(match[1], 10),
+      total: Number.parseInt(match[2], 10),
+      segments: match[3] ? Number.parseInt(match[3], 10) : null,
+    };
+  }
+
+  firstProgressTime() {
+    const firstProgress = this.events.find((event) => this.parseProgressFromMessage(event.message || ""));
+    return firstProgress ? this.parseDate(firstProgress.timestamp || "") : null;
+  }
+
+  firstEventTime() {
+    const first = this.events.find((event) => event.timestamp);
+    return first ? this.parseDate(first.timestamp) : null;
+  }
+
+  parseDate(value) {
+    const ms = Date.parse(String(value || ""));
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  stageOf(event) {
+    return String(event?.stage || "event").trim().toLowerCase();
   }
 
   resolveState(stage) {
-    if (EventTimeline.DANGER_STAGES.has(stage)) {
+    if (["failed", "traceback", "error", "cancelled"].includes(stage)) {
       return "danger";
     }
 
-    if (EventTimeline.SUCCESS_STAGES.has(stage)) {
+    if (["completed", "done"].includes(stage)) {
       return "success";
     }
 
-    if (EventTimeline.ACTIVE_STAGES.has(stage)) {
-      return "active";
-    }
-
-    return "neutral";
+    return "active";
   }
 
-  labelForStage(stage) {
+  humanizeStage(stage) {
     return String(stage || "event")
       .replace(/[_-]+/g, " ")
       .replace(/\b\w/g, (letter) => letter.toUpperCase());
+  }
+
+  shortTime(timestamp) {
+    if (!timestamp) {
+      return "—";
+    }
+
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) {
+      return this.formatTimestamp(timestamp);
+    }
+
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
   formatTimestamp(timestamp) {
@@ -401,7 +761,36 @@ class EventTimeline {
 
     return String(timestamp).replace("T", " ").replace("+00:00", " UTC");
   }
+
+  formatDuration(seconds) {
+    const safeSeconds = Math.max(0, Math.round(Number(seconds) || 0));
+    const hours = Math.floor(safeSeconds / 3600);
+    const minutes = Math.floor((safeSeconds % 3600) / 60);
+    const rest = safeSeconds % 60;
+
+    if (hours > 0) {
+      return `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+    }
+
+    return `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+  }
+
+  setText(element, value) {
+    if (element) {
+      element.textContent = value;
+    }
+  }
+
+  escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
 }
+
 
 /**
  * JobPoller keeps the job detail page alive while the worker processes tasks.

@@ -4,7 +4,12 @@
 {% block page_title %}Job details{% endblock %}
 
 {% block content %}
-<section class="panel {% if job.is_active %}is-processing{% endif %}" data-job-id="{{ job.id }}" id="jobPanel">
+<section
+  class="panel {% if job.is_active %}is-processing{% endif %}"
+  data-job-id="{{ job.id }}"
+  data-job-created-at="{{ job.created_at }}"
+  data-job-status="{{ job.status }}"
+  id="jobPanel">
   <div class="panel-header">
     <div>
       <h2>{{ job.original_filename }}</h2>
@@ -39,74 +44,96 @@
   </div>
 
   <section
-    class="activity-timeline-card {% if job.is_active %}is-live{% endif %}"
+    class="compact-activity-monitor {% if job.is_active %}is-live{% endif %}{% if job.is_completed %} is-completed{% endif %}{% if job.status == 'failed' %} is-failed{% endif %}"
     aria-labelledby="jobTimelineTitle"
-    data-job-timeline>
-    <div class="activity-timeline-header">
+    data-job-timeline
+    data-job-created-at="{{ job.created_at }}"
+    data-job-status="{{ job.status }}"
+    data-initial-progress="{% if job.is_completed %}100{% else %}0{% endif %}">
+    <div class="compact-monitor-header">
       <div>
-        <p class="eyebrow">Activity timeline</p>
-        <h3 id="jobTimelineTitle">Job lifecycle</h3>
-        <p>Live worker events from SQLite job_events. This makes long processing visible instead of silent.</p>
+        <p class="eyebrow">Activity monitor</p>
+        <h3 id="jobTimelineTitle">Live transcription progress</h3>
+        <p>Compact worker telemetry with grouped events, elapsed time and ETA.</p>
       </div>
 
       <span
         id="jobTimelineBadge"
-        class="timeline-live-badge {% if job.is_active %}is-live{% endif %}">
+        class="timeline-live-badge {% if job.is_active %}is-live{% elif job.is_completed %}is-success{% elif job.status == 'failed' %}is-danger{% endif %}">
         {% if job.is_active %}Live{% elif job.is_completed %}Completed{% elif job.status == 'failed' %}Failed{% else %}Idle{% endif %}
       </span>
     </div>
 
-    <ol class="activity-timeline-list" id="jobTimelineList">
-      {% for event in job_events %}
-        <li
-          class="activity-timeline-item timeline-{{ event.state }}{% if loop.last %} is-latest{% endif %}{% if job.is_active and loop.last %} is-current{% endif %}"
-          data-event-id="{{ event.id }}"
-          data-event-stage="{{ event.stage }}"
-          data-event-timestamp="{{ event.timestamp }}">
-          <span class="timeline-dot" aria-hidden="true"></span>
+    <div class="activity-hero" aria-live="polite">
+      <div class="activity-hero-topline">
+        <div>
+          <span class="activity-kicker">Current stage</span>
+          <strong id="timelineCurrentStage">
+            {% if job.is_completed %}Transcript is ready{% elif job.is_active %}Preparing job{% else %}Job activity{% endif %}
+          </strong>
+        </div>
 
-          <div class="timeline-content">
-            <div class="timeline-row">
-              <strong data-timeline-title>{{ event.stage_label }}</strong>
-              <time datetime="{{ event.timestamp }}">{{ event.timestamp_display }}</time>
-            </div>
+        <span id="timelineProgressValue" class="activity-progress-value">
+          {% if job.is_completed %}100%{% else %}Calculating{% endif %}
+        </span>
+      </div>
 
-            {% if event.is_traceback %}
-              <details class="timeline-details">
-                <summary>Show traceback</summary>
-                <pre>{{ event.message }}</pre>
-              </details>
-            {% else %}
-              <p data-timeline-message>{{ event.message }}</p>
-            {% endif %}
+      <p id="timelineCurrentMessage" class="activity-current-message">
+        {{ job.progress_message or "Waiting for worker activity." }}
+      </p>
 
-            {% if job.is_active and loop.last %}
-              <div class="timeline-event-skeleton" data-timeline-skeleton aria-hidden="true">
-                <span></span>
-                <span></span>
-                <span></span>
-              </div>
-            {% endif %}
-          </div>
-        </li>
-      {% else %}
-        <li class="activity-timeline-empty" id="jobTimelineEmpty">
-          <span class="timeline-dot" aria-hidden="true"></span>
-          <div class="timeline-content">
-            <strong>No events yet</strong>
-            <p>The timeline will update as soon as the worker touches this job.</p>
-          </div>
-        </li>
-      {% endfor %}
-    </ol>
+      <div
+        class="activity-progress-track"
+        role="progressbar"
+        aria-label="Transcription progress"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow="{% if job.is_completed %}100{% else %}0{% endif %}">
+        <span
+          id="timelineProgressFill"
+          class="activity-progress-fill"></span>
+      </div>
 
-    <p class="timeline-refresh-note" id="jobTimelineRefreshNote">
-      {% if job.is_active %}
-        Updating every few seconds while the job is active.
-      {% else %}
-        Showing the latest stored events.
-      {% endif %}
-    </p>
+      <div class="activity-time-grid">
+        <div>
+          <span>Elapsed</span>
+          <strong id="timelineElapsedValue">00:00</strong>
+        </div>
+
+        <div>
+          <span>Time left</span>
+          <strong id="timelineEtaValue">{% if job.is_completed %}Done{% else %}Calculating...{% endif %}</strong>
+        </div>
+      </div>
+    </div>
+
+    <div class="compact-log-shell">
+      <div class="compact-log-heading">
+        <strong>Recent stages</strong>
+        <small>Showing the last 4 grouped updates</small>
+      </div>
+
+      <ol
+        id="compactTimelineList"
+        class="compact-timeline-list"
+        aria-label="Recent grouped job events"></ol>
+    </div>
+
+    <div class="compact-monitor-footer">
+      <p class="timeline-refresh-note" id="jobTimelineRefreshNote">
+        {% if job.is_active %}
+          Updating in real time without page reloads.
+        {% else %}
+          Showing the latest stored job activity.
+        {% endif %}
+      </p>
+
+      <button type="button" class="button compact-log-button" id="viewFullLogButton">
+        View full log
+      </button>
+    </div>
+
+    <script id="jobTimelineSeed" type="text/plain">{{ job_events|tojson }}</script>
   </section>
 
   {% if job.error %}
@@ -209,7 +236,7 @@
   <div
     id="doneActions"
     class="actions completion-actions {% if job.is_completed %}is-revealed{% endif %}"
-    aria-hidden="{{ 'false' if job.is_completed else 'true' }}">
+    aria-hidden="{% if job.is_completed %}false{% else %}true{% endif %}">
     <a class="button button-primary" href="/editor/{{ job.id }}">Open transcript editor</a>
 
     <div class="completion-downloads" id="doneDownloads">
@@ -240,5 +267,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/job.js?v=sprint2-live-diff"></script>
+<script src="/static/js/job.js?v=sprint2-compact-monitor-2"></script>
 {% endblock %}

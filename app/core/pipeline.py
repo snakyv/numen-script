@@ -614,8 +614,12 @@ class LocalTranscriber:
 
         retry_report: dict[str, Any] | None = None
 
+        total_chunks = len(chunk_plan)
+        if total_chunks > 0:
+            self._emit_event("transcribing", f"Transcribing started: total_chunks={total_chunks}.")
+
         try:
-            for idx in range(start_idx, len(chunk_plan)):
+            for idx in range(start_idx, total_chunks):
                 chunk = chunk_plan[idx]
                 chunk_file = temp_root / f"chunk_{chunk.index:04d}.wav"
                 chunk_label = f"Chunk {idx + 1}/{len(chunk_plan)}"
@@ -626,7 +630,8 @@ class LocalTranscriber:
                     human_duration(chunk.start),
                     human_duration(chunk.duration),
                 )
-                self._emit_event("transcribing", f"{chunk_label}: extracting audio window {human_duration(chunk.start)}–{human_duration(chunk.end)}.")
+                self._emit_event("progress", f"Progress: {idx + 1}/{total_chunks}")
+                self._emit_event("transcribing", f"Transcribing chunk {idx + 1}/{total_chunks}.")
                 manifest["chunks"][idx]["status"] = "running"
                 store.save(manifest)
 
@@ -642,13 +647,11 @@ class LocalTranscriber:
                         remove_silence=False,
                     )
                     speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
-                    self._emit_event("transcribing", f"{chunk_label}: running Faster-Whisper inference.")
                     segments, detected_language, language_probability, stats = self.engine.transcribe_chunk(
                         chunk_file,
                         chunk_start_seconds=chunk.start,
                         drop_overlap_before=chunk.drop_overlap_before,
                     )
-                    self._emit_event("postprocess", f"{chunk_label}: normalizing and refining {len(segments)} raw segment(s).")
                     segments = self._postprocess_segments(
                         segments,
                         split_sentences=True,
@@ -698,7 +701,7 @@ class LocalTranscriber:
                     )
                     export_txt(partial, paths.partial_txt_path)
                     export_txt_with_timestamps(partial, paths.partial_txt_timestamps_path)
-                    self._emit_event("chunk_done", f"{chunk_label}: completed with {len(segments)} segment(s).")
+                    self._emit_event("chunk_done", f"Chunk done: {idx + 1}/{total_chunks}; segments={len(segments)}")
                 except Exception as exc:
                     manifest["chunks"][idx]["status"] = "failed"
                     manifest["chunks"][idx]["error"] = str(exc)
