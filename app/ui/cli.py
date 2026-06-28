@@ -85,6 +85,10 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--confidence-retry-padding-seconds", type=float)
     parser.add_argument("--confidence-retry-min-improvement", type=int)
     parser.add_argument("--confidence-retry-beam-size", type=int)
+    parser.add_argument("--realtime-quality-cascade", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--realtime-target-rtf", type=float)
+    parser.add_argument("--realtime-in-memory-chunks", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--realtime-throttle-after-chunks", type=int)
 
     for export in [
         "txt",

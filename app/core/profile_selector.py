@@ -75,6 +75,17 @@ class AdaptiveProfileSelector:
             updates.setdefault("batch_size", 8 if not small_gpu else 4)
             reasons.append("CUDA is available, using batched inference for better throughput.")
 
+        if selected_profile == "realtime_quality":
+            updates.setdefault("beam_size", 2)
+            updates.setdefault("best_of", 1)
+            updates.setdefault("condition_on_previous_text", False)
+            updates.setdefault("confidence_retry", False)
+            updates.setdefault("confidence_retry_max_segments", min(config.confidence_retry_max_segments, 2))
+            updates.setdefault("realtime_quality_cascade", True)
+            updates.setdefault("realtime_in_memory_chunks", True)
+            updates.setdefault("realtime_target_rtf", 0.85)
+            reasons.append("Short clean file detected, using realtime quality cascade with quality-gated escalation.")
+
         if selected_profile == "long_cpu":
             updates.setdefault("chunk_length_seconds", 1200)
             updates.setdefault("chunk_overlap_seconds", 2)
@@ -119,8 +130,8 @@ class AdaptiveProfileSelector:
             if high_audio_risk:
                 reasons.append("Short file with high audio risk detected, selecting max_quality.")
                 return "max_quality"
-            reasons.append("Short clean file detected, selecting balanced for strong quality without excessive CPU cost.")
-            return "balanced"
+            reasons.append("Short clean file detected, selecting realtime_quality for fast first-pass decoding with gated escalation.")
+            return "realtime_quality"
 
         if cuda_available and not small_gpu and duration_seconds >= self.thresholds.gpu_batch_min_seconds:
             reasons.append("Medium/long file with CUDA detected, selecting balanced_batch.")

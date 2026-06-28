@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
+
+import numpy as np
 
 from app.core.exceptions import MediaError
 from app.media.probe import run_command
@@ -9,6 +12,78 @@ from app.media.probe import run_command
 
 def format_seconds_for_ffmpeg(value: float) -> str:
     return f"{value:.3f}"
+
+
+def decode_audio_to_float32(input_path: Path, sample_rate: int) -> np.ndarray:
+    """Decode a full media/audio file once into mono float32 PCM.
+
+    This is the fast path for realtime_quality jobs. Instead of invoking FFmpeg
+    for every VAD chunk, the pipeline decodes the prepared source once and slices
+    the numpy array by sample index. The output is normalized to [-1.0, 1.0].
+    """
+
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "pipe:1",
+    ]
+
+    try:
+        completed = subprocess.run(command, check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else str(exc)
+        raise MediaError(f"FFmpeg audio decode failed: {stderr}") from exc
+
+    if not completed.stdout:
+        raise MediaError(f"FFmpeg returned empty audio stream for: {input_path}")
+
+    pcm = np.frombuffer(completed.stdout, dtype=np.int16)
+    if pcm.size == 0:
+        raise MediaError(f"Decoded audio is empty: {input_path}")
+    return (pcm.astype(np.float32) / 32768.0).copy()
+
+
+def slice_audio_array(
+    audio: np.ndarray,
+    *,
+    start_seconds: float,
+    duration_seconds: float,
+    sample_rate: int,
+) -> np.ndarray:
+    """Return a contiguous mono float32 audio slice for Faster-Whisper.
+
+    Empty/short ranges are padded with zeros to keep faster-whisper from failing
+    on very small VAD windows. Timestamps remain global because the ASR engine
+    receives chunk_start_seconds separately.
+    """
+
+    safe_start = max(0.0, float(start_seconds))
+    safe_duration = max(0.05, float(duration_seconds))
+    start_sample = max(0, int(round(safe_start * sample_rate)))
+    end_sample = max(start_sample + 1, int(round((safe_start + safe_duration) * sample_rate)))
+    chunk = audio[start_sample:min(end_sample, audio.shape[0])]
+
+    min_samples = max(1, int(round(0.25 * sample_rate)))
+    if chunk.shape[0] < min_samples:
+        padded = np.zeros(min_samples, dtype=np.float32)
+        if chunk.shape[0] > 0:
+            padded[: chunk.shape[0]] = chunk.astype(np.float32, copy=False)
+        return padded
+
+    return np.ascontiguousarray(chunk, dtype=np.float32)
 
 
 def _audio_filters(*, audio_enhance: bool, normalize_audio: bool, remove_silence: bool) -> str | None:

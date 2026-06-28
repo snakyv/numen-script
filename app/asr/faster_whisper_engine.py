@@ -5,13 +5,25 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from app.asr.base import ASREngine
 from app.core.exceptions import ASRError
 from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment, TranscriptWord
 
 
+AudioInput = Path | np.ndarray
+
+
 class FasterWhisperEngine(ASREngine):
-    def __init__(self, settings: RuntimeSettings, *, cpu_threads: int = 0, num_workers: int = 1, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        settings: RuntimeSettings,
+        *,
+        cpu_threads: int = 0,
+        num_workers: int = 1,
+        logger: logging.Logger | None = None,
+    ) -> None:
         self.settings = settings
         self.cpu_threads = cpu_threads
         self.num_workers = num_workers
@@ -42,7 +54,8 @@ class FasterWhisperEngine(ASREngine):
             return model
         except Exception as exc:
             raise ASRError(
-                "Не удалось загрузить faster-whisper модель. Проверьте интернет при первом запуске, CUDA/cuDNN для GPU или используйте --device cpu."
+                "Не удалось загрузить faster-whisper модель. Проверьте интернет при первом запуске, "
+                "CUDA/cuDNN для GPU или используйте --device cpu."
             ) from exc
 
     def _build_pipeline_if_needed(self):
@@ -58,12 +71,7 @@ class FasterWhisperEngine(ASREngine):
             return None
 
     def _transcribe_kwargs(self, decode_options: ASRDecodeOptions | None = None) -> dict[str, Any]:
-        """Build faster-whisper kwargs for a single attempt.
-
-        RuntimeSettings remains immutable during chunk-level retries. The
-        orchestrator can pass ASRDecodeOptions to alter prompt/context/beam only
-        for one decode call, preventing accidental state bleed between chunks.
-        """
+        """Build faster-whisper kwargs for one isolated decode attempt."""
 
         language = None if self.settings.language == "auto" else self.settings.language
         kwargs: dict[str, Any] = {
@@ -106,27 +114,43 @@ class FasterWhisperEngine(ASREngine):
 
     def transcribe_chunk(
         self,
-        chunk_file: Path,
+        chunk_input: AudioInput,
         *,
         chunk_start_seconds: float,
         drop_overlap_before: float,
         decode_options: ASRDecodeOptions | None = None,
     ) -> tuple[list[TranscriptSegment], str, float | None, dict[str, Any]]:
+        """Transcribe a chunk from either a WAV path or an in-memory mono float32 array.
+
+        The in-memory path is a key speed optimization for short VAD-aware jobs:
+        the pipeline can decode prepared_audio.wav once, slice chunks by sample
+        index, and avoid launching FFmpeg for every chunk. Timestamp alignment is
+        still global because `_normalize_segments` receives chunk_start_seconds.
+        """
+
         kwargs = self._transcribe_kwargs(decode_options)
+        input_kind = "array" if isinstance(chunk_input, np.ndarray) else "path"
         started = time.perf_counter()
 
         try:
-            if self.pipeline is not None:
+            if isinstance(chunk_input, np.ndarray):
+                # BatchedInferencePipeline has version-dependent support for raw
+                # arrays. WhisperModel.transcribe supports numpy arrays directly,
+                # so arrays use the stable model path.
+                audio = np.ascontiguousarray(chunk_input, dtype=np.float32)
+                segments_iter, info = self.model.transcribe(audio, **kwargs)
+            elif self.pipeline is not None:
                 segments_iter, info = self.pipeline.transcribe(
-                    str(chunk_file), batch_size=self.settings.batch_size, **kwargs
+                    str(chunk_input), batch_size=self.settings.batch_size, **kwargs
                 )
             else:
-                segments_iter, info = self.model.transcribe(str(chunk_file), **kwargs)
+                segments_iter, info = self.model.transcribe(str(chunk_input), **kwargs)
 
             raw_segments = list(segments_iter)
         except Exception as exc:
             strategy = "primary" if decode_options is None else decode_options.strategy_name
-            raise ASRError(f"Ошибка распознавания чанка {chunk_file.name} ({strategy}): {exc}") from exc
+            name = "in-memory-audio" if input_kind == "array" else Path(chunk_input).name
+            raise ASRError(f"Ошибка распознавания чанка {name} ({strategy}): {exc}") from exc
 
         inference_seconds = time.perf_counter() - started
         detected_language = getattr(info, "language", None) or self.settings.language
@@ -139,11 +163,13 @@ class FasterWhisperEngine(ASREngine):
             "inference_seconds": round(inference_seconds, 4),
             "raw_audio_covered_seconds": round(local_end, 4),
             "engine": self.settings.engine,
+            "input_kind": input_kind,
             "model_size": self.settings.model_size,
             "device": self.settings.device,
             "compute_type": self.settings.compute_type,
             "batch_size": self.settings.batch_size,
             "beam_size": int(kwargs.get("beam_size") or self.settings.beam_size),
+            "best_of": int(kwargs.get("best_of") or self.settings.best_of),
             "temperature": kwargs.get("temperature"),
             "condition_on_previous_text": bool(kwargs.get("condition_on_previous_text")),
             "initial_prompt_chars": len(str(kwargs.get("initial_prompt") or "")),
@@ -151,7 +177,12 @@ class FasterWhisperEngine(ASREngine):
         }
         return normalized, detected_language, language_probability, stats
 
-    def _normalize_segments(self, raw_segments: list[Any], chunk_start_seconds: float, drop_overlap_before: float) -> list[TranscriptSegment]:
+    def _normalize_segments(
+        self,
+        raw_segments: list[Any],
+        chunk_start_seconds: float,
+        drop_overlap_before: float,
+    ) -> list[TranscriptSegment]:
         normalized: list[TranscriptSegment] = []
         local_min_start = drop_overlap_before
         for raw in raw_segments:

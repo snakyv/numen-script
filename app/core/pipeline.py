@@ -16,7 +16,14 @@ from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
 from app.export.exporters import export_all, export_txt, export_txt_with_timestamps
 from app.media.chunker import build_chunk_plan, build_smart_chunk_plan
-from app.media.decoder import extract_audio_chunk, human_duration, remove_directory_silent, remove_file_silent
+from app.media.decoder import (
+    decode_audio_to_float32,
+    extract_audio_chunk,
+    human_duration,
+    remove_directory_silent,
+    remove_file_silent,
+    slice_audio_array,
+)
 from app.media.file_utils import build_output_paths, detect_media_kind, ensure_directory, sanitize_filename
 from app.media.preprocessor import prepare_audio_for_transcription
 from app.media.probe import analyze_audio_quality, check_ffmpeg, get_media_duration_seconds
@@ -239,6 +246,9 @@ class LocalTranscriber:
             "confidence_retry": self.config.confidence_retry,
             "speech_windows_total": speech_windows_total,
             "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),
+            "realtime_quality_cascade": self.config.realtime_quality_cascade,
+            "realtime_target_rtf": self.config.realtime_target_rtf,
+            "realtime_in_memory_chunks": self.config.realtime_in_memory_chunks,
         }
 
         if quality_summary is not None:
@@ -628,6 +638,26 @@ class LocalTranscriber:
             event_callback=self._emit_event,
         )
 
+        decoded_audio = None
+        in_memory_chunks_enabled = (
+            self.config.realtime_in_memory_chunks
+            and self.runtime.profile_name == "realtime_quality"
+            and total_chunks > 0
+        )
+        if in_memory_chunks_enabled:
+            try:
+                self._emit_event("audio", "Decoding transcription audio once for in-memory chunk slicing.")
+                decoded_audio = decode_audio_to_float32(source_audio, self.config.sample_rate)
+                self.logger.info(
+                    "Realtime in-memory chunks enabled: samples=%d sample_rate=%d",
+                    int(decoded_audio.shape[0]),
+                    self.config.sample_rate,
+                )
+            except Exception as exc:
+                decoded_audio = None
+                self._emit_event("audio", f"In-memory chunk slicing unavailable, falling back to FFmpeg chunks: {exc}")
+                self.logger.warning("In-memory chunk slicing unavailable, using FFmpeg chunk extraction: %s", exc)
+
         try:
             for idx in range(start_idx, total_chunks):
                 chunk = chunk_plan[idx]
@@ -646,19 +676,29 @@ class LocalTranscriber:
                 store.save(manifest)
 
                 try:
-                    extract_audio_chunk(
-                        source_audio,
-                        chunk_file,
-                        chunk.start,
-                        chunk.duration,
-                        self.config.sample_rate,
-                        audio_enhance=False,
-                        normalize_audio=False,
-                        remove_silence=False,
-                    )
+                    if decoded_audio is not None:
+                        chunk_input = slice_audio_array(
+                            decoded_audio,
+                            start_seconds=chunk.start,
+                            duration_seconds=chunk.duration,
+                            sample_rate=self.config.sample_rate,
+                        )
+                    else:
+                        extract_audio_chunk(
+                            source_audio,
+                            chunk_file,
+                            chunk.start,
+                            chunk.duration,
+                            self.config.sample_rate,
+                            audio_enhance=False,
+                            normalize_audio=False,
+                            remove_silence=False,
+                        )
+                        chunk_input = chunk_file
+
                     speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
                     chunk_result = asr_orchestrator.transcribe_chunk(
-                        chunk_file,
+                        chunk_input,
                         chunk_start_seconds=chunk.start,
                         chunk_duration=chunk.duration,
                         drop_overlap_before=chunk.drop_overlap_before,

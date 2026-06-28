@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-PROFILE_NAMES = ("auto", "max_quality", "balanced", "balanced_batch", "long_cpu", "draft")
+PROFILE_NAMES = ("auto", "max_quality", "balanced", "realtime_quality", "balanced_batch", "long_cpu", "draft")
 ENGINE_NAMES = ("standard", "batched")
 
 
@@ -188,6 +188,35 @@ PROFILE_DEFINITIONS: dict[str, ProfileDefinition] = {
         vad_min_speech_duration_ms=250,
         vad_max_speech_duration_s=45.0,
         vad_speech_pad_ms=400,
+        chunk_length_seconds=900,
+        chunk_overlap_seconds=2,
+        word_timestamps=False,
+        condition_on_previous_text=False,
+    ),
+
+    "realtime_quality": ProfileDefinition(
+        name="realtime_quality",
+        description=(
+            "Realtime Quality Cascade. Fast first-pass decoding with quality-gated "
+            "escalation retries only for risky chunks."
+        ),
+        default_device="auto",
+        cpu_model_size="medium",
+        cuda_model_size="medium",
+        cpu_compute_priority=("int8", "float32", "auto"),
+        cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
+        engine="standard",
+        batch_size=1,
+        beam_size=2,
+        best_of=1,
+        patience=1.0,
+        temperature=0.0,
+        vad_filter=True,
+        vad_min_silence_duration_ms=450,
+        vad_threshold=0.5,
+        vad_min_speech_duration_ms=220,
+        vad_max_speech_duration_s=30.0,
+        vad_speech_pad_ms=350,
         chunk_length_seconds=900,
         chunk_overlap_seconds=2,
         word_timestamps=False,
@@ -384,6 +413,10 @@ class AppConfig:
     confidence_retry_padding_seconds: float
     confidence_retry_min_improvement: int
     confidence_retry_beam_size: int | None
+    realtime_quality_cascade: bool
+    realtime_target_rtf: float
+    realtime_in_memory_chunks: bool
+    realtime_throttle_after_chunks: int
     adaptive_strategy: TranscriptionStrategy | None
     explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
@@ -462,6 +495,10 @@ class AppConfig:
             confidence_retry_padding_seconds=_env_float("CONFIDENCE_RETRY_PADDING_SECONDS", 1.2),
             confidence_retry_min_improvement=_env_int("CONFIDENCE_RETRY_MIN_IMPROVEMENT", 2),
             confidence_retry_beam_size=_env_optional_int("CONFIDENCE_RETRY_BEAM_SIZE"),
+            realtime_quality_cascade=_env_bool("REALTIME_QUALITY_CASCADE", True),
+            realtime_target_rtf=_env_float("REALTIME_TARGET_RTF", 0.85),
+            realtime_in_memory_chunks=_env_bool("REALTIME_IN_MEMORY_CHUNKS", True),
+            realtime_throttle_after_chunks=_env_int("REALTIME_THROTTLE_AFTER_CHUNKS", 2),
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
@@ -507,6 +544,10 @@ class AppConfig:
             "confidence_retry_padding_seconds",
             "confidence_retry_min_improvement",
             "confidence_retry_beam_size",
+            "realtime_quality_cascade",
+            "realtime_target_rtf",
+            "realtime_in_memory_chunks",
+            "realtime_throttle_after_chunks",
         }
         explicit = set(self.explicit_overrides)
 
@@ -586,6 +627,10 @@ class AppConfig:
             raise ValueError("CONFIDENCE_RETRY_MIN_IMPROVEMENT must be >= 0.")
         if self.confidence_retry_beam_size is not None and self.confidence_retry_beam_size < 1:
             raise ValueError("CONFIDENCE_RETRY_BEAM_SIZE must be >= 1.")
+        if self.realtime_target_rtf <= 0:
+            raise ValueError("REALTIME_TARGET_RTF must be > 0.")
+        if self.realtime_throttle_after_chunks < 1:
+            raise ValueError("REALTIME_THROTTLE_AFTER_CHUNKS must be >= 1.")
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
         if self.max_upload_bytes < 1024 * 1024:

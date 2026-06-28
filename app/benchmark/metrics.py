@@ -2,33 +2,42 @@ from __future__ import annotations
 
 import re
 
+_TOKEN_RE = re.compile(r"[\wА-Яа-яЁёІіЇїЄєҐґ]+", re.UNICODE)
+
 
 def _tokens(text: str) -> list[str]:
-    return re.findall(r"[\wА-Яа-яЁёІіЇїЄєҐґ]+", text.lower())
+    return _TOKEN_RE.findall(text.lower())
 
 
-def edit_distance(a: list[str], b: list[str]) -> int:
-    prev = list(range(len(b) + 1))
-    for i, x in enumerate(a, start=1):
-        curr = [i]
-        for j, y in enumerate(b, start=1):
-            cost = 0 if x == y else 1
-            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
-        prev = curr
-    return prev[-1]
+def _edit_distance(a: list[str] | str, b: list[str] | str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        current = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            current.append(min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + cost))
+        previous = current
+    return previous[-1]
 
 
 def wer(reference: str, hypothesis: str) -> float:
     ref = _tokens(reference)
     hyp = _tokens(hypothesis)
+    if not ref and not hyp:
+        return 0.0
     if not ref:
-        return 0.0 if not hyp else 1.0
-    return edit_distance(ref, hyp) / len(ref)
+        return 1.0
+    return _edit_distance(ref, hyp) / len(ref)
 
 
 def cer(reference: str, hypothesis: str) -> float:
-    ref = list(reference.replace(" ", "").lower())
-    hyp = list(hypothesis.replace(" ", "").lower())
+    ref = "".join(_tokens(reference))
+    hyp = "".join(_tokens(hypothesis))
+    if not ref and not hyp:
+        return 0.0
     if not ref:
-        return 0.0 if not hyp else 1.0
-    return edit_distance(ref, hyp) / len(ref)
+        return 1.0
+    return _edit_distance(ref, hyp) / len(ref)
+
+
+__all__ = ["cer", "wer"]
