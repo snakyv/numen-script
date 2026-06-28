@@ -7,7 +7,7 @@ from typing import Any
 
 from app.asr.base import ASREngine
 from app.core.exceptions import ASRError
-from app.core.models import RuntimeSettings, TranscriptSegment, TranscriptWord
+from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment, TranscriptWord
 
 
 class FasterWhisperEngine(ASREngine):
@@ -57,9 +57,16 @@ class FasterWhisperEngine(ASREngine):
             self.logger.warning("BatchedInferencePipeline недоступен. Переключаюсь на standard engine.")
             return None
 
-    def _transcribe_kwargs(self) -> dict[str, Any]:
+    def _transcribe_kwargs(self, decode_options: ASRDecodeOptions | None = None) -> dict[str, Any]:
+        """Build faster-whisper kwargs for a single attempt.
+
+        RuntimeSettings remains immutable during chunk-level retries. The
+        orchestrator can pass ASRDecodeOptions to alter prompt/context/beam only
+        for one decode call, preventing accidental state bleed between chunks.
+        """
+
         language = None if self.settings.language == "auto" else self.settings.language
-        return {
+        kwargs: dict[str, Any] = {
             "language": language,
             "task": "transcribe",
             "beam_size": self.settings.beam_size,
@@ -79,14 +86,33 @@ class FasterWhisperEngine(ASREngine):
             },
         }
 
+        if decode_options is not None:
+            if decode_options.temperature is not None:
+                kwargs["temperature"] = decode_options.temperature
+            if decode_options.beam_size is not None:
+                kwargs["beam_size"] = max(1, int(decode_options.beam_size))
+            if decode_options.best_of is not None:
+                kwargs["best_of"] = max(1, int(decode_options.best_of))
+            if decode_options.patience is not None:
+                kwargs["patience"] = max(0.0, float(decode_options.patience))
+            if decode_options.condition_on_previous_text is not None:
+                kwargs["condition_on_previous_text"] = bool(decode_options.condition_on_previous_text)
+            if decode_options.initial_prompt is not None:
+                kwargs["initial_prompt"] = decode_options.initial_prompt or None
+            if decode_options.vad_filter is not None:
+                kwargs["vad_filter"] = bool(decode_options.vad_filter)
+
+        return kwargs
+
     def transcribe_chunk(
         self,
         chunk_file: Path,
         *,
         chunk_start_seconds: float,
         drop_overlap_before: float,
+        decode_options: ASRDecodeOptions | None = None,
     ) -> tuple[list[TranscriptSegment], str, float | None, dict[str, Any]]:
-        kwargs = self._transcribe_kwargs()
+        kwargs = self._transcribe_kwargs(decode_options)
         started = time.perf_counter()
 
         try:
@@ -99,7 +125,8 @@ class FasterWhisperEngine(ASREngine):
 
             raw_segments = list(segments_iter)
         except Exception as exc:
-            raise ASRError(f"Ошибка распознавания чанка {chunk_file.name}: {exc}") from exc
+            strategy = "primary" if decode_options is None else decode_options.strategy_name
+            raise ASRError(f"Ошибка распознавания чанка {chunk_file.name} ({strategy}): {exc}") from exc
 
         inference_seconds = time.perf_counter() - started
         detected_language = getattr(info, "language", None) or self.settings.language
@@ -116,6 +143,11 @@ class FasterWhisperEngine(ASREngine):
             "device": self.settings.device,
             "compute_type": self.settings.compute_type,
             "batch_size": self.settings.batch_size,
+            "beam_size": int(kwargs.get("beam_size") or self.settings.beam_size),
+            "temperature": kwargs.get("temperature"),
+            "condition_on_previous_text": bool(kwargs.get("condition_on_previous_text")),
+            "initial_prompt_chars": len(str(kwargs.get("initial_prompt") or "")),
+            "strategy": "primary" if decode_options is None else decode_options.strategy_name,
         }
         return normalized, detected_language, language_probability, stats
 

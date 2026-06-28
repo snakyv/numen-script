@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig, TranscriptionStrategy
+from app.core.asr_orchestrator import ASROrchestrator
 from app.core.exceptions import OptionalFeatureError
 from app.core.models import AudioPreparationReport, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
 from app.core.profile_selector import AdaptiveProfileSelector
@@ -618,6 +619,15 @@ class LocalTranscriber:
         if total_chunks > 0:
             self._emit_event("transcribing", f"Transcribing started: total_chunks={total_chunks}.")
 
+        asr_orchestrator = ASROrchestrator(
+            engine=self.engine,
+            runtime=self.runtime,
+            config=self.config,
+            logger=self.logger,
+            base_initial_prompt=self.initial_prompt,
+            event_callback=self._emit_event,
+        )
+
         try:
             for idx in range(start_idx, total_chunks):
                 chunk = chunk_plan[idx]
@@ -647,17 +657,26 @@ class LocalTranscriber:
                         remove_silence=False,
                     )
                     speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
-                    segments, detected_language, language_probability, stats = self.engine.transcribe_chunk(
+                    chunk_result = asr_orchestrator.transcribe_chunk(
                         chunk_file,
                         chunk_start_seconds=chunk.start,
+                        chunk_duration=chunk.duration,
                         drop_overlap_before=chunk.drop_overlap_before,
+                        speech_window_count=speech_count,
+                        speech_duration=speech_duration,
+                        chunk_index=idx,
+                        total_chunks=total_chunks,
+                        source=chunk.source,
                     )
                     segments = self._postprocess_segments(
-                        segments,
+                        chunk_result.segments,
                         split_sentences=True,
                         refine=True,
                         respect_speaker=False,
                     )
+                    detected_language = chunk_result.detected_language
+                    language_probability = chunk_result.language_probability
+                    stats = chunk_result.stats
 
                     asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
                     chunk_telemetry.append({"index": chunk.index, **stats})

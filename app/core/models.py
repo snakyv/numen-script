@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -230,6 +231,181 @@ class RuntimeSettings:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+
+
+class QualityDecisionStatus(StrEnum):
+    """Chunk-level ASR gate status used by the production ASR orchestrator."""
+
+    PASS = "PASS"
+    NEEDS_RETRY = "NEEDS_RETRY"
+    SILENCE_DROP = "SILENCE_DROP"
+
+
+class QualityIssueSeverity(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    DANGER = "danger"
+
+
+@dataclass(slots=True)
+class QualityIssue:
+    """Single explainable signal produced by the anti-hallucination gate."""
+
+    code: str
+    severity: QualityIssueSeverity | str
+    message: str
+    score_delta: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["severity"] = str(self.severity)
+        return data
+
+
+@dataclass(slots=True)
+class ChunkQualityAudioFeatures:
+    """Audio and context features available when scoring one ASR chunk."""
+
+    chunk_index: int
+    total_chunks: int
+    chunk_start: float
+    chunk_duration: float
+    speech_window_count: int = 0
+    speech_duration: float = 0.0
+    expected_language: str | None = None
+    previous_language: str | None = None
+    detected_language: str | None = None
+    language_probability: float | None = None
+    source: str = "unknown"
+
+    @property
+    def speech_ratio(self) -> float:
+        if self.chunk_duration <= 0:
+            return 0.0
+        return max(0.0, min(1.0, self.speech_duration / self.chunk_duration))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["speech_ratio"] = round(self.speech_ratio, 4)
+        return data
+
+
+@dataclass(slots=True)
+class QualityDecision:
+    """Aggregated chunk-level decision returned by evaluate_chunk_quality()."""
+
+    status: QualityDecisionStatus | str
+    score: int
+    reasons: list[str] = field(default_factory=list)
+    flags: list[str] = field(default_factory=list)
+    issues: list[QualityIssue] = field(default_factory=list)
+    avg_logprob: float | None = None
+    no_speech_prob: float | None = None
+    compression_ratio: float | None = None
+    detected_language: str | None = None
+    language_probability: float | None = None
+    word_count: int = 0
+    words_per_second: float = 0.0
+    chars_per_second: float = 0.0
+    repetition_score: float = 0.0
+    ngram_repetition_score: float = 0.0
+    retry_recommended: bool = False
+    silence_drop: bool = False
+
+    @property
+    def is_clean(self) -> bool:
+        return str(self.status) == QualityDecisionStatus.PASS.value and not any(
+            issue.severity == QualityIssueSeverity.DANGER for issue in self.issues
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": str(self.status),
+            "score": self.score,
+            "reasons": list(self.reasons),
+            "flags": list(self.flags),
+            "issues": [issue.to_dict() for issue in self.issues],
+            "avg_logprob": self.avg_logprob,
+            "no_speech_prob": self.no_speech_prob,
+            "compression_ratio": self.compression_ratio,
+            "detected_language": self.detected_language,
+            "language_probability": self.language_probability,
+            "word_count": self.word_count,
+            "words_per_second": round(self.words_per_second, 4),
+            "chars_per_second": round(self.chars_per_second, 4),
+            "repetition_score": round(self.repetition_score, 4),
+            "ngram_repetition_score": round(self.ngram_repetition_score, 4),
+            "retry_recommended": self.retry_recommended,
+            "silence_drop": self.silence_drop,
+        }
+
+
+@dataclass(slots=True)
+class ASRDecodeOptions:
+    """Per-attempt decoding overrides passed to the ASR engine.
+
+    The runtime settings remain the source of truth. These options only override
+    a single chunk attempt, which keeps retries isolated and prevents state leaks
+    between chunks.
+    """
+
+    strategy_name: str = "primary"
+    temperature: float | None = None
+    beam_size: int | None = None
+    best_of: int | None = None
+    patience: float | None = None
+    condition_on_previous_text: bool | None = None
+    initial_prompt: str | None = None
+    vad_filter: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class ASRAttemptResult:
+    attempt_index: int
+    strategy_name: str
+    segments: list[TranscriptSegment]
+    decision: QualityDecision
+    detected_language: str | None
+    language_probability: float | None
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_index": self.attempt_index,
+            "strategy_name": self.strategy_name,
+            "segments": [segment.to_dict() for segment in self.segments],
+            "decision": self.decision.to_dict(),
+            "detected_language": self.detected_language,
+            "language_probability": self.language_probability,
+            "stats": self.stats,
+        }
+
+
+@dataclass(slots=True)
+class ASRChunkResult:
+    """Final selected output for one chunk after gate/retry arbitration."""
+
+    segments: list[TranscriptSegment]
+    detected_language: str | None
+    language_probability: float | None
+    stats: dict[str, Any]
+    decision: QualityDecision
+    attempts: list[ASRAttemptResult] = field(default_factory=list)
+    dropped_as_silence: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "segments": [segment.to_dict() for segment in self.segments],
+            "detected_language": self.detected_language,
+            "language_probability": self.language_probability,
+            "stats": self.stats,
+            "decision": self.decision.to_dict(),
+            "attempts": [attempt.to_dict() for attempt in self.attempts],
+            "dropped_as_silence": self.dropped_as_silence,
+        }
 
 
 @dataclass(slots=True)

@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
-from app.core.models import AudioQualityReport, TranscriptSegment
+from app.core.models import (
+    AudioQualityReport,
+    ChunkQualityAudioFeatures,
+    QualityDecision,
+    QualityDecisionStatus,
+    QualityIssue,
+    QualityIssueSeverity,
+    TranscriptSegment,
+)
 
 
 HALLUCINATION_FLAGS = {
@@ -12,6 +21,10 @@ HALLUCINATION_FLAGS = {
     "high_compression_ratio",
     "too_much_text_for_duration",
     "repetition_risk",
+    "ngram_repetition_risk",
+    "language_drift_risk",
+    "context_poisoning_risk",
+    "silence_drop_candidate",
 }
 
 LOW_CONFIDENCE_FLAGS = {
@@ -25,9 +38,16 @@ WARNING_FLAGS = {
     "possible_no_speech_hallucination",
     "high_compression_ratio",
     "too_much_text_for_duration",
+    "length_duration_mismatch",
     "repetition_risk",
+    "ngram_repetition_risk",
+    "language_drift_risk",
+    "context_poisoning_risk",
     "very_short_segment",
     "very_long_segment",
+    "orchestrator_retry_used",
+    "orchestrator_retry_not_better",
+    "orchestrator_danger",
 }
 
 RETRY_FLAGS = {
@@ -36,31 +56,72 @@ RETRY_FLAGS = {
     "possible_no_speech_hallucination",
     "high_compression_ratio",
     "too_much_text_for_duration",
+    "length_duration_mismatch",
     "repetition_risk",
+    "ngram_repetition_risk",
+    "language_drift_risk",
+    "context_poisoning_risk",
+    "orchestrator_danger",
+}
+
+_WORD_RE = re.compile(r"[\wА-Яа-яЁёІіЇїЄєҐґ]+", re.UNICODE)
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
+
+_LANG_SCRIPT_HINTS: dict[str, set[str]] = {
+    "ru": {"cyrillic"},
+    "uk": {"cyrillic"},
+    "bg": {"cyrillic"},
+    "sr": {"cyrillic", "latin"},
+    "pl": {"latin"},
+    "en": {"latin"},
+    "es": {"latin"},
+    "fr": {"latin"},
+    "de": {"latin"},
+    "it": {"latin"},
+    "pt": {"latin"},
+    "nl": {"latin"},
+    "ja": {"cjk"},
+    "zh": {"cjk"},
+    "ko": {"cjk"},
+    "ar": {"arabic"},
 }
 
 
+def _tokens(text: str) -> list[str]:
+    return _WORD_RE.findall(text.lower())
+
+
 def _repetition_score(text: str) -> float:
-    words = re.findall(r"[\wА-Яа-яЁёІіЇїЄєҐґ]+", text.lower())
+    words = _tokens(text)
 
     if len(words) < 8:
         return 0.0
 
     counts = Counter(words)
-
     return counts.most_common(1)[0][1] / len(words)
 
 
-def _mean_word_probability(segment: TranscriptSegment) -> float | None:
-    probabilities = [
-        word.probability
-        for word in segment.words
-        if word.probability is not None
-    ]
+def _ngram_repetition_score(text: str, *, n: int = 3) -> float:
+    words = _tokens(text)
+    if len(words) < n * 3:
+        return 0.0
 
+    ngrams = [tuple(words[idx : idx + n]) for idx in range(0, len(words) - n + 1)]
+    if not ngrams:
+        return 0.0
+
+    counts = Counter(ngrams)
+    repeated = sum(count - 1 for count in counts.values() if count > 1)
+    return repeated / len(ngrams)
+
+
+def _mean_word_probability(segment: TranscriptSegment) -> float | None:
+    probabilities = [word.probability for word in segment.words if word.probability is not None]
     if not probabilities:
         return None
-
     return sum(probabilities) / len(probabilities)
 
 
@@ -68,8 +129,88 @@ def _chars_per_second(segment: TranscriptSegment) -> float:
     return len(segment.text or "") / max(segment.duration, 0.1)
 
 
+def _word_count(text: str) -> int:
+    return len(_tokens(text))
+
+
+def _aggregate_text(segments: Iterable[TranscriptSegment]) -> str:
+    return " ".join(segment.text.strip() for segment in segments if segment.text and segment.text.strip()).strip()
+
+
+def _weighted_avg(values: Iterable[tuple[float | None, float]]) -> float | None:
+    total_weight = 0.0
+    total = 0.0
+    for value, weight in values:
+        if value is None:
+            continue
+        safe_weight = max(0.05, float(weight))
+        total += float(value) * safe_weight
+        total_weight += safe_weight
+    if total_weight <= 0:
+        return None
+    return total / total_weight
+
+
+def _max_optional(values: Iterable[float | None]) -> float | None:
+    valid = [float(value) for value in values if value is not None]
+    return max(valid) if valid else None
+
+
+def _dominant_script(text: str) -> str | None:
+    counts = {
+        "cyrillic": len(_CYRILLIC_RE.findall(text)),
+        "latin": len(_LATIN_RE.findall(text)),
+        "cjk": len(_CJK_RE.findall(text)),
+        "arabic": len(_ARABIC_RE.findall(text)),
+    }
+    script, count = max(counts.items(), key=lambda item: item[1])
+    return script if count >= 4 else None
+
+
+def _language_drift_issue(text: str, features: ChunkQualityAudioFeatures) -> QualityIssue | None:
+    detected = (features.detected_language or "").lower().strip()
+    expected = (features.expected_language or "").lower().strip()
+    previous = (features.previous_language or "").lower().strip()
+    probability = features.language_probability
+
+    if not text.strip():
+        return None
+
+    # If the model itself reports unstable language on a non-empty chunk, treat it
+    # as a retry signal rather than as a hard failure. Language IDs can be noisy on
+    # short utterances, so we require either low probability or disagreement with
+    # a known expected/previous language.
+    if expected and expected != "auto" and detected and detected != expected and (probability is None or probability < 0.62):
+        return QualityIssue(
+            code="language_drift_risk",
+            severity=QualityIssueSeverity.WARNING,
+            message=f"Detected language drift: expected={expected}, detected={detected}, probability={probability}.",
+            score_delta=18,
+        )
+
+    if previous and detected and detected != previous and (probability is None or probability < 0.55):
+        return QualityIssue(
+            code="language_drift_risk",
+            severity=QualityIssueSeverity.WARNING,
+            message=f"Language changed from previous clean chunk: previous={previous}, detected={detected}.",
+            score_delta=14,
+        )
+
+    dominant_script = _dominant_script(text)
+    expected_scripts = _LANG_SCRIPT_HINTS.get(expected) or _LANG_SCRIPT_HINTS.get(previous) or set()
+    if dominant_script and expected_scripts and dominant_script not in expected_scripts:
+        return QualityIssue(
+            code="language_drift_risk",
+            severity=QualityIssueSeverity.WARNING,
+            message=f"Dominant script changed to {dominant_script}; expected one of {sorted(expected_scripts)}.",
+            score_delta=14,
+        )
+
+    return None
+
+
 def segment_risk_score(segment: TranscriptSegment) -> int:
-    """Lower is better. Used by confidence-based retry replacement logic."""
+    """Lower is better. Used by retry replacement and orchestration ranking."""
     flags = set(segment.quality_flags)
     score = 0
 
@@ -92,6 +233,9 @@ def segment_risk_score(segment: TranscriptSegment) -> int:
     if segment.compression_ratio is not None and segment.compression_ratio > 2.4:
         score += int((segment.compression_ratio - 2.4) * 5)
 
+    if _ngram_repetition_score(segment.text) > 0.22:
+        score += 8
+
     return score
 
 
@@ -103,6 +247,155 @@ def is_retry_candidate(segment: TranscriptSegment) -> bool:
         return False
 
     return any(flag in RETRY_FLAGS for flag in segment.quality_flags)
+
+
+def evaluate_chunk_quality(
+    segments: list[TranscriptSegment],
+    audio_features: ChunkQualityAudioFeatures,
+) -> QualityDecision:
+    """Evaluate one decoded chunk with a soft anti-hallucination gate.
+
+    The gate intentionally combines several weak signals instead of relying on a
+    single threshold. Whisper metadata is noisy on real-world recordings, but the
+    combination of low avg_logprob, high no_speech_prob, compression/repetition,
+    language drift and impossible text density is a strong hallucination signal.
+    """
+
+    text = _aggregate_text(segments)
+    total_duration = max(0.001, sum(segment.duration for segment in segments) or audio_features.chunk_duration)
+    word_count = _word_count(text)
+    chars_per_second = len(text) / max(total_duration, 0.1)
+    words_per_second = word_count / max(total_duration, 0.1)
+    avg_logprob = _weighted_avg((segment.avg_logprob, segment.duration) for segment in segments)
+    no_speech_prob = _max_optional(segment.no_speech_prob for segment in segments)
+    compression_ratio = _max_optional(segment.compression_ratio for segment in segments)
+    repetition_score = _repetition_score(text)
+    ngram_repetition_score = _ngram_repetition_score(text)
+
+    issues: list[QualityIssue] = []
+
+    def add_issue(code: str, severity: QualityIssueSeverity, message: str, score_delta: int) -> None:
+        issues.append(QualityIssue(code=code, severity=severity, message=message, score_delta=score_delta))
+
+    if not segments or not text:
+        if audio_features.speech_ratio < 0.02:
+            add_issue("empty_silence", QualityIssueSeverity.INFO, "No text decoded from a near-silent chunk.", 0)
+            return QualityDecision(
+                status=QualityDecisionStatus.PASS,
+                score=100,
+                reasons=["empty_near_silence"],
+                flags=[],
+                issues=issues,
+                detected_language=audio_features.detected_language,
+                language_probability=audio_features.language_probability,
+            )
+        add_issue("empty_decode", QualityIssueSeverity.WARNING, "Chunk has speech activity but ASR returned no text.", 18)
+
+    if avg_logprob is not None and avg_logprob < -1.05:
+        add_issue("low_confidence", QualityIssueSeverity.WARNING, f"avg_logprob={avg_logprob:.3f} is below threshold.", 14)
+
+    if no_speech_prob is not None and no_speech_prob > 0.72:
+        severity = QualityIssueSeverity.DANGER if audio_features.speech_ratio < 0.08 else QualityIssueSeverity.WARNING
+        add_issue(
+            "possible_no_speech_hallucination",
+            severity,
+            f"no_speech_prob={no_speech_prob:.3f}, speech_ratio={audio_features.speech_ratio:.3f}.",
+            24 if severity == QualityIssueSeverity.DANGER else 14,
+        )
+
+    # The pair is much stronger than either metric alone.
+    if avg_logprob is not None and no_speech_prob is not None and avg_logprob < -0.95 and no_speech_prob > 0.68:
+        add_issue(
+            "low_confidence_on_probable_silence",
+            QualityIssueSeverity.DANGER,
+            f"Low confidence on probable silence: avg_logprob={avg_logprob:.3f}, no_speech_prob={no_speech_prob:.3f}.",
+            30,
+        )
+
+    if compression_ratio is not None and compression_ratio > 2.38:
+        add_issue(
+            "high_compression_ratio",
+            QualityIssueSeverity.WARNING,
+            f"compression_ratio={compression_ratio:.3f} suggests repetitive or over-compressed output.",
+            16,
+        )
+
+    if repetition_score > 0.34:
+        add_issue(
+            "repetition_risk",
+            QualityIssueSeverity.WARNING,
+            f"Single-token repetition score={repetition_score:.3f}.",
+            16,
+        )
+
+    if ngram_repetition_score > 0.20:
+        add_issue(
+            "ngram_repetition_risk",
+            QualityIssueSeverity.DANGER if ngram_repetition_score > 0.32 else QualityIssueSeverity.WARNING,
+            f"Repeated 3-gram score={ngram_repetition_score:.3f}.",
+            26 if ngram_repetition_score > 0.32 else 15,
+        )
+
+    if words_per_second > 6.7 or chars_per_second > 44:
+        add_issue(
+            "length_duration_mismatch",
+            QualityIssueSeverity.DANGER if words_per_second > 9.0 or chars_per_second > 62 else QualityIssueSeverity.WARNING,
+            f"Text density is too high for audio duration: {words_per_second:.2f} words/s, {chars_per_second:.2f} chars/s.",
+            26 if words_per_second > 9.0 or chars_per_second > 62 else 16,
+        )
+
+    if 0 < audio_features.speech_ratio < 0.05 and word_count >= 6:
+        add_issue(
+            "silence_drop_candidate",
+            QualityIssueSeverity.DANGER,
+            f"Chunk is almost silent but generated {word_count} words.",
+            32,
+        )
+
+    language_issue = _language_drift_issue(text, audio_features)
+    if language_issue is not None:
+        issues.append(language_issue)
+
+    score = max(0, 100 - sum(issue.score_delta for issue in issues))
+    flags = sorted({issue.code for issue in issues if issue.severity != QualityIssueSeverity.INFO})
+    danger_count = sum(1 for issue in issues if issue.severity == QualityIssueSeverity.DANGER)
+
+    silence_drop = (
+        bool(text)
+        and audio_features.speech_ratio < 0.045
+        and (
+            (no_speech_prob is not None and no_speech_prob > 0.82)
+            or any(issue.code == "silence_drop_candidate" for issue in issues)
+        )
+        and (avg_logprob is None or avg_logprob < -0.85)
+    )
+
+    if silence_drop:
+        status = QualityDecisionStatus.SILENCE_DROP
+    elif danger_count > 0 or score < 74 or any(flag in RETRY_FLAGS for flag in flags):
+        status = QualityDecisionStatus.NEEDS_RETRY
+    else:
+        status = QualityDecisionStatus.PASS
+
+    return QualityDecision(
+        status=status,
+        score=score,
+        reasons=[issue.message for issue in issues],
+        flags=flags,
+        issues=issues,
+        avg_logprob=avg_logprob,
+        no_speech_prob=no_speech_prob,
+        compression_ratio=compression_ratio,
+        detected_language=audio_features.detected_language,
+        language_probability=audio_features.language_probability,
+        word_count=word_count,
+        words_per_second=words_per_second,
+        chars_per_second=chars_per_second,
+        repetition_score=repetition_score,
+        ngram_repetition_score=ngram_repetition_score,
+        retry_recommended=status == QualityDecisionStatus.NEEDS_RETRY,
+        silence_drop=silence_drop,
+    )
 
 
 def _classify_risk_level(score: int) -> str:
@@ -182,6 +475,9 @@ def add_quality_flags(segments: list[TranscriptSegment]) -> list[TranscriptSegme
 
         if _repetition_score(text) > 0.35:
             flags.append("repetition_risk")
+
+        if _ngram_repetition_score(text) > 0.22:
+            flags.append("ngram_repetition_risk")
 
         if 0 < segment.duration < 0.35 and len(text.strip()) > 15:
             flags.append("very_short_segment")
