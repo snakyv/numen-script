@@ -8,8 +8,9 @@ from typing import Any, Callable
 from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.asr_orchestrator import ASROrchestrator
+from app.core.micro_rescue import MicroRescueController
 from app.core.exceptions import OptionalFeatureError
-from app.core.models import AudioPreparationReport, PipelineStageTimings, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
+from app.core.models import AudioPreparationReport, MicroRescueBudget, PipelineStageTimings, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
 from app.core.profile_selector import AdaptiveProfileSelector
 from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
@@ -241,6 +242,7 @@ class LocalTranscriber:
         pipeline_telemetry: PipelineTelemetry | None = None,
         diarization_report: dict[str, Any] | None = None,
         segmentation_report: dict[str, Any] | None = None,
+        micro_rescue_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             **self.runtime.to_dict(),
@@ -260,6 +262,12 @@ class LocalTranscriber:
             "realtime_retry_only_danger": self.config.realtime_retry_only_danger,
             "realtime_confidence_retry_budget": self.config.realtime_confidence_retry_budget,
             "realtime_compact_chunking": self.config.realtime_compact_chunking,
+            "realtime_micro_rescue": self.config.realtime_micro_rescue,
+            "realtime_max_micro_rescues_per_job": self.config.realtime_max_micro_rescues_per_job,
+            "realtime_max_micro_rescue_seconds_total": self.config.realtime_max_micro_rescue_seconds_total,
+            "realtime_max_micro_rescue_segment_seconds": self.config.realtime_max_micro_rescue_segment_seconds,
+            "realtime_micro_rescue_beam_size": self.config.realtime_micro_rescue_beam_size,
+            "realtime_micro_rescue_best_of": self.config.realtime_micro_rescue_best_of,
         }
 
         if quality_summary is not None:
@@ -282,6 +290,9 @@ class LocalTranscriber:
 
         if segmentation_report is not None:
             payload["segmentation_report"] = segmentation_report
+
+        if micro_rescue_report is not None:
+            payload["micro_rescue"] = micro_rescue_report
 
         if self.config.adaptive_strategy is not None:
             payload["adaptive_strategy"] = self.config.adaptive_strategy.to_dict()
@@ -819,6 +830,52 @@ class LocalTranscriber:
             )
             stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
 
+            micro_rescue_report: dict[str, Any] | None = None
+            micro_rescue_started = time.perf_counter()
+            if self.runtime.profile_name == "realtime_quality" and self.config.realtime_micro_rescue:
+                if decoded_audio is None:
+                    self._emit_event("micro_rescue", "Micro-rescue skipped: in-memory audio is not available.")
+                    micro_rescue_report = {
+                        "enabled": False,
+                        "disabled_by": "in_memory_audio_unavailable",
+                        "attempted": 0,
+                        "replaced": 0,
+                        "dropped": 0,
+                        "rejected": 0,
+                        "items": [],
+                    }
+                else:
+                    self._emit_event("micro_rescue", "Running selective language-drift micro-rescue.")
+                    controller = MicroRescueController(engine=self.engine, config=self.config, logger=self.logger)
+                    budget = MicroRescueBudget(
+                        max_rescues_per_job=self.config.realtime_max_micro_rescues_per_job,
+                        max_total_audio_seconds=self.config.realtime_max_micro_rescue_seconds_total,
+                        max_segment_seconds=self.config.realtime_max_micro_rescue_segment_seconds,
+                    )
+                    merged_segments, micro_report = controller.run(
+                        audio=decoded_audio,
+                        sample_rate=self.config.sample_rate,
+                        segments=merged_segments,
+                        file_language=first_language or (None if self.runtime.language == "auto" else self.runtime.language),
+                        language_probability=first_language_probability,
+                        budget=budget,
+                    )
+                    micro_rescue_report = micro_report.to_dict()
+                    asr_inference_seconds_total += float(micro_rescue_report.get("inference_seconds", 0.0) or 0.0)
+                    self._emit_event(
+                        "micro_rescue",
+                        f"Micro-rescue done: attempted={micro_rescue_report.get('attempted', 0)}, replaced={micro_rescue_report.get('replaced', 0)}, dropped={micro_rescue_report.get('dropped', 0)}.",
+                    )
+                    postprocess_started = time.perf_counter()
+                    merged_segments = self._postprocess_segments(
+                        merged_segments,
+                        split_sentences=True,
+                        refine=True,
+                        respect_speaker=False,
+                    )
+                    stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
+            stage_timings.micro_rescue_seconds = time.perf_counter() - micro_rescue_started
+
             confidence_retry_started = time.perf_counter()
             realtime_confidence_budget = self.config.realtime_confidence_retry_budget if self.runtime.profile_name == "realtime_quality" else self.config.confidence_retry_max_segments
             if self.runtime.profile_name == "realtime_quality" and realtime_confidence_budget <= 0:
@@ -938,6 +995,7 @@ class LocalTranscriber:
                 stage_timings=stage_timings.to_dict(),
                 retry_budget=asr_orchestrator.retry_budget.to_dict(),
                 speed_state=asr_orchestrator.speed_state.to_dict(),
+                micro_rescue=micro_rescue_report or {},
             )
 
             self._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
@@ -963,6 +1021,7 @@ class LocalTranscriber:
                     pipeline_telemetry=pipeline_telemetry,
                     diarization_report=diarization_report,
                     segmentation_report=segmentation_report,
+                    micro_rescue_report=micro_rescue_report,
                 ),
                 created_at_utc=now_utc_iso(),
                 audio_quality=audio_quality,
@@ -991,6 +1050,7 @@ class LocalTranscriber:
             manifest["chunk_telemetry"] = chunk_telemetry
             manifest["diarization_report"] = diarization_report
             manifest["segmentation_report"] = segmentation_report
+            manifest["micro_rescue_report"] = micro_rescue_report
             manifest["adaptive_strategy"] = None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
             store.save(manifest)
             self._emit_event("completed", "Pipeline completed and manifest saved.")

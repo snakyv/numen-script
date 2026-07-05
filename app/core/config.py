@@ -430,6 +430,16 @@ class AppConfig:
     realtime_compact_merge_gap_seconds: float
     realtime_compact_max_chunk_seconds: float
     realtime_compact_min_chunk_seconds: float
+    realtime_micro_rescue: bool
+    realtime_max_micro_rescues_per_job: int
+    realtime_max_micro_rescue_seconds_total: float
+    realtime_max_micro_rescue_segment_seconds: float
+    realtime_micro_rescue_padding_before_seconds: float
+    realtime_micro_rescue_padding_after_seconds: float
+    realtime_micro_rescue_beam_size: int
+    realtime_micro_rescue_best_of: int
+    realtime_micro_rescue_temperature: float
+    realtime_micro_rescue_min_score_improvement: int
     adaptive_strategy: TranscriptionStrategy | None
     explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
@@ -525,6 +535,16 @@ class AppConfig:
             realtime_compact_merge_gap_seconds=_env_float("REALTIME_COMPACT_MERGE_GAP_SECONDS", 2.4),
             realtime_compact_max_chunk_seconds=_env_float("REALTIME_COMPACT_MAX_CHUNK_SECONDS", 18.0),
             realtime_compact_min_chunk_seconds=_env_float("REALTIME_COMPACT_MIN_CHUNK_SECONDS", 1.0),
+            realtime_micro_rescue=_env_bool("REALTIME_MICRO_RESCUE", True),
+            realtime_max_micro_rescues_per_job=_env_int("REALTIME_MAX_MICRO_RESCUES_PER_JOB", 2),
+            realtime_max_micro_rescue_seconds_total=_env_float("REALTIME_MAX_MICRO_RESCUE_SECONDS_TOTAL", 8.0),
+            realtime_max_micro_rescue_segment_seconds=_env_float("REALTIME_MAX_MICRO_RESCUE_SEGMENT_SECONDS", 4.5),
+            realtime_micro_rescue_padding_before_seconds=_env_float("REALTIME_MICRO_RESCUE_PADDING_BEFORE_SECONDS", 0.25),
+            realtime_micro_rescue_padding_after_seconds=_env_float("REALTIME_MICRO_RESCUE_PADDING_AFTER_SECONDS", 0.35),
+            realtime_micro_rescue_beam_size=_env_int("REALTIME_MICRO_RESCUE_BEAM_SIZE", 2),
+            realtime_micro_rescue_best_of=_env_int("REALTIME_MICRO_RESCUE_BEST_OF", 1),
+            realtime_micro_rescue_temperature=_env_float("REALTIME_MICRO_RESCUE_TEMPERATURE", 0.0),
+            realtime_micro_rescue_min_score_improvement=_env_int("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT", 8),
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
@@ -587,6 +607,16 @@ class AppConfig:
             "realtime_compact_merge_gap_seconds",
             "realtime_compact_max_chunk_seconds",
             "realtime_compact_min_chunk_seconds",
+            "realtime_micro_rescue",
+            "realtime_max_micro_rescues_per_job",
+            "realtime_max_micro_rescue_seconds_total",
+            "realtime_max_micro_rescue_segment_seconds",
+            "realtime_micro_rescue_padding_before_seconds",
+            "realtime_micro_rescue_padding_after_seconds",
+            "realtime_micro_rescue_beam_size",
+            "realtime_micro_rescue_best_of",
+            "realtime_micro_rescue_temperature",
+            "realtime_micro_rescue_min_score_improvement",
         }
         explicit = set(self.explicit_overrides)
 
@@ -692,6 +722,24 @@ class AppConfig:
             raise ValueError("REALTIME_COMPACT_MAX_CHUNK_SECONDS must be >= 3.")
         if self.realtime_compact_min_chunk_seconds < 0.25:
             raise ValueError("REALTIME_COMPACT_MIN_CHUNK_SECONDS must be >= 0.25.")
+        if self.realtime_max_micro_rescues_per_job < 0:
+            raise ValueError("REALTIME_MAX_MICRO_RESCUES_PER_JOB must be >= 0.")
+        if self.realtime_max_micro_rescue_seconds_total < 0:
+            raise ValueError("REALTIME_MAX_MICRO_RESCUE_SECONDS_TOTAL must be >= 0.")
+        if self.realtime_max_micro_rescue_segment_seconds < 0.25:
+            raise ValueError("REALTIME_MAX_MICRO_RESCUE_SEGMENT_SECONDS must be >= 0.25.")
+        if self.realtime_micro_rescue_padding_before_seconds < 0:
+            raise ValueError("REALTIME_MICRO_RESCUE_PADDING_BEFORE_SECONDS must be >= 0.")
+        if self.realtime_micro_rescue_padding_after_seconds < 0:
+            raise ValueError("REALTIME_MICRO_RESCUE_PADDING_AFTER_SECONDS must be >= 0.")
+        if self.realtime_micro_rescue_beam_size < 1:
+            raise ValueError("REALTIME_MICRO_RESCUE_BEAM_SIZE must be >= 1.")
+        if self.realtime_micro_rescue_best_of < 1:
+            raise ValueError("REALTIME_MICRO_RESCUE_BEST_OF must be >= 1.")
+        if self.realtime_micro_rescue_temperature < 0:
+            raise ValueError("REALTIME_MICRO_RESCUE_TEMPERATURE must be >= 0.")
+        if self.realtime_micro_rescue_min_score_improvement < 0:
+            raise ValueError("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT must be >= 0.")
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
         if self.max_upload_bytes < 1024 * 1024:

@@ -95,6 +95,9 @@ class FasterWhisperEngine(ASREngine):
         }
 
         if decode_options is not None:
+            if decode_options.language is not None:
+                override_language = decode_options.language.strip().lower()
+                kwargs["language"] = None if override_language in {"", "auto"} else override_language
             if decode_options.temperature is not None:
                 kwargs["temperature"] = decode_options.temperature
             if decode_options.beam_size is not None:

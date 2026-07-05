@@ -240,6 +240,7 @@ class QualityDecisionStatus(StrEnum):
     REVIEW_ONLY = "REVIEW_ONLY"
     NEEDS_RETRY = "NEEDS_RETRY"
     SILENCE_DROP = "SILENCE_DROP"
+    MICRO_RESCUE_CANDIDATE = "MICRO_RESCUE_CANDIDATE"
 
 
 class QualityGateSeverity(StrEnum):
@@ -254,6 +255,7 @@ class QualityGateSeverity(StrEnum):
     REVIEW_ONLY = "REVIEW_ONLY"
     NEEDS_RETRY = "DANGER_RETRY"
     SILENCE_DROP = "SILENCE_DROP"
+    MICRO_RESCUE_CANDIDATE = "MICRO_RESCUE_CANDIDATE"
 
 
 class QualityIssueSeverity(StrEnum):
@@ -450,6 +452,7 @@ class PipelineStageTimings:
     diarization_seconds: float = 0.0
     summary_seconds: float = 0.0
     export_seconds: float = 0.0
+    micro_rescue_seconds: float = 0.0
 
     def add_from_chunk_stats(self, stats: dict[str, Any]) -> None:
         orchestrator = stats.get("orchestrator", {}) if isinstance(stats.get("orchestrator"), dict) else {}
@@ -477,6 +480,7 @@ class ASRDecodeOptions:
     condition_on_previous_text: bool | None = None
     initial_prompt: str | None = None
     vad_filter: bool | None = None
+    language: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -529,6 +533,182 @@ class ASRChunkResult:
 
 
 @dataclass(slots=True)
+class TargetLanguagePolicy:
+    """File-level language policy used by realtime micro-rescue.
+
+    It is intentionally soft: language drift is not deleted by default. The
+    policy only helps identify short, low-confidence foreign-script fragments
+    that are likely Whisper hallucinations inside a mostly single-language file.
+    """
+
+    file_language: str | None
+    language_probability: float | None = None
+    expected_scripts: tuple[str, ...] = ()
+    min_language_probability: float = 0.68
+    strict: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.file_language and self.file_language != "auto" and self.expected_scripts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self) | {"enabled": self.enabled}
+
+
+@dataclass(slots=True)
+class MicroRescueBudget:
+    """Hard resource budget for surgical segment-level rescue.
+
+    The budget is separate from the ASR chunk retry budget. It prevents the
+    realtime profile from regressing into the old retry storm while still
+    allowing one or two targeted fixes for short language-drift hallucinations.
+    """
+
+    max_rescues_per_job: int
+    max_total_audio_seconds: float
+    max_segment_seconds: float
+    used_rescues: int = 0
+    used_audio_seconds: float = 0.0
+
+    @property
+    def remaining_rescues(self) -> int:
+        return max(0, self.max_rescues_per_job - self.used_rescues)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining_rescues <= 0 or self.used_audio_seconds >= self.max_total_audio_seconds
+
+    def allow(self, duration_seconds: float) -> bool:
+        duration = max(0.0, float(duration_seconds))
+        if self.exhausted:
+            return False
+        if duration <= 0 or duration > self.max_segment_seconds:
+            return False
+        return self.used_audio_seconds + duration <= self.max_total_audio_seconds
+
+    def consume(self, duration_seconds: float) -> None:
+        self.used_rescues = min(self.max_rescues_per_job, self.used_rescues + 1)
+        self.used_audio_seconds = min(
+            self.max_total_audio_seconds,
+            self.used_audio_seconds + max(0.0, float(duration_seconds)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_rescues_per_job": self.max_rescues_per_job,
+            "max_total_audio_seconds": round(self.max_total_audio_seconds, 4),
+            "max_segment_seconds": round(self.max_segment_seconds, 4),
+            "used_rescues": self.used_rescues,
+            "used_audio_seconds": round(self.used_audio_seconds, 4),
+            "remaining_rescues": self.remaining_rescues,
+            "exhausted": self.exhausted,
+        }
+
+
+@dataclass(slots=True)
+class MicroRescueCandidate:
+    """One suspicious segment selected for in-memory micro-rescue."""
+
+    segment_id: int
+    start: float
+    end: float
+    text: str
+    reasons: list[str] = field(default_factory=list)
+    risk_score: int = 0
+    dominant_script: str | None = None
+    detected_language: str | None = None
+    language_probability: float | None = None
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "segment_id": self.segment_id,
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "duration": round(self.duration, 3),
+            "text_preview": self.text.strip()[:120],
+            "reasons": list(self.reasons),
+            "risk_score": self.risk_score,
+            "dominant_script": self.dominant_script,
+            "detected_language": self.detected_language,
+            "language_probability": self.language_probability,
+        }
+
+
+@dataclass(slots=True)
+class MicroRescueDecision:
+    """Result of one micro-rescue attempt."""
+
+    segment_id: int
+    status: str
+    original_text: str
+    rescue_text: str | None = None
+    reason: str = "not_attempted"
+    original_avg_logprob: float | None = None
+    rescue_avg_logprob: float | None = None
+    original_no_speech_prob: float | None = None
+    rescue_no_speech_prob: float | None = None
+    rescue_language: str | None = None
+    rescue_language_probability: float | None = None
+    inference_seconds: float = 0.0
+    candidate: MicroRescueCandidate | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "segment_id": self.segment_id,
+            "status": self.status,
+            "original_text_preview": self.original_text.strip()[:160],
+            "rescue_text_preview": None if self.rescue_text is None else self.rescue_text.strip()[:160],
+            "reason": self.reason,
+            "original_avg_logprob": self.original_avg_logprob,
+            "rescue_avg_logprob": self.rescue_avg_logprob,
+            "original_no_speech_prob": self.original_no_speech_prob,
+            "rescue_no_speech_prob": self.rescue_no_speech_prob,
+            "rescue_language": self.rescue_language,
+            "rescue_language_probability": self.rescue_language_probability,
+            "inference_seconds": round(self.inference_seconds, 4),
+            "candidate": None if self.candidate is None else self.candidate.to_dict(),
+        }
+
+
+@dataclass(slots=True)
+class MicroRescueReport:
+    """Aggregate telemetry for Realtime Quality Cascade v3."""
+
+    enabled: bool
+    candidates: int = 0
+    attempted: int = 0
+    replaced: int = 0
+    dropped: int = 0
+    rejected: int = 0
+    skipped: int = 0
+    seconds_total: float = 0.0
+    inference_seconds: float = 0.0
+    budget: dict[str, Any] = field(default_factory=dict)
+    target_language_policy: dict[str, Any] = field(default_factory=dict)
+    items: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "candidates": self.candidates,
+            "attempted": self.attempted,
+            "replaced": self.replaced,
+            "dropped": self.dropped,
+            "rejected": self.rejected,
+            "skipped": self.skipped,
+            "seconds_total": round(self.seconds_total, 4),
+            "inference_seconds": round(self.inference_seconds, 4),
+            "budget": self.budget,
+            "target_language_policy": self.target_language_policy,
+            "items": list(self.items),
+        }
+
+
+@dataclass(slots=True)
 class HardwareResources:
     """Runtime hardware snapshot used by adaptive profile selection."""
 
@@ -566,6 +746,7 @@ class PipelineTelemetry:
     stage_timings: dict[str, Any] = field(default_factory=dict)
     retry_budget: dict[str, Any] = field(default_factory=dict)
     speed_state: dict[str, Any] = field(default_factory=dict)
+    micro_rescue: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

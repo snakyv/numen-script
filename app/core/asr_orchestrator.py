@@ -133,7 +133,7 @@ class ASROrchestrator:
         best_attempt = primary_attempt
 
         match str(primary_attempt.decision.status):
-            case "PASS" | "REVIEW_ONLY" | "SILENCE_DROP":
+            case "PASS" | "REVIEW_ONLY" | "MICRO_RESCUE_CANDIDATE" | "SILENCE_DROP":
                 final_attempt = primary_attempt
             case "NEEDS_RETRY":
                 if self._should_escalate(primary_attempt.decision):
@@ -456,6 +456,8 @@ class ASROrchestrator:
                 status_penalty = 0
             case "REVIEW_ONLY":
                 status_penalty = 1
+            case "MICRO_RESCUE_CANDIDATE":
+                status_penalty = 1
             case "NEEDS_RETRY":
                 status_penalty = 2
             case "SILENCE_DROP":
@@ -472,6 +474,9 @@ class ASROrchestrator:
             gate_flags.add("orchestrator_retry_used")
         if str(decision.status) == QualityDecisionStatus.REVIEW_ONLY.value:
             gate_flags.add("orchestrator_review")
+        if str(decision.status) == QualityDecisionStatus.MICRO_RESCUE_CANDIDATE.value:
+            gate_flags.add("orchestrator_review")
+            gate_flags.add("micro_rescue_candidate")
         if str(decision.status) == QualityDecisionStatus.NEEDS_RETRY.value:
             gate_flags.add("orchestrator_retry_candidate")
         if str(decision.status) == QualityDecisionStatus.SILENCE_DROP.value:
@@ -490,6 +495,9 @@ class ASROrchestrator:
             final_flags.add("orchestrator_retry_used")
         if str(decision.status) == QualityDecisionStatus.REVIEW_ONLY.value:
             final_flags.add("orchestrator_review")
+        elif str(decision.status) == QualityDecisionStatus.MICRO_RESCUE_CANDIDATE.value:
+            final_flags.add("orchestrator_review")
+            final_flags.add("micro_rescue_candidate")
         elif str(decision.status) == QualityDecisionStatus.NEEDS_RETRY.value:
             final_flags.add("orchestrator_danger")
             if decision.retry_blocked_reason:

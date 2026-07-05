@@ -35,6 +35,9 @@ class PerformanceMetrics:
     audio_duration_seconds: float
     rtf: float
     inference_seconds: float | None = None
+    micro_rescue_attempted: int = 0
+    micro_rescue_replaced: int = 0
+    micro_rescue_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,6 +160,9 @@ def calculate_performance_metrics(
     processing_seconds: float,
     audio_duration_seconds: float,
     inference_seconds: float | None = None,
+    micro_rescue_attempted: int = 0,
+    micro_rescue_replaced: int = 0,
+    micro_rescue_seconds: float = 0.0,
 ) -> PerformanceMetrics:
     """Build runtime metrics for a benchmark case."""
 
@@ -165,4 +171,7 @@ def calculate_performance_metrics(
         audio_duration_seconds=round(float(audio_duration_seconds), 4),
         rtf=round(calculate_rtf(processing_seconds, audio_duration_seconds), 6),
         inference_seconds=None if inference_seconds is None else round(float(inference_seconds), 4),
+        micro_rescue_attempted=max(0, int(micro_rescue_attempted)),
+        micro_rescue_replaced=max(0, int(micro_rescue_replaced)),
+        micro_rescue_seconds=round(float(micro_rescue_seconds), 4),
     )

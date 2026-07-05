@@ -13,6 +13,8 @@ from app.core.models import (
     QualityGateSeverity,
     QualityIssue,
     QualityIssueSeverity,
+    MicroRescueCandidate,
+    TargetLanguagePolicy,
     TranscriptSegment,
 )
 
@@ -26,6 +28,8 @@ HALLUCINATION_FLAGS = {
     "language_drift_risk",
     "context_poisoning_risk",
     "silence_drop_candidate",
+    "micro_rescue_candidate",
+    "micro_rescue_dropped_hallucination",
 }
 
 LOW_CONFIDENCE_FLAGS = {
@@ -49,6 +53,8 @@ WARNING_FLAGS = {
     "orchestrator_retry_used",
     "orchestrator_retry_not_better",
     "orchestrator_danger",
+    "micro_rescue_candidate",
+    "micro_rescue_rejected",
 }
 
 RETRY_FLAGS = {
@@ -63,6 +69,8 @@ RETRY_FLAGS = {
     "language_drift_risk",
     "context_poisoning_risk",
     "orchestrator_danger",
+    "micro_rescue_candidate",
+    "micro_rescue_rejected",
 }
 
 _WORD_RE = re.compile(r"[\wА-Яа-яЁёІіЇїЄєҐґ]+", re.UNICODE)
@@ -166,6 +174,123 @@ def _dominant_script(text: str) -> str | None:
     }
     script, count = max(counts.items(), key=lambda item: item[1])
     return script if count >= 4 else None
+
+
+
+
+def dominant_script(text: str) -> str | None:
+    """Return the dominant writing system for language-policy checks."""
+
+    return _dominant_script(text)
+
+
+def expected_scripts_for_language(language: str | None) -> tuple[str, ...]:
+    """Return expected scripts for a Whisper language code."""
+
+    if not language:
+        return ()
+    return tuple(sorted(_LANG_SCRIPT_HINTS.get(language.lower().strip(), set())))
+
+
+def build_target_language_policy(
+    file_language: str | None,
+    language_probability: float | None,
+    *,
+    strict: bool = False,
+) -> TargetLanguagePolicy:
+    """Create a soft file-level language policy for micro-rescue.
+
+    The policy is disabled for `auto`/unknown languages or languages without a
+    script hint. This avoids over-correcting genuinely multilingual files.
+    """
+
+    normalized = (file_language or "").lower().strip() or None
+    if normalized == "auto":
+        normalized = None
+    scripts = expected_scripts_for_language(normalized)
+    return TargetLanguagePolicy(
+        file_language=normalized,
+        language_probability=language_probability,
+        expected_scripts=scripts,
+        min_language_probability=0.68,
+        strict=strict,
+    )
+
+
+def _script_mismatch(text: str, policy: TargetLanguagePolicy) -> tuple[bool, str | None]:
+    script = dominant_script(text)
+    if not script or not policy.expected_scripts:
+        return False, script
+    return script not in set(policy.expected_scripts), script
+
+
+def evaluate_micro_rescue_candidate(
+    segment: TranscriptSegment,
+    policy: TargetLanguagePolicy,
+    *,
+    max_segment_seconds: float = 4.5,
+) -> MicroRescueCandidate | None:
+    """Return a surgical rescue candidate for suspicious short language drift.
+
+    This intentionally combines multiple weak signals. A short English phrase in
+    a Russian file is REVIEW_ONLY when it is a common utterance; it becomes a
+    micro-rescue candidate only when script drift is paired with weak confidence,
+    elevated no-speech probability, or prior orchestrator language-drift flags.
+    """
+
+    text = (segment.text or "").strip()
+    if not text or not policy.enabled:
+        return None
+    if segment.duration <= 0 or segment.duration > max_segment_seconds:
+        return None
+
+    mismatch, script = _script_mismatch(text, policy)
+    if not mismatch:
+        return None
+
+    # Common short code-switching phrases are protected. Other short foreign-
+    # script fragments remain eligible because these are exactly where Whisper
+    # often hallucinates language drift on noise/silence.
+    if _looks_like_common_short_utterance(text):
+        return None
+
+    flags = set(segment.quality_flags)
+    avg_logprob = segment.avg_logprob
+    no_speech_prob = segment.no_speech_prob
+
+    reasons: list[str] = [
+        f"dominant_script={script} does not match expected={list(policy.expected_scripts)}",
+    ]
+    risk_score = 5
+
+    if avg_logprob is not None and avg_logprob < -0.85:
+        reasons.append(f"avg_logprob={avg_logprob:.3f} is weak for a short foreign-script segment")
+        risk_score += 4
+    if no_speech_prob is not None and no_speech_prob > 0.25:
+        reasons.append(f"no_speech_prob={no_speech_prob:.3f} is elevated")
+        risk_score += 3
+    if "language_drift_risk" in flags or "orchestrator_review" in flags:
+        reasons.append("upstream quality gate already flagged language drift/review")
+        risk_score += 4
+    if len(_tokens(text)) <= 4:
+        reasons.append("very short segment: cheap surgical rescue is safe")
+        risk_score += 2
+
+    # Do not spend micro-rescue on mild, confident code switching.
+    if risk_score < 9:
+        return None
+
+    return MicroRescueCandidate(
+        segment_id=segment.id,
+        start=segment.start,
+        end=segment.end,
+        text=text,
+        reasons=reasons,
+        risk_score=risk_score,
+        dominant_script=script,
+        detected_language=None,
+        language_probability=policy.language_probability,
+    )
 
 
 def _language_drift_issue(text: str, features: ChunkQualityAudioFeatures) -> QualityIssue | None:
@@ -281,6 +406,33 @@ def _looks_like_short_real_speech(text: str) -> bool:
         return True
     # Short real phrases often have sane density and no repetition.
     return len(words) <= 4 and _repetition_score(text) < 0.34 and _ngram_repetition_score(text) == 0.0
+
+
+
+
+def _looks_like_common_short_utterance(text: str) -> bool:
+    words = _tokens(text)
+    normalized = " ".join(words)
+    return normalized in {
+        "thank you",
+        "thanks",
+        "all right",
+        "alright",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "hello",
+        "hi",
+        "ну да",
+        "да",
+        "нет",
+        "ладно",
+        "хорошо",
+        "спасибо",
+        "ага",
+        "угу",
+    }
 
 
 def evaluate_chunk_quality(
@@ -400,12 +552,37 @@ def evaluate_chunk_quality(
         add_issue("silence_drop_candidate", QualityIssueSeverity.DANGER, f"Chunk is almost silent but generated {word_count} words.", 32)
 
     language_issue = _language_drift_issue(text, audio_features)
+    micro_rescue_candidate = False
     if language_issue is not None:
         # Short common phrases are often code-switching or UI/game speech. Keep
         # them review-only unless combined with strong silence/confidence signals.
         if short_real_speech and language_issue.severity == QualityIssueSeverity.WARNING:
             language_issue.score_delta = min(language_issue.score_delta, 6)
         issues.append(language_issue)
+
+        policy = build_target_language_policy(
+            audio_features.expected_language or audio_features.previous_language,
+            audio_features.language_probability,
+        )
+        mismatch, _script = _script_mismatch(text, policy)
+        if (
+            policy.enabled
+            and mismatch
+            and total_duration <= 4.5
+            and not short_real_speech
+            and (
+                (avg_logprob is not None and avg_logprob < -0.85)
+                or (no_speech_prob is not None and no_speech_prob > 0.25)
+                or (audio_features.language_probability is None or audio_features.language_probability < 0.68)
+            )
+        ):
+            micro_rescue_candidate = True
+            add_issue(
+                "micro_rescue_candidate",
+                QualityIssueSeverity.WARNING,
+                "Short language-drift segment selected for realtime micro-rescue.",
+                6,
+            )
 
     danger_count = sum(1 for issue in issues if issue.severity == QualityIssueSeverity.DANGER)
     warning_count = sum(1 for issue in issues if issue.severity == QualityIssueSeverity.WARNING)
@@ -440,6 +617,9 @@ def evaluate_chunk_quality(
     if silence_drop:
         status = QualityDecisionStatus.SILENCE_DROP
         severity = QualityGateSeverity.SILENCE_DROP
+    elif micro_rescue_candidate and not combined_danger:
+        status = QualityDecisionStatus.MICRO_RESCUE_CANDIDATE
+        severity = QualityGateSeverity.MICRO_RESCUE_CANDIDATE
     elif combined_danger:
         status = QualityDecisionStatus.NEEDS_RETRY
         severity = QualityGateSeverity.NEEDS_RETRY
@@ -470,7 +650,7 @@ def evaluate_chunk_quality(
         retry_recommended=status == QualityDecisionStatus.NEEDS_RETRY,
         silence_drop=silence_drop,
         danger_retry=status == QualityDecisionStatus.NEEDS_RETRY,
-        review_only=status == QualityDecisionStatus.REVIEW_ONLY,
+        review_only=status in {QualityDecisionStatus.REVIEW_ONLY, QualityDecisionStatus.MICRO_RESCUE_CANDIDATE},
     )
 
 def _classify_risk_level(score: int) -> str:
