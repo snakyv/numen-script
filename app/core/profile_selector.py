@@ -12,12 +12,16 @@ class AdaptiveProfileThresholds:
     """Routing thresholds for adaptive profile selection."""
 
     short_audio_seconds: float = 5 * 60
+    realtime_max_auto_seconds: float = 3 * 60
     long_audio_seconds: float = 60 * 60
     gpu_batch_min_seconds: float = 10 * 60
     high_silence_ratio: float = 0.65
     low_speech_ratio: float = 0.35
+    realtime_min_speech_ratio: float = 0.45
+    realtime_max_speech_ratio: float = 0.88
     low_snr_db: float = 10.0
     medium_snr_db: float = 16.0
+    realtime_min_snr_db: float = 14.0
     small_gpu_vram_mb: int = 5500
 
 
@@ -53,6 +57,7 @@ class AdaptiveProfileSelector:
         medium_audio_risk = self._has_medium_audio_risk(audio_quality)
         cuda_available = bool(hardware.cuda_available)
         small_gpu = self._has_small_gpu(hardware)
+        realtime_clean = self._is_realtime_auto_candidate(audio_quality, duration_seconds=duration)
 
         selected_profile = self._select_profile(
             duration_seconds=duration,
@@ -60,6 +65,7 @@ class AdaptiveProfileSelector:
             small_gpu=small_gpu,
             high_audio_risk=high_audio_risk,
             medium_audio_risk=medium_audio_risk,
+            realtime_clean=realtime_clean,
             reasons=reasons,
         )
 
@@ -76,15 +82,22 @@ class AdaptiveProfileSelector:
             reasons.append("CUDA is available, using batched inference for better throughput.")
 
         if selected_profile == "realtime_quality":
-            updates.setdefault("beam_size", 2)
+            updates.setdefault("beam_size", 1)
             updates.setdefault("best_of", 1)
             updates.setdefault("condition_on_previous_text", False)
             updates.setdefault("confidence_retry", False)
-            updates.setdefault("confidence_retry_max_segments", min(config.confidence_retry_max_segments, 2))
+            updates.setdefault("confidence_retry_max_segments", 0)
             updates.setdefault("realtime_quality_cascade", True)
             updates.setdefault("realtime_in_memory_chunks", True)
             updates.setdefault("realtime_target_rtf", 0.85)
-            reasons.append("Short clean file detected, using realtime quality cascade with quality-gated escalation.")
+            updates.setdefault("realtime_primary_beam_size", 1)
+            updates.setdefault("realtime_primary_best_of", 1)
+            updates.setdefault("realtime_max_orchestrator_retries_per_job", 2)
+            updates.setdefault("realtime_max_orchestrator_retries_per_chunk", 1)
+            updates.setdefault("realtime_retry_only_danger", True)
+            updates.setdefault("realtime_confidence_retry_budget", 0)
+            updates.setdefault("realtime_compact_chunking", True)
+            reasons.append("Short low-risk file detected, using realtime quality cascade v2 with strict retry budget.")
 
         if selected_profile == "long_cpu":
             updates.setdefault("chunk_length_seconds", 1200)
@@ -117,6 +130,7 @@ class AdaptiveProfileSelector:
         small_gpu: bool,
         high_audio_risk: bool,
         medium_audio_risk: bool,
+        realtime_clean: bool,
         reasons: list[str],
     ) -> str:
         if duration_seconds >= self.thresholds.long_audio_seconds:
@@ -130,8 +144,11 @@ class AdaptiveProfileSelector:
             if high_audio_risk:
                 reasons.append("Short file with high audio risk detected, selecting max_quality.")
                 return "max_quality"
-            reasons.append("Short clean file detected, selecting realtime_quality for fast first-pass decoding with gated escalation.")
-            return "realtime_quality"
+            if realtime_clean:
+                reasons.append("Short clean low-risk file detected, selecting realtime_quality for strict-budget fast decoding.")
+                return "realtime_quality"
+            reasons.append("Short file is not clean enough for realtime auto mode, selecting balanced.")
+            return "balanced"
 
         if cuda_available and not small_gpu and duration_seconds >= self.thresholds.gpu_batch_min_seconds:
             reasons.append("Medium/long file with CUDA detected, selecting balanced_batch.")
@@ -147,6 +164,31 @@ class AdaptiveProfileSelector:
 
         reasons.append("General-purpose audio detected, selecting balanced.")
         return "balanced"
+
+    def _is_realtime_auto_candidate(self, audio_quality: AudioQualityReport, *, duration_seconds: float) -> bool:
+        """Allow auto→realtime_quality only for clearly safe short audio.
+
+        Realtime mode is a latency profile, not a universal quality profile.
+        Keep balanced as the default for uncertain audio so the faster mode does
+        not surprise users with lower quality on noisy or language-unstable files.
+        """
+
+        if duration_seconds <= 0 or duration_seconds > self.thresholds.realtime_max_auto_seconds:
+            return False
+        if self._has_high_audio_risk(audio_quality) or self._has_medium_audio_risk(audio_quality):
+            return False
+        if audio_quality.risk_level != "low":
+            return False
+        speech_ratio = audio_quality.speech_ratio
+        if speech_ratio is None:
+            return False
+        if not (self.thresholds.realtime_min_speech_ratio <= speech_ratio <= self.thresholds.realtime_max_speech_ratio):
+            return False
+        if audio_quality.estimated_snr_db is not None and audio_quality.estimated_snr_db < self.thresholds.realtime_min_snr_db:
+            return False
+        if audio_quality.clipping_risk or audio_quality.low_volume_risk:
+            return False
+        return True
 
     def _has_high_audio_risk(self, audio_quality: AudioQualityReport) -> bool:
         if audio_quality.risk_level in self.HIGH_RISK_LEVELS:

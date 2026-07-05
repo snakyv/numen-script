@@ -9,7 +9,7 @@ from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.asr_orchestrator import ASROrchestrator
 from app.core.exceptions import OptionalFeatureError
-from app.core.models import AudioPreparationReport, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
+from app.core.models import AudioPreparationReport, PipelineStageTimings, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
 from app.core.profile_selector import AdaptiveProfileSelector
 from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
@@ -195,7 +195,11 @@ class LocalTranscriber:
         durations = [float(chunk.duration) for chunk in chunk_plan]
         return {
             "speech_windows": None if speech_plan is None else speech_plan.to_dict(),
-            "chunking_mode": "vad" if any(getattr(chunk, "source", "time") == "vad" for chunk in chunk_plan) else "time",
+            "chunking_mode": (
+                "vad_compact"
+                if any(getattr(chunk, "source", "time") == "vad_compact" for chunk in chunk_plan)
+                else ("vad" if any(getattr(chunk, "source", "time") == "vad" for chunk in chunk_plan) else "time")
+            ),
             "chunk_count": len(chunk_plan),
             "max_chunk_duration_seconds": round(max(durations), 3) if durations else 0.0,
             "avg_chunk_duration_seconds": round(sum(durations) / len(durations), 3) if durations else 0.0,
@@ -249,6 +253,13 @@ class LocalTranscriber:
             "realtime_quality_cascade": self.config.realtime_quality_cascade,
             "realtime_target_rtf": self.config.realtime_target_rtf,
             "realtime_in_memory_chunks": self.config.realtime_in_memory_chunks,
+            "realtime_primary_beam_size": self.config.realtime_primary_beam_size,
+            "realtime_escalation_beam_size": self.config.realtime_escalation_beam_size,
+            "realtime_max_orchestrator_retries_per_chunk": self.config.realtime_max_orchestrator_retries_per_chunk,
+            "realtime_max_orchestrator_retries_per_job": self.config.realtime_max_orchestrator_retries_per_job,
+            "realtime_retry_only_danger": self.config.realtime_retry_only_danger,
+            "realtime_confidence_retry_budget": self.config.realtime_confidence_retry_budget,
+            "realtime_compact_chunking": self.config.realtime_compact_chunking,
         }
 
         if quality_summary is not None:
@@ -513,9 +524,11 @@ class LocalTranscriber:
 
     def transcribe_file(self, input_file: Path) -> tuple[TranscriptResult, dict[str, Path]]:
         pipeline_started = time.perf_counter()
+        stage_timings = PipelineStageTimings()
         self._emit_event("preparing", "Checking FFmpeg and preparing transcription workspace.")
         check_ffmpeg()
 
+        probe_started = time.perf_counter()
         self._emit_event("probe", "Inspecting media duration and type with FFprobe.")
         original_duration = get_media_duration_seconds(input_file)
         media_kind = detect_media_kind(input_file)
@@ -523,11 +536,18 @@ class LocalTranscriber:
         temp_root = ensure_directory(self.config.temp_dir / sanitize_filename(input_file.stem))
         self._emit_event("probe", "Analyzing audio quality and speech risk before transcription.")
         audio_quality = analyze_audio_quality(input_file, original_duration)
+        stage_timings.probe_seconds = time.perf_counter() - probe_started
+
         adaptive_strategy = self._select_adaptive_strategy_if_needed(input_file=input_file, audio_quality=audio_quality)
         self._ensure_runtime_ready()
+
+        audio_prep_started = time.perf_counter()
         self._emit_event("audio", "Preparing smart audio source and browser preview if needed.")
         source_audio, audio_preparation = self._prepare_audio(input_file, paths, audio_quality)
         transcription_duration = get_media_duration_seconds(source_audio)
+        stage_timings.audio_prep_seconds = time.perf_counter() - audio_prep_started
+
+        vad_started = time.perf_counter()
         self._emit_event("vad", "Starting VAD speech window detection.")
         speech_plan = detect_speech_window_plan(
             source_audio,
@@ -535,16 +555,30 @@ class LocalTranscriber:
             self.config.sample_rate,
             total_duration_seconds=transcription_duration,
         )
-        max_speech_window_seconds = min(30.0, float(self.runtime.vad_max_speech_duration_s or 30.0))
-        self._emit_event("chunking", "Splitting audio into smart VAD-aware chunks.")
+        stage_timings.vad_seconds = time.perf_counter() - vad_started
+
+        chunking_started = time.perf_counter()
+        is_realtime_profile = self.runtime.profile_name == "realtime_quality"
+        chunking_mode = "vad_compact" if is_realtime_profile and self.config.realtime_compact_chunking else "vad"
+        max_speech_window_seconds = (
+            min(float(self.config.realtime_compact_max_chunk_seconds), float(self.runtime.chunk_length_seconds))
+            if chunking_mode == "vad_compact"
+            else min(30.0, float(self.runtime.vad_max_speech_duration_s or 30.0))
+        )
+        self._emit_event("chunking", f"Splitting audio into smart VAD-aware chunks ({chunking_mode}).")
         chunk_plan = build_smart_chunk_plan(
             transcription_duration,
             self.runtime.chunk_length_seconds,
             self.runtime.chunk_overlap_seconds,
             speech_plan=speech_plan,
             max_speech_window_seconds=max_speech_window_seconds,
+            min_chunk_seconds=float(self.config.realtime_compact_min_chunk_seconds) if chunking_mode == "vad_compact" else 0.75,
             merge_gap_seconds=max(0.4, self.runtime.vad_min_silence_duration_ms / 1000.0),
+            chunking_mode=chunking_mode,
+            compact_merge_gap_seconds=self.config.realtime_compact_merge_gap_seconds,
+            compact_max_chunk_seconds=self.config.realtime_compact_max_chunk_seconds,
         )
+        stage_timings.chunking_seconds = time.perf_counter() - chunking_started
         segmentation_report = self._build_segmentation_report(speech_plan, chunk_plan)
         self._emit_event("chunking", f"Chunk plan ready: {len(chunk_plan)} chunk(s), mode={segmentation_report.get('chunking_mode', 'unknown')}.")
 
@@ -646,8 +680,10 @@ class LocalTranscriber:
         )
         if in_memory_chunks_enabled:
             try:
+                audio_decode_started = time.perf_counter()
                 self._emit_event("audio", "Decoding transcription audio once for in-memory chunk slicing.")
                 decoded_audio = decode_audio_to_float32(source_audio, self.config.sample_rate)
+                stage_timings.audio_decode_seconds = time.perf_counter() - audio_decode_started
                 self.logger.info(
                     "Realtime in-memory chunks enabled: samples=%d sample_rate=%d",
                     int(decoded_audio.shape[0]),
@@ -719,6 +755,7 @@ class LocalTranscriber:
                     stats = chunk_result.stats
 
                     asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
+                    stage_timings.add_from_chunk_stats(stats)
                     chunk_telemetry.append({"index": chunk.index, **stats})
 
                     if detected_language and first_language is None:
@@ -772,6 +809,7 @@ class LocalTranscriber:
                     if self.config.privacy_mode:
                         remove_file_silent(chunk_file)
 
+            postprocess_started = time.perf_counter()
             self._emit_event("postprocess", "Merging chunk transcripts and removing duplicate segments.")
             merged_segments = self._postprocess_segments(
                 self._deduplicate_segments(all_segments),
@@ -779,19 +817,45 @@ class LocalTranscriber:
                 refine=True,
                 respect_speaker=False,
             )
+            stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
 
-            self._emit_event("retry", "Checking low-confidence segments for optional confidence retry.")
-            merged_segments, retry_report = self._apply_confidence_retry(
-                source_audio=source_audio,
-                temp_root=temp_root,
-                segments=merged_segments,
-            )
-            merged_segments = self._postprocess_segments(
-                merged_segments,
-                split_sentences=True,
-                refine=True,
-                respect_speaker=False,
-            )
+            confidence_retry_started = time.perf_counter()
+            realtime_confidence_budget = self.config.realtime_confidence_retry_budget if self.runtime.profile_name == "realtime_quality" else self.config.confidence_retry_max_segments
+            if self.runtime.profile_name == "realtime_quality" and realtime_confidence_budget <= 0:
+                retry_report = {
+                    "enabled": False,
+                    "disabled_by": "realtime_quality_strict_retry_budget",
+                    "attempted": 0,
+                    "replaced": 0,
+                    "skipped": len(merged_segments),
+                    "risk_score_before": sum(segment_risk_score(segment) for segment in merged_segments),
+                    "risk_score_after": sum(segment_risk_score(segment) for segment in merged_segments),
+                    "retry_improvement": 0,
+                    "items": [],
+                }
+                self._emit_event("retry", "Legacy confidence retry disabled for realtime_quality; orchestrator retry budget already applied.")
+            else:
+                original_limit = self.config.confidence_retry_max_segments
+                if self.runtime.profile_name == "realtime_quality":
+                    self.config.confidence_retry_max_segments = min(original_limit, max(0, realtime_confidence_budget))
+                self._emit_event("retry", "Checking low-confidence segments for optional confidence retry.")
+                try:
+                    merged_segments, retry_report = self._apply_confidence_retry(
+                        source_audio=source_audio,
+                        temp_root=temp_root,
+                        segments=merged_segments,
+                    )
+                finally:
+                    self.config.confidence_retry_max_segments = original_limit
+                postprocess_started = time.perf_counter()
+                merged_segments = self._postprocess_segments(
+                    merged_segments,
+                    split_sentences=True,
+                    refine=True,
+                    respect_speaker=False,
+                )
+                stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
+            stage_timings.confidence_retry_seconds = time.perf_counter() - confidence_retry_started
 
             diarization_report: dict[str, Any] | None = None
             if self.config.diarize:
@@ -822,6 +886,7 @@ class LocalTranscriber:
                         "assigned_segments": assigned_segments,
                         "processing_seconds": round(time.perf_counter() - diarization_started, 4),
                     }
+                    stage_timings.diarization_seconds = time.perf_counter() - diarization_started
                     self._emit_event("diarization", f"Diarization completed: speakers={len(speakers)}, turns={len(turns)}, assigned_segments={assigned_segments}.")
                     self.logger.info(
                         "Diarization completed: speakers=%d turns=%d assigned_segments=%d",
@@ -841,12 +906,14 @@ class LocalTranscriber:
                         "assigned_segments": 0,
                         "processing_seconds": round(time.perf_counter() - diarization_started, 4),
                     }
+                    stage_timings.diarization_seconds = time.perf_counter() - diarization_started
                     first_line = message.splitlines()[0] if message else "unknown diarization error"
                     self._emit_event("diarization", f"Diarization skipped: {first_line}")
                     self.logger.warning("Diarization skipped: %s", first_line)
 
             summary_payload = None
             if self.config.summary or self.config.chapters or self.config.action_items or self.config.keywords:
+                summary_started = time.perf_counter()
                 self._emit_event("summary", "Building summary, chapters, action items, or keywords.")
                 summary_payload = build_summary(
                     merged_segments,
@@ -854,6 +921,7 @@ class LocalTranscriber:
                     need_actions=self.config.action_items,
                     need_keywords=self.config.keywords,
                 )
+                stage_timings.summary_seconds = time.perf_counter() - summary_started
 
             processing_seconds = time.perf_counter() - pipeline_started
             pipeline_telemetry = PipelineTelemetry(
@@ -867,6 +935,9 @@ class LocalTranscriber:
                 device=self.runtime.device,
                 compute_type=self.runtime.compute_type,
                 engine=self.runtime.engine,
+                stage_timings=stage_timings.to_dict(),
+                retry_budget=asr_orchestrator.retry_budget.to_dict(),
+                speed_state=asr_orchestrator.speed_state.to_dict(),
             )
 
             self._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
@@ -902,8 +973,10 @@ class LocalTranscriber:
                 pipeline_telemetry=pipeline_telemetry,
                 adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
             )
+            export_started = time.perf_counter()
             self._emit_event("exporting", "Writing transcript exports to disk.")
             saved = export_all(result, paths, self.config)
+            stage_timings.export_seconds = time.perf_counter() - export_started
             if audio_preparation and audio_preparation.prepared_audio_path:
                 saved["prepared_audio"] = Path(audio_preparation.prepared_audio_path)
             if audio_preparation and audio_preparation.browser_media_path:

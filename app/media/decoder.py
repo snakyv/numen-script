@@ -53,7 +53,12 @@ def decode_audio_to_float32(input_path: Path, sample_rate: int) -> np.ndarray:
     pcm = np.frombuffer(completed.stdout, dtype=np.int16)
     if pcm.size == 0:
         raise MediaError(f"Decoded audio is empty: {input_path}")
-    return (pcm.astype(np.float32) / 32768.0).copy()
+
+    # One owned float32 buffer for the whole prepared source. Chunk extraction
+    # later returns sample-index views into this array whenever possible.
+    audio = pcm.astype(np.float32, copy=True)
+    audio *= 1.0 / 32768.0
+    return audio
 
 
 def slice_audio_array(
@@ -74,16 +79,20 @@ def slice_audio_array(
     safe_duration = max(0.05, float(duration_seconds))
     start_sample = max(0, int(round(safe_start * sample_rate)))
     end_sample = max(start_sample + 1, int(round((safe_start + safe_duration) * sample_rate)))
+    # 1-D NumPy slicing with step=1 is a zero-copy view. Keep it that way for
+    # normal chunks; only allocate when padding is required for tiny ranges.
     chunk = audio[start_sample:min(end_sample, audio.shape[0])]
 
     min_samples = max(1, int(round(0.25 * sample_rate)))
     if chunk.shape[0] < min_samples:
         padded = np.zeros(min_samples, dtype=np.float32)
         if chunk.shape[0] > 0:
-            padded[: chunk.shape[0]] = chunk.astype(np.float32, copy=False)
+            padded[: chunk.shape[0]] = np.asarray(chunk, dtype=np.float32)
         return padded
 
-    return np.ascontiguousarray(chunk, dtype=np.float32)
+    if chunk.dtype != np.float32:
+        return chunk.astype(np.float32, copy=False)
+    return chunk
 
 
 def _audio_filters(*, audio_enhance: bool, normalize_audio: bool, remove_silence: bool) -> str | None:

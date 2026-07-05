@@ -10,6 +10,7 @@ from app.core.models import (
     ChunkQualityAudioFeatures,
     QualityDecision,
     QualityDecisionStatus,
+    QualityGateSeverity,
     QualityIssue,
     QualityIssueSeverity,
     TranscriptSegment,
@@ -249,16 +250,49 @@ def is_retry_candidate(segment: TranscriptSegment) -> bool:
     return any(flag in RETRY_FLAGS for flag in segment.quality_flags)
 
 
+def _looks_like_short_real_speech(text: str) -> bool:
+    """Protect common short utterances from over-eager realtime retries."""
+
+    words = _tokens(text)
+    if not words or len(words) > 5:
+        return False
+    normalized = " ".join(words)
+    common = {
+        "thank you",
+        "thanks",
+        "all right",
+        "alright",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "hello",
+        "hi",
+        "ну да",
+        "да",
+        "нет",
+        "ладно",
+        "хорошо",
+        "спасибо",
+        "ага",
+        "угу",
+    }
+    if normalized in common:
+        return True
+    # Short real phrases often have sane density and no repetition.
+    return len(words) <= 4 and _repetition_score(text) < 0.34 and _ngram_repetition_score(text) == 0.0
+
+
 def evaluate_chunk_quality(
     segments: list[TranscriptSegment],
     audio_features: ChunkQualityAudioFeatures,
 ) -> QualityDecision:
-    """Evaluate one decoded chunk with a soft anti-hallucination gate.
+    """Severity-aware realtime quality gate.
 
-    The gate intentionally combines several weak signals instead of relying on a
-    single threshold. Whisper metadata is noisy on real-world recordings, but the
-    combination of low avg_logprob, high no_speech_prob, compression/repetition,
-    language drift and impossible text density is a strong hallucination signal.
+    This gate is intentionally conservative about expensive retries. It separates
+    review-worthy warnings from danger-level hallucination signals so
+    realtime_quality can stay fast: REVIEW_ONLY is accepted with flags, while
+    NEEDS_RETRY spends budget only when the combined evidence is strong.
     """
 
     text = _aggregate_text(segments)
@@ -271,17 +305,19 @@ def evaluate_chunk_quality(
     compression_ratio = _max_optional(segment.compression_ratio for segment in segments)
     repetition_score = _repetition_score(text)
     ngram_repetition_score = _ngram_repetition_score(text)
+    short_real_speech = _looks_like_short_real_speech(text)
 
     issues: list[QualityIssue] = []
 
     def add_issue(code: str, severity: QualityIssueSeverity, message: str, score_delta: int) -> None:
         issues.append(QualityIssue(code=code, severity=severity, message=message, score_delta=score_delta))
 
-    if not segments or not text:
+    if not segments or not text.strip():
         if audio_features.speech_ratio < 0.02:
             add_issue("empty_silence", QualityIssueSeverity.INFO, "No text decoded from a near-silent chunk.", 0)
             return QualityDecision(
                 status=QualityDecisionStatus.PASS,
+                severity=QualityGateSeverity.PASS,
                 score=100,
                 reasons=["empty_near_silence"],
                 flags=[],
@@ -289,80 +325,97 @@ def evaluate_chunk_quality(
                 detected_language=audio_features.detected_language,
                 language_probability=audio_features.language_probability,
             )
-        add_issue("empty_decode", QualityIssueSeverity.WARNING, "Chunk has speech activity but ASR returned no text.", 18)
+        add_issue("empty_decode", QualityIssueSeverity.WARNING, "Chunk has VAD speech activity but ASR returned no text.", 10)
 
-    if avg_logprob is not None and avg_logprob < -1.05:
-        add_issue("low_confidence", QualityIssueSeverity.WARNING, f"avg_logprob={avg_logprob:.3f} is below threshold.", 14)
+    # Confidence signals. A single weak signal is REVIEW_ONLY; combinations move to danger.
+    if avg_logprob is not None and avg_logprob < -1.15:
+        add_issue("low_confidence", QualityIssueSeverity.WARNING, f"avg_logprob={avg_logprob:.3f} is low.", 12)
+    elif avg_logprob is not None and avg_logprob < -0.95:
+        add_issue("borderline_confidence", QualityIssueSeverity.INFO, f"avg_logprob={avg_logprob:.3f} is borderline.", 4)
 
-    if no_speech_prob is not None and no_speech_prob > 0.72:
-        severity = QualityIssueSeverity.DANGER if audio_features.speech_ratio < 0.08 else QualityIssueSeverity.WARNING
-        add_issue(
-            "possible_no_speech_hallucination",
-            severity,
-            f"no_speech_prob={no_speech_prob:.3f}, speech_ratio={audio_features.speech_ratio:.3f}.",
-            24 if severity == QualityIssueSeverity.DANGER else 14,
-        )
+    if no_speech_prob is not None:
+        if no_speech_prob > 0.82 and audio_features.speech_ratio < 0.18 and not short_real_speech:
+            add_issue(
+                "possible_no_speech_hallucination",
+                QualityIssueSeverity.DANGER,
+                f"no_speech_prob={no_speech_prob:.3f} with low speech_ratio={audio_features.speech_ratio:.3f}.",
+                28,
+            )
+        elif no_speech_prob > 0.62 and not short_real_speech:
+            add_issue(
+                "possible_no_speech_hallucination",
+                QualityIssueSeverity.WARNING,
+                f"no_speech_prob={no_speech_prob:.3f} is elevated.",
+                10,
+            )
 
-    # The pair is much stronger than either metric alone.
-    if avg_logprob is not None and no_speech_prob is not None and avg_logprob < -0.95 and no_speech_prob > 0.68:
-        add_issue(
-            "low_confidence_on_probable_silence",
-            QualityIssueSeverity.DANGER,
-            f"Low confidence on probable silence: avg_logprob={avg_logprob:.3f}, no_speech_prob={no_speech_prob:.3f}.",
-            30,
-        )
+    if avg_logprob is not None and no_speech_prob is not None:
+        if avg_logprob < -1.0 and no_speech_prob > 0.68 and not short_real_speech:
+            add_issue(
+                "low_confidence_on_probable_silence",
+                QualityIssueSeverity.DANGER,
+                f"Low confidence on probable silence: avg_logprob={avg_logprob:.3f}, no_speech_prob={no_speech_prob:.3f}.",
+                30,
+            )
+        elif avg_logprob < -0.85 and no_speech_prob > 0.55 and audio_features.speech_ratio < 0.28 and not short_real_speech:
+            add_issue(
+                "borderline_silence_hallucination",
+                QualityIssueSeverity.WARNING,
+                f"Weak ASR confidence and elevated silence probability on a short/quiet chunk.",
+                12,
+            )
 
-    if compression_ratio is not None and compression_ratio > 2.38:
-        add_issue(
-            "high_compression_ratio",
-            QualityIssueSeverity.WARNING,
-            f"compression_ratio={compression_ratio:.3f} suggests repetitive or over-compressed output.",
-            16,
-        )
+    if compression_ratio is not None:
+        if compression_ratio > 2.6:
+            add_issue("high_compression_ratio", QualityIssueSeverity.DANGER, f"compression_ratio={compression_ratio:.3f} is very high.", 24)
+        elif compression_ratio > 2.25:
+            add_issue("high_compression_ratio", QualityIssueSeverity.WARNING, f"compression_ratio={compression_ratio:.3f} is elevated.", 12)
 
-    if repetition_score > 0.34:
-        add_issue(
-            "repetition_risk",
-            QualityIssueSeverity.WARNING,
-            f"Single-token repetition score={repetition_score:.3f}.",
-            16,
-        )
+    if repetition_score > 0.42:
+        add_issue("repetition_risk", QualityIssueSeverity.DANGER, f"Single-token repetition score={repetition_score:.3f}.", 24)
+    elif repetition_score > 0.34:
+        add_issue("repetition_risk", QualityIssueSeverity.WARNING, f"Single-token repetition score={repetition_score:.3f}.", 12)
 
-    if ngram_repetition_score > 0.20:
-        add_issue(
-            "ngram_repetition_risk",
-            QualityIssueSeverity.DANGER if ngram_repetition_score > 0.32 else QualityIssueSeverity.WARNING,
-            f"Repeated 3-gram score={ngram_repetition_score:.3f}.",
-            26 if ngram_repetition_score > 0.32 else 15,
-        )
+    if ngram_repetition_score > 0.30:
+        add_issue("ngram_repetition_risk", QualityIssueSeverity.DANGER, f"Repeated 3-gram score={ngram_repetition_score:.3f}.", 26)
+    elif ngram_repetition_score > 0.20:
+        add_issue("ngram_repetition_risk", QualityIssueSeverity.WARNING, f"Repeated 3-gram score={ngram_repetition_score:.3f}.", 12)
 
-    if words_per_second > 6.7 or chars_per_second > 44:
+    if words_per_second > 9.0 or chars_per_second > 62:
         add_issue(
             "length_duration_mismatch",
-            QualityIssueSeverity.DANGER if words_per_second > 9.0 or chars_per_second > 62 else QualityIssueSeverity.WARNING,
-            f"Text density is too high for audio duration: {words_per_second:.2f} words/s, {chars_per_second:.2f} chars/s.",
-            26 if words_per_second > 9.0 or chars_per_second > 62 else 16,
+            QualityIssueSeverity.DANGER,
+            f"Text density is implausible: {words_per_second:.2f} words/s, {chars_per_second:.2f} chars/s.",
+            26,
+        )
+    elif (words_per_second > 6.7 or chars_per_second > 44) and not short_real_speech:
+        add_issue(
+            "length_duration_mismatch",
+            QualityIssueSeverity.WARNING,
+            f"Text density is high: {words_per_second:.2f} words/s, {chars_per_second:.2f} chars/s.",
+            12,
         )
 
-    if 0 < audio_features.speech_ratio < 0.05 and word_count >= 6:
-        add_issue(
-            "silence_drop_candidate",
-            QualityIssueSeverity.DANGER,
-            f"Chunk is almost silent but generated {word_count} words.",
-            32,
-        )
+    if 0 < audio_features.speech_ratio < 0.045 and word_count >= 6:
+        add_issue("silence_drop_candidate", QualityIssueSeverity.DANGER, f"Chunk is almost silent but generated {word_count} words.", 32)
 
     language_issue = _language_drift_issue(text, audio_features)
     if language_issue is not None:
+        # Short common phrases are often code-switching or UI/game speech. Keep
+        # them review-only unless combined with strong silence/confidence signals.
+        if short_real_speech and language_issue.severity == QualityIssueSeverity.WARNING:
+            language_issue.score_delta = min(language_issue.score_delta, 6)
         issues.append(language_issue)
 
+    danger_count = sum(1 for issue in issues if issue.severity == QualityIssueSeverity.DANGER)
+    warning_count = sum(1 for issue in issues if issue.severity == QualityIssueSeverity.WARNING)
     score = max(0, 100 - sum(issue.score_delta for issue in issues))
     flags = sorted({issue.code for issue in issues if issue.severity != QualityIssueSeverity.INFO})
-    danger_count = sum(1 for issue in issues if issue.severity == QualityIssueSeverity.DANGER)
 
     silence_drop = (
         bool(text)
         and audio_features.speech_ratio < 0.045
+        and not short_real_speech
         and (
             (no_speech_prob is not None and no_speech_prob > 0.82)
             or any(issue.code == "silence_drop_candidate" for issue in issues)
@@ -370,15 +423,36 @@ def evaluate_chunk_quality(
         and (avg_logprob is None or avg_logprob < -0.85)
     )
 
+    # Strong combined danger: not every warning should spend beam-search budget.
+    combined_danger = (
+        danger_count > 0
+        or score < 68
+        or (
+            warning_count >= 2
+            and not short_real_speech
+            and (
+                (no_speech_prob is not None and no_speech_prob > 0.55)
+                or (avg_logprob is not None and avg_logprob < -0.95)
+            )
+        )
+    )
+
     if silence_drop:
         status = QualityDecisionStatus.SILENCE_DROP
-    elif danger_count > 0 or score < 74 or any(flag in RETRY_FLAGS for flag in flags):
+        severity = QualityGateSeverity.SILENCE_DROP
+    elif combined_danger:
         status = QualityDecisionStatus.NEEDS_RETRY
+        severity = QualityGateSeverity.NEEDS_RETRY
+    elif warning_count > 0 or score < 88:
+        status = QualityDecisionStatus.REVIEW_ONLY
+        severity = QualityGateSeverity.REVIEW_ONLY
     else:
         status = QualityDecisionStatus.PASS
+        severity = QualityGateSeverity.PASS
 
     return QualityDecision(
         status=status,
+        severity=severity,
         score=score,
         reasons=[issue.message for issue in issues],
         flags=flags,
@@ -395,8 +469,9 @@ def evaluate_chunk_quality(
         ngram_repetition_score=ngram_repetition_score,
         retry_recommended=status == QualityDecisionStatus.NEEDS_RETRY,
         silence_drop=silence_drop,
+        danger_retry=status == QualityDecisionStatus.NEEDS_RETRY,
+        review_only=status == QualityDecisionStatus.REVIEW_ONLY,
     )
-
 
 def _classify_risk_level(score: int) -> str:
     if score >= 90:

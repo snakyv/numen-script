@@ -237,7 +237,22 @@ class QualityDecisionStatus(StrEnum):
     """Chunk-level ASR gate status used by the production ASR orchestrator."""
 
     PASS = "PASS"
+    REVIEW_ONLY = "REVIEW_ONLY"
     NEEDS_RETRY = "NEEDS_RETRY"
+    SILENCE_DROP = "SILENCE_DROP"
+
+
+class QualityGateSeverity(StrEnum):
+    """Realtime quality-gate severity used for retry governance.
+
+    PASS and REVIEW_ONLY are non-blocking. NEEDS_RETRY is a danger-level
+    signal that may spend retry budget. SILENCE_DROP is reserved for probable
+    hallucination on silence and does not trigger another expensive decode.
+    """
+
+    PASS = "PASS"
+    REVIEW_ONLY = "REVIEW_ONLY"
+    NEEDS_RETRY = "DANGER_RETRY"
     SILENCE_DROP = "SILENCE_DROP"
 
 
@@ -296,6 +311,7 @@ class QualityDecision:
 
     status: QualityDecisionStatus | str
     score: int
+    severity: QualityGateSeverity | str = QualityGateSeverity.PASS
     reasons: list[str] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
     issues: list[QualityIssue] = field(default_factory=list)
@@ -311,6 +327,9 @@ class QualityDecision:
     ngram_repetition_score: float = 0.0
     retry_recommended: bool = False
     silence_drop: bool = False
+    danger_retry: bool = False
+    review_only: bool = False
+    retry_blocked_reason: str | None = None
 
     @property
     def is_clean(self) -> bool:
@@ -322,6 +341,7 @@ class QualityDecision:
         return {
             "status": str(self.status),
             "score": self.score,
+            "severity": str(self.severity),
             "reasons": list(self.reasons),
             "flags": list(self.flags),
             "issues": [issue.to_dict() for issue in self.issues],
@@ -337,7 +357,107 @@ class QualityDecision:
             "ngram_repetition_score": round(self.ngram_repetition_score, 4),
             "retry_recommended": self.retry_recommended,
             "silence_drop": self.silence_drop,
+            "danger_retry": self.danger_retry,
+            "review_only": self.review_only,
+            "retry_blocked_reason": self.retry_blocked_reason,
         }
+
+
+@dataclass(slots=True)
+class RetryBudget:
+    """Hard budget for realtime ASR escalation.
+
+    The orchestrator owns this object for one job. It prevents a short file from
+    exploding into many beam-search retries when primary decoding is already
+    slower than target RTF.
+    """
+
+    max_chunk_retries: int
+    max_job_retries: int
+    used_job_retries: int = 0
+    retry_only_danger: bool = True
+
+    @property
+    def exhausted(self) -> bool:
+        return self.used_job_retries >= self.max_job_retries
+
+    @property
+    def remaining_job_retries(self) -> int:
+        return max(0, self.max_job_retries - self.used_job_retries)
+
+    def allow_retry(self, *, danger: bool, governor_active: bool) -> bool:
+        if self.max_chunk_retries <= 0 or self.max_job_retries <= 0:
+            return False
+        if self.exhausted:
+            return False
+        if governor_active:
+            return False
+        if self.retry_only_danger and not danger:
+            return False
+        return True
+
+    def consume(self, count: int = 1) -> None:
+        self.used_job_retries = min(self.max_job_retries, self.used_job_retries + max(0, int(count)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self) | {"remaining_job_retries": self.remaining_job_retries, "exhausted": self.exhausted}
+
+
+@dataclass(slots=True)
+class RuntimeSpeedState:
+    """Online RTF governor state for one transcription job."""
+
+    target_rtf: float
+    processed_audio_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+    current_rtf: float = 0.0
+    governor_active: bool = False
+    activation_reason: str | None = None
+
+    def update(self, *, processed_audio_seconds: float, elapsed_seconds: float, multiplier: float = 1.0) -> None:
+        self.processed_audio_seconds = max(0.0, float(processed_audio_seconds))
+        self.elapsed_seconds = max(0.0, float(elapsed_seconds))
+        self.current_rtf = 0.0 if self.processed_audio_seconds <= 0 else self.elapsed_seconds / self.processed_audio_seconds
+        threshold = max(0.01, self.target_rtf * max(0.1, float(multiplier)))
+        if self.current_rtf > threshold:
+            self.governor_active = True
+            self.activation_reason = f"current_rtf={self.current_rtf:.3f} exceeded threshold={threshold:.3f}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_rtf": round(self.target_rtf, 6),
+            "processed_audio_seconds": round(self.processed_audio_seconds, 4),
+            "elapsed_seconds": round(self.elapsed_seconds, 4),
+            "current_rtf": round(self.current_rtf, 6),
+            "governor_active": self.governor_active,
+            "activation_reason": self.activation_reason,
+        }
+
+
+@dataclass(slots=True)
+class PipelineStageTimings:
+    """Fine-grained timing telemetry for ML/backend bottleneck diagnosis."""
+
+    probe_seconds: float = 0.0
+    audio_prep_seconds: float = 0.0
+    vad_seconds: float = 0.0
+    chunking_seconds: float = 0.0
+    audio_decode_seconds: float = 0.0
+    asr_primary_seconds: float = 0.0
+    asr_retry_seconds: float = 0.0
+    confidence_retry_seconds: float = 0.0
+    postprocess_seconds: float = 0.0
+    diarization_seconds: float = 0.0
+    summary_seconds: float = 0.0
+    export_seconds: float = 0.0
+
+    def add_from_chunk_stats(self, stats: dict[str, Any]) -> None:
+        orchestrator = stats.get("orchestrator", {}) if isinstance(stats.get("orchestrator"), dict) else {}
+        self.asr_primary_seconds += float(orchestrator.get("primary_inference_seconds", 0.0) or 0.0)
+        self.asr_retry_seconds += float(orchestrator.get("retry_inference_seconds", 0.0) or 0.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {key: round(float(value), 4) for key, value in asdict(self).items()}
 
 
 @dataclass(slots=True)
@@ -443,6 +563,9 @@ class PipelineTelemetry:
     device: str
     compute_type: str
     engine: str
+    stage_timings: dict[str, Any] = field(default_factory=dict)
+    retry_budget: dict[str, Any] = field(default_factory=dict)
+    speed_state: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

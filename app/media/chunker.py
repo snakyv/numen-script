@@ -57,6 +57,9 @@ def build_smart_chunk_plan(
     max_speech_window_seconds: float = 30.0,
     min_chunk_seconds: float = 0.75,
     merge_gap_seconds: float = 1.25,
+    chunking_mode: str = "vad",
+    compact_merge_gap_seconds: float | None = None,
+    compact_max_chunk_seconds: float | None = None,
 ) -> list[ChunkSpec]:
     """Build a VAD-aware chunk plan.
 
@@ -70,7 +73,12 @@ def build_smart_chunk_plan(
     if speech_plan is None or not speech_plan.enabled or not speech_plan.windows:
         return build_chunk_plan(total_duration_seconds, chunk_length_seconds, chunk_overlap_seconds)
 
+    mode = (chunking_mode or "vad").strip().lower()
     max_window = max(3.0, min(float(chunk_length_seconds), float(max_speech_window_seconds)))
+    if mode == "vad_compact":
+        max_window = max(max_window, min(float(chunk_length_seconds), float(compact_max_chunk_seconds or max_window)))
+        merge_gap_seconds = max(float(merge_gap_seconds), float(compact_merge_gap_seconds or merge_gap_seconds))
+
     safe_windows: list[SpeechWindow] = []
 
     for window in speech_plan.windows:
@@ -104,7 +112,7 @@ def build_smart_chunk_plan(
                 start=round(start, 3),
                 duration=round(duration, 3),
                 drop_overlap_before=0.0,
-                source="vad",
+                source="vad_compact" if mode == "vad_compact" else "vad",
                 speech_window_index=index,
             )
         )

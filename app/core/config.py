@@ -197,8 +197,8 @@ PROFILE_DEFINITIONS: dict[str, ProfileDefinition] = {
     "realtime_quality": ProfileDefinition(
         name="realtime_quality",
         description=(
-            "Realtime Quality Cascade. Fast first-pass decoding with quality-gated "
-            "escalation retries only for risky chunks."
+            "Realtime Quality Cascade v2. Cheap primary pass with strict retry "
+            "budget, severity-aware gate, and RTF governor."
         ),
         default_device="auto",
         cpu_model_size="medium",
@@ -207,7 +207,7 @@ PROFILE_DEFINITIONS: dict[str, ProfileDefinition] = {
         cuda_compute_priority=("float16", "int8_float16", "int8", "auto"),
         engine="standard",
         batch_size=1,
-        beam_size=2,
+        beam_size=1,
         best_of=1,
         patience=1.0,
         temperature=0.0,
@@ -417,6 +417,19 @@ class AppConfig:
     realtime_target_rtf: float
     realtime_in_memory_chunks: bool
     realtime_throttle_after_chunks: int
+    realtime_primary_beam_size: int
+    realtime_primary_best_of: int
+    realtime_escalation_beam_size: int
+    realtime_escalation_best_of: int
+    realtime_max_orchestrator_retries_per_chunk: int
+    realtime_max_orchestrator_retries_per_job: int
+    realtime_retry_only_danger: bool
+    realtime_rtf_governor_multiplier: float
+    realtime_confidence_retry_budget: int
+    realtime_compact_chunking: bool
+    realtime_compact_merge_gap_seconds: float
+    realtime_compact_max_chunk_seconds: float
+    realtime_compact_min_chunk_seconds: float
     adaptive_strategy: TranscriptionStrategy | None
     explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
@@ -499,6 +512,19 @@ class AppConfig:
             realtime_target_rtf=_env_float("REALTIME_TARGET_RTF", 0.85),
             realtime_in_memory_chunks=_env_bool("REALTIME_IN_MEMORY_CHUNKS", True),
             realtime_throttle_after_chunks=_env_int("REALTIME_THROTTLE_AFTER_CHUNKS", 2),
+            realtime_primary_beam_size=_env_int("REALTIME_PRIMARY_BEAM_SIZE", 1),
+            realtime_primary_best_of=_env_int("REALTIME_PRIMARY_BEST_OF", 1),
+            realtime_escalation_beam_size=_env_int("REALTIME_ESCALATION_BEAM_SIZE", 4),
+            realtime_escalation_best_of=_env_int("REALTIME_ESCALATION_BEST_OF", 1),
+            realtime_max_orchestrator_retries_per_chunk=_env_int("REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_CHUNK", 1),
+            realtime_max_orchestrator_retries_per_job=_env_int("REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_JOB", 2),
+            realtime_retry_only_danger=_env_bool("REALTIME_RETRY_ONLY_DANGER", True),
+            realtime_rtf_governor_multiplier=_env_float("REALTIME_RTF_GOVERNOR_MULTIPLIER", 1.75),
+            realtime_confidence_retry_budget=_env_int("REALTIME_CONFIDENCE_RETRY_BUDGET", 0),
+            realtime_compact_chunking=_env_bool("REALTIME_COMPACT_CHUNKING", True),
+            realtime_compact_merge_gap_seconds=_env_float("REALTIME_COMPACT_MERGE_GAP_SECONDS", 2.4),
+            realtime_compact_max_chunk_seconds=_env_float("REALTIME_COMPACT_MAX_CHUNK_SECONDS", 18.0),
+            realtime_compact_min_chunk_seconds=_env_float("REALTIME_COMPACT_MIN_CHUNK_SECONDS", 1.0),
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
@@ -548,6 +574,19 @@ class AppConfig:
             "realtime_target_rtf",
             "realtime_in_memory_chunks",
             "realtime_throttle_after_chunks",
+            "realtime_primary_beam_size",
+            "realtime_primary_best_of",
+            "realtime_escalation_beam_size",
+            "realtime_escalation_best_of",
+            "realtime_max_orchestrator_retries_per_chunk",
+            "realtime_max_orchestrator_retries_per_job",
+            "realtime_retry_only_danger",
+            "realtime_rtf_governor_multiplier",
+            "realtime_confidence_retry_budget",
+            "realtime_compact_chunking",
+            "realtime_compact_merge_gap_seconds",
+            "realtime_compact_max_chunk_seconds",
+            "realtime_compact_min_chunk_seconds",
         }
         explicit = set(self.explicit_overrides)
 
@@ -631,6 +670,28 @@ class AppConfig:
             raise ValueError("REALTIME_TARGET_RTF must be > 0.")
         if self.realtime_throttle_after_chunks < 1:
             raise ValueError("REALTIME_THROTTLE_AFTER_CHUNKS must be >= 1.")
+        if self.realtime_primary_beam_size < 1:
+            raise ValueError("REALTIME_PRIMARY_BEAM_SIZE must be >= 1.")
+        if self.realtime_primary_best_of < 1:
+            raise ValueError("REALTIME_PRIMARY_BEST_OF must be >= 1.")
+        if self.realtime_escalation_beam_size < 1:
+            raise ValueError("REALTIME_ESCALATION_BEAM_SIZE must be >= 1.")
+        if self.realtime_escalation_best_of < 1:
+            raise ValueError("REALTIME_ESCALATION_BEST_OF must be >= 1.")
+        if self.realtime_max_orchestrator_retries_per_chunk < 0:
+            raise ValueError("REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_CHUNK must be >= 0.")
+        if self.realtime_max_orchestrator_retries_per_job < 0:
+            raise ValueError("REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_JOB must be >= 0.")
+        if self.realtime_rtf_governor_multiplier <= 0:
+            raise ValueError("REALTIME_RTF_GOVERNOR_MULTIPLIER must be > 0.")
+        if self.realtime_confidence_retry_budget < 0:
+            raise ValueError("REALTIME_CONFIDENCE_RETRY_BUDGET must be >= 0.")
+        if self.realtime_compact_merge_gap_seconds < 0:
+            raise ValueError("REALTIME_COMPACT_MERGE_GAP_SECONDS must be >= 0.")
+        if self.realtime_compact_max_chunk_seconds < 3:
+            raise ValueError("REALTIME_COMPACT_MAX_CHUNK_SECONDS must be >= 3.")
+        if self.realtime_compact_min_chunk_seconds < 0.25:
+            raise ValueError("REALTIME_COMPACT_MIN_CHUNK_SECONDS must be >= 0.25.")
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
         if self.max_upload_bytes < 1024 * 1024:

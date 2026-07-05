@@ -137,7 +137,12 @@ class FasterWhisperEngine(ASREngine):
                 # BatchedInferencePipeline has version-dependent support for raw
                 # arrays. WhisperModel.transcribe supports numpy arrays directly,
                 # so arrays use the stable model path.
-                audio = np.ascontiguousarray(chunk_input, dtype=np.float32)
+                # `slice_audio_array` normally returns a 1-D float32 view into the
+                # full decoded buffer. Keep it zero-copy unless faster-whisper
+                # genuinely needs dtype/contiguity repair.
+                audio = chunk_input
+                if audio.dtype != np.float32 or not audio.flags.c_contiguous:
+                    audio = np.ascontiguousarray(audio, dtype=np.float32)
                 segments_iter, info = self.model.transcribe(audio, **kwargs)
             elif self.pipeline is not None:
                 segments_iter, info = self.pipeline.transcribe(
