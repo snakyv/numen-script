@@ -196,6 +196,13 @@ class AudioPreparationReport:
     source_speech_ratio: float | None = None
     source_silence_ratio: float | None = None
     source_estimated_snr_db: float | None = None
+    forensics_backend_used: str | None = None
+    forensics_decision_reason: str | None = None
+    forensics_processing_seconds: float | None = None
+    pre_snr: float | None = None
+    post_snr: float | None = None
+    forensics_fallback_used: bool = False
+    forensics_error: str | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:

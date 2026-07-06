@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.audio.forensics import ForensicsDecisionEngine
 from app.core.models import AudioPreparationReport, AudioQualityReport
 from app.media.decoder import remove_file_silent
 from app.media.probe import run_command
@@ -105,6 +106,8 @@ def prepare_audio_for_transcription(
     audio_enhance: bool = False,
     normalize_audio: bool = True,
     remove_silence: bool = False,
+    neural_audio_enhance: bool = False,
+    audio_forensics_backend: str = "auto",
     create_browser_preview: bool = True,
     source_quality: AudioQualityReport | None = None,
 ) -> AudioPreparationReport:
@@ -149,28 +152,44 @@ def prepare_audio_for_transcription(
     report.filters = filters
 
     try:
-        _run_ffmpeg_to_wav(
-            input_path,
-            prepared_wav,
+        forensics = ForensicsDecisionEngine()
+        forensics_result = forensics.run(
+            input_path=input_path,
+            output_path=prepared_wav,
             sample_rate=sample_rate,
             filters=filters,
+            source_quality=source_quality,
+            neural_audio_enhance=neural_audio_enhance,
+            backend=audio_forensics_backend,
         )
 
-        report.prepared_audio_path = str(prepared_wav)
+        report.forensics_backend_used = forensics_result.backend_used
+        report.forensics_decision_reason = forensics_result.decision_reason
+        report.forensics_processing_seconds = round(forensics_result.processing_seconds, 4)
+        report.pre_snr = forensics_result.pre_snr
+        report.post_snr = forensics_result.post_snr
+        report.forensics_fallback_used = forensics_result.fallback_used
+        report.forensics_error = forensics_result.error
+
+        if not forensics_result.success or forensics_result.output_path is None:
+            raise RuntimeError(forensics_result.error or "Audio forensics did not produce an output file.")
+
+        report.prepared_audio_path = str(forensics_result.output_path)
+        report.filters = list(forensics_result.filters)
         report.used_for_transcription = True
-        if prepared_wav.exists():
-            try:
-                from app.media.probe import get_media_duration_seconds
 
-                report.prepared_duration_seconds = round(get_media_duration_seconds(prepared_wav), 3)
-            except Exception:
-                report.prepared_duration_seconds = None
+        try:
+            from app.media.probe import get_media_duration_seconds
 
-        if create_browser_preview and _run_ffmpeg_to_mp3(prepared_wav, browser_mp3):
+            report.prepared_duration_seconds = round(get_media_duration_seconds(forensics_result.output_path), 3)
+        except Exception:
+            report.prepared_duration_seconds = None
+
+        if create_browser_preview and _run_ffmpeg_to_mp3(forensics_result.output_path, browser_mp3):
             report.browser_media_path = str(browser_mp3)
             report.preview_format = "mp3"
         else:
-            report.browser_media_path = str(prepared_wav)
+            report.browser_media_path = str(forensics_result.output_path)
             report.preview_format = "wav"
 
     except Exception as exc:

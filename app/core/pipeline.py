@@ -249,6 +249,8 @@ class LocalTranscriber:
             "sample_rate": self.config.sample_rate,
             "requested_profile": self.requested_profile,
             "smart_audio_prep": self.config.smart_audio_prep,
+            "neural_audio_enhance": self.config.neural_audio_enhance,
+            "audio_forensics_backend": self.config.audio_forensics_backend,
             "confidence_retry": self.config.confidence_retry,
             "speech_windows_total": speech_windows_total,
             "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),
@@ -360,6 +362,8 @@ class LocalTranscriber:
             audio_enhance=self.config.audio_enhance,
             normalize_audio=True if not self.config.audio_enhance else self.config.normalize_audio,
             remove_silence=self.config.remove_silence,
+            neural_audio_enhance=self.config.neural_audio_enhance,
+            audio_forensics_backend=self.config.audio_forensics_backend,
             create_browser_preview=self.config.create_browser_preview,
             source_quality=audio_quality,
         )

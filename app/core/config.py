@@ -394,6 +394,8 @@ class AppConfig:
     audio_enhance: bool
     normalize_audio: bool
     remove_silence: bool
+    neural_audio_enhance: bool
+    audio_forensics_backend: str
     privacy_mode: bool
     vocabulary_files: tuple[Path, ...]
     correction_dict: Path | None
@@ -499,6 +501,8 @@ class AppConfig:
             audio_enhance=False,
             normalize_audio=False,
             remove_silence=False,
+            neural_audio_enhance=_env_bool("NEURAL_AUDIO_ENHANCE", False),
+            audio_forensics_backend=_env_str("AUDIO_FORENSICS_BACKEND", "auto").lower(),
             privacy_mode=_env_bool("PRIVACY_MODE", False),
             vocabulary_files=(),
             correction_dict=None,
@@ -585,6 +589,8 @@ class AppConfig:
             "audio_enhance",
             "normalize_audio",
             "remove_silence",
+            "neural_audio_enhance",
+            "audio_forensics_backend",
             "confidence_retry",
             "confidence_retry_max_segments",
             "confidence_retry_padding_seconds",
@@ -684,6 +690,8 @@ class AppConfig:
                 raise ValueError("CHUNK_OVERLAP_SECONDS must be smaller than CHUNK_LENGTH_SECONDS.")
         if self.sample_rate not in {8000, 16000, 22050, 44100, 48000}:
             raise ValueError("SAMPLE_RATE must be a common ffmpeg-compatible value.")
+        if self.audio_forensics_backend not in {"auto", "ffmpeg", "deepfilter", "none"}:
+            raise ValueError("AUDIO_FORENSICS_BACKEND must be one of: auto, ffmpeg, deepfilter, none.")
         if self.vad_threshold is not None and not (0.0 < self.vad_threshold < 1.0):
             raise ValueError("VAD_THRESHOLD must be in range (0, 1).")
         if not self.language:
