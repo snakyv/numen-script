@@ -268,6 +268,7 @@ class LocalTranscriber:
             "realtime_max_micro_rescues_per_job": self.config.realtime_max_micro_rescues_per_job,
             "realtime_max_micro_rescue_seconds_total": self.config.realtime_max_micro_rescue_seconds_total,
             "realtime_max_micro_rescue_segment_seconds": self.config.realtime_max_micro_rescue_segment_seconds,
+            "realtime_micro_rescue_max_wall_seconds": self.config.realtime_micro_rescue_max_wall_seconds,
             "realtime_micro_rescue_beam_size": self.config.realtime_micro_rescue_beam_size,
             "realtime_micro_rescue_best_of": self.config.realtime_micro_rescue_best_of,
         }
@@ -855,6 +856,7 @@ class LocalTranscriber:
                         max_rescues_per_job=self.config.realtime_max_micro_rescues_per_job,
                         max_total_audio_seconds=self.config.realtime_max_micro_rescue_seconds_total,
                         max_segment_seconds=self.config.realtime_max_micro_rescue_segment_seconds,
+                        max_wall_seconds=self.config.realtime_micro_rescue_max_wall_seconds,
                     )
                     merged_segments, micro_report = controller.run(
                         audio=decoded_audio,
@@ -863,6 +865,7 @@ class LocalTranscriber:
                         file_language=first_language or (None if self.runtime.language == "auto" else self.runtime.language),
                         language_probability=first_language_probability,
                         budget=budget,
+                        speed_state=asr_orchestrator.speed_state,
                     )
                     micro_rescue_report = micro_report.to_dict()
                     asr_inference_seconds_total += float(micro_rescue_report.get("inference_seconds", 0.0) or 0.0)

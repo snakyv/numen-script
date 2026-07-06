@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import replace
-from typing import Any
 
 import numpy as np
 
@@ -15,6 +14,7 @@ from app.core.models import (
     MicroRescueCandidate,
     MicroRescueDecision,
     MicroRescueReport,
+    RuntimeSpeedState,
     TargetLanguagePolicy,
     TranscriptSegment,
 )
@@ -31,16 +31,23 @@ from app.postprocess.text_normalizer import normalize_segments_text
 
 
 class MicroRescueController:
-    """Selective segment-level rescue for Realtime Quality Cascade v3.
+    """Wall-clock governed segment-level rescue for Realtime Quality Cascade.
 
-    The controller is deliberately surgical:
+    This controller is intentionally conservative on CPU:
 
-    * it only works on already decoded full-audio NumPy arrays;
-    * it slices suspicious segment windows by sample index, with no FFmpeg;
-    * it never changes a segment's absolute start/end timestamps;
-    * it replaces text only when the rescue decode is objectively better;
-    * it is capped by a strict job-level budget.
+    * audio is sliced from an existing in-memory NumPy array only;
+    * FFmpeg is never called from this layer;
+    * absolute segment timestamps are never changed;
+    * rescue is attempted only for high-risk language-drift candidates;
+    * if the ASR RTF governor is already active, rescue is skipped unless a
+      single candidate is extreme enough to justify spending budget;
+    * wall-clock time is tracked with ``time.perf_counter()`` so a slow first
+      rescue prevents a second slow rescue from destroying realtime behavior.
     """
+
+    NORMAL_MIN_RISK_SCORE = 18
+    GOVERNOR_MIN_RISK_SCORE = 20
+    GOVERNOR_HIGH_NO_SPEECH_THRESHOLD = 0.45
 
     def __init__(self, *, engine, config: AppConfig, logger: logging.Logger) -> None:
         self.engine = engine
@@ -52,6 +59,7 @@ class MicroRescueController:
             max_rescues_per_job=max(0, int(getattr(self.config, "realtime_max_micro_rescues_per_job", 2) or 0)),
             max_total_audio_seconds=max(0.0, float(getattr(self.config, "realtime_max_micro_rescue_seconds_total", 8.0) or 0.0)),
             max_segment_seconds=max(0.25, float(getattr(self.config, "realtime_max_micro_rescue_segment_seconds", 4.5) or 4.5)),
+            max_wall_seconds=max(0.0, float(getattr(self.config, "realtime_micro_rescue_max_wall_seconds", 15.0) or 0.0)),
         )
 
     def run(
@@ -63,6 +71,7 @@ class MicroRescueController:
         file_language: str | None,
         language_probability: float | None,
         budget: MicroRescueBudget | None = None,
+        speed_state: RuntimeSpeedState | None = None,
     ) -> tuple[list[TranscriptSegment], MicroRescueReport]:
         started = time.perf_counter()
         policy = build_target_language_policy(file_language, language_probability)
@@ -87,25 +96,43 @@ class MicroRescueController:
             report.seconds_total = time.perf_counter() - started
             return segments, report
 
+        governor_active = bool(speed_state and speed_state.governor_active)
+        if governor_active:
+            candidates = self._apply_governor_filter(candidates, segments, report)
+            if not candidates:
+                report.budget = active_budget.to_dict()
+                report.seconds_total = time.perf_counter() - started
+                return segments, report
+
         by_id: dict[int, MicroRescueDecision] = {}
-        for candidate in candidates:
+        for idx, candidate in enumerate(candidates):
             segment = self._find_segment(segments, candidate.segment_id)
             if segment is None:
-                report.skipped += 1
-                continue
-            if not active_budget.allow(candidate.duration):
-                decision = MicroRescueDecision(
-                    segment_id=candidate.segment_id,
-                    status="skipped",
-                    original_text=candidate.text,
-                    reason="micro_rescue_budget_exhausted",
-                    candidate=candidate,
-                )
+                decision = self._skipped_decision(candidate, "segment_not_found")
                 by_id[candidate.segment_id] = decision
                 report.skipped += 1
                 report.items.append(decision.to_dict())
                 continue
 
+            if not active_budget.allow(candidate.duration):
+                decision = self._skipped_decision(candidate, "micro_rescue_budget_exhausted")
+                by_id[candidate.segment_id] = decision
+                report.skipped += 1
+                report.skipped_due_to_budget += 1
+                report.items.append(decision.to_dict())
+                self._mark_remaining_skipped_due_to_budget(candidates[idx + 1 :], by_id, report, "micro_rescue_budget_exhausted")
+                break
+
+            if not active_budget.check_wall_time(0.0):
+                decision = self._skipped_decision(candidate, "micro_rescue_wall_time_budget_exhausted")
+                by_id[candidate.segment_id] = decision
+                report.skipped += 1
+                report.skipped_due_to_budget += 1
+                report.items.append(decision.to_dict())
+                self._mark_remaining_skipped_due_to_budget(candidates[idx + 1 :], by_id, report, "micro_rescue_wall_time_budget_exhausted")
+                break
+
+            attempt_started = time.perf_counter()
             decision = self._attempt_rescue(
                 audio=audio,
                 sample_rate=sample_rate,
@@ -113,9 +140,11 @@ class MicroRescueController:
                 candidate=candidate,
                 policy=policy,
             )
-            active_budget.consume(candidate.duration)
+            attempt_wall_seconds = time.perf_counter() - attempt_started
+            active_budget.consume(candidate.duration, wall_seconds=attempt_wall_seconds)
+
             report.attempted += 1
-            report.inference_seconds += decision.inference_seconds
+            report.inference_seconds += decision.inference_seconds or attempt_wall_seconds
             by_id[candidate.segment_id] = decision
 
             match decision.status:
@@ -129,6 +158,21 @@ class MicroRescueController:
                     report.skipped += 1
             report.items.append(decision.to_dict())
 
+            if active_budget.wall_exhausted:
+                self.logger.info(
+                    "Micro-rescue wall budget exhausted after segment %s: used_wall=%.3fs limit=%.3fs",
+                    candidate.segment_id,
+                    active_budget.used_wall_seconds,
+                    active_budget.max_wall_seconds,
+                )
+                self._mark_remaining_skipped_due_to_budget(
+                    candidates[idx + 1 :],
+                    by_id,
+                    report,
+                    "micro_rescue_wall_time_budget_exhausted_after_attempt",
+                )
+                break
+
         updated: list[TranscriptSegment] = []
         for segment in segments:
             decision = by_id.get(segment.id)
@@ -139,13 +183,15 @@ class MicroRescueController:
                 continue
             if decision.status == "improved" and decision.rescue_text:
                 updated.append(self._replace_text_preserving_time(segment, decision))
+            elif decision.status == "skipped":
+                # Skipped candidates remain reviewable without adding a rejection flag.
+                updated.append(segment)
             else:
                 segment.quality_flags = sorted(set(segment.quality_flags + ["micro_rescue_rejected"]))
                 updated.append(segment)
 
-        # Keep IDs stable and deterministic after potential drops.
-        for idx, segment in enumerate(updated, start=1):
-            segment.id = idx
+        for new_id, segment in enumerate(updated, start=1):
+            segment.id = new_id
 
         report.budget = active_budget.to_dict()
         report.seconds_total = time.perf_counter() - started
@@ -164,14 +210,88 @@ class MicroRescueController:
                 policy,
                 max_segment_seconds=budget.max_segment_seconds,
             )
-            if candidate is not None:
+            if candidate is not None and candidate.risk_score >= self.NORMAL_MIN_RISK_SCORE:
                 candidates.append(candidate)
         candidates.sort(key=lambda item: (item.risk_score, -item.duration), reverse=True)
         return candidates[: max(0, budget.max_rescues_per_job)]
 
+    def _apply_governor_filter(
+        self,
+        candidates: list[MicroRescueCandidate],
+        segments: list[TranscriptSegment],
+        report: MicroRescueReport,
+    ) -> list[MicroRescueCandidate]:
+        """When ASR is already slow, spend at most one rescue on extreme risk."""
+
+        extreme: list[MicroRescueCandidate] = []
+        for candidate in candidates:
+            segment = self._find_segment(segments, candidate.segment_id)
+            if segment is not None and self._is_extreme_candidate(candidate, segment):
+                extreme.append(candidate)
+            else:
+                decision = self._skipped_decision(candidate, "rtf_governor_active_non_extreme_candidate")
+                report.skipped += 1
+                report.skipped_due_to_budget += 1
+                report.items.append(decision.to_dict())
+
+        if not extreme:
+            self.logger.info("Micro-rescue skipped: RTF governor active and no extreme candidates were found.")
+            return []
+
+        extreme.sort(key=lambda item: (item.risk_score, -item.duration), reverse=True)
+        if len(extreme) > 1:
+            for candidate in extreme[1:]:
+                decision = self._skipped_decision(candidate, "rtf_governor_active_one_candidate_limit")
+                report.skipped += 1
+                report.skipped_due_to_budget += 1
+                report.items.append(decision.to_dict())
+        self.logger.info("Micro-rescue governor mode: allowing one extreme candidate only.")
+        return extreme[:1]
+
     @staticmethod
     def _find_segment(segments: list[TranscriptSegment], segment_id: int) -> TranscriptSegment | None:
         return next((segment for segment in segments if segment.id == segment_id), None)
+
+    @classmethod
+    def _is_extreme_candidate(cls, candidate: MicroRescueCandidate, segment: TranscriptSegment) -> bool:
+        flags = set(segment.quality_flags)
+        if "silence_drop_candidate" in flags or "possible_no_speech_hallucination" in flags:
+            return True
+        if candidate.risk_score >= cls.GOVERNOR_MIN_RISK_SCORE:
+            return True
+        no_speech = segment.no_speech_prob or 0.0
+        avg = segment.avg_logprob if segment.avg_logprob is not None else 0.0
+        return (
+            no_speech >= cls.GOVERNOR_HIGH_NO_SPEECH_THRESHOLD
+            and avg <= -0.9
+            and candidate.dominant_script is not None
+        )
+
+    @staticmethod
+    def _skipped_decision(candidate: MicroRescueCandidate, reason: str) -> MicroRescueDecision:
+        return MicroRescueDecision(
+            segment_id=candidate.segment_id,
+            status="skipped",
+            original_text=candidate.text,
+            reason=reason,
+            candidate=candidate,
+        )
+
+    def _mark_remaining_skipped_due_to_budget(
+        self,
+        remaining: list[MicroRescueCandidate],
+        by_id: dict[int, MicroRescueDecision],
+        report: MicroRescueReport,
+        reason: str,
+    ) -> None:
+        for candidate in remaining:
+            if candidate.segment_id in by_id:
+                continue
+            decision = self._skipped_decision(candidate, reason)
+            by_id[candidate.segment_id] = decision
+            report.skipped += 1
+            report.skipped_due_to_budget += 1
+            report.items.append(decision.to_dict())
 
     def _attempt_rescue(
         self,
@@ -182,7 +302,10 @@ class MicroRescueController:
         candidate: MicroRescueCandidate,
         policy: TargetLanguagePolicy,
     ) -> MicroRescueDecision:
-        rescue_start = max(0.0, segment.start - float(getattr(self.config, "realtime_micro_rescue_padding_before_seconds", 0.25) or 0.25))
+        rescue_start = max(
+            0.0,
+            segment.start - float(getattr(self.config, "realtime_micro_rescue_padding_before_seconds", 0.25) or 0.25),
+        )
         rescue_end = segment.end + float(getattr(self.config, "realtime_micro_rescue_padding_after_seconds", 0.35) or 0.35)
         rescue_duration = max(0.25, rescue_end - rescue_start)
         inference_started = time.perf_counter()
@@ -292,8 +415,6 @@ class MicroRescueController:
         if policy.expected_scripts and rescue_script and rescue_script not in set(policy.expected_scripts):
             return False
 
-        # The language is forced in the decode options, but keep the check for
-        # engine/version consistency and future non-Whisper engines.
         if policy.file_language and rescue_language and rescue_language.lower() not in {policy.file_language.lower(), "auto"}:
             return False
 

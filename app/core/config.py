@@ -436,6 +436,7 @@ class AppConfig:
     realtime_max_micro_rescues_per_job: int
     realtime_max_micro_rescue_seconds_total: float
     realtime_max_micro_rescue_segment_seconds: float
+    realtime_micro_rescue_max_wall_seconds: float
     realtime_micro_rescue_padding_before_seconds: float
     realtime_micro_rescue_padding_after_seconds: float
     realtime_micro_rescue_beam_size: int
@@ -543,6 +544,7 @@ class AppConfig:
             realtime_max_micro_rescues_per_job=_env_int("REALTIME_MAX_MICRO_RESCUES_PER_JOB", 2),
             realtime_max_micro_rescue_seconds_total=_env_float("REALTIME_MAX_MICRO_RESCUE_SECONDS_TOTAL", 8.0),
             realtime_max_micro_rescue_segment_seconds=_env_float("REALTIME_MAX_MICRO_RESCUE_SEGMENT_SECONDS", 4.5),
+            realtime_micro_rescue_max_wall_seconds=_env_float("REALTIME_MICRO_RESCUE_MAX_WALL_SECONDS", 15.0),
             realtime_micro_rescue_padding_before_seconds=_env_float("REALTIME_MICRO_RESCUE_PADDING_BEFORE_SECONDS", 0.25),
             realtime_micro_rescue_padding_after_seconds=_env_float("REALTIME_MICRO_RESCUE_PADDING_AFTER_SECONDS", 0.35),
             realtime_micro_rescue_beam_size=_env_int("REALTIME_MICRO_RESCUE_BEAM_SIZE", 2),

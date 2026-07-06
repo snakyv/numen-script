@@ -569,35 +569,63 @@ class MicroRescueBudget:
     The budget is separate from the ASR chunk retry budget. It prevents the
     realtime profile from regressing into the old retry storm while still
     allowing one or two targeted fixes for short language-drift hallucinations.
+
+    v4 adds a wall-clock budget because CPU Faster-Whisper can spend tens of
+    seconds on a two-second rescue window. Audio-duration limits alone are not
+    sufficient for realtime governance.
     """
 
     max_rescues_per_job: int
     max_total_audio_seconds: float
     max_segment_seconds: float
+    max_wall_seconds: float = 15.0
     used_rescues: int = 0
     used_audio_seconds: float = 0.0
+    used_wall_seconds: float = 0.0
 
     @property
     def remaining_rescues(self) -> int:
         return max(0, self.max_rescues_per_job - self.used_rescues)
 
     @property
-    def exhausted(self) -> bool:
-        return self.remaining_rescues <= 0 or self.used_audio_seconds >= self.max_total_audio_seconds
+    def wall_exhausted(self) -> bool:
+        return self.used_wall_seconds >= self.max_wall_seconds
 
-    def allow(self, duration_seconds: float) -> bool:
+    @property
+    def exhausted(self) -> bool:
+        return (
+            self.remaining_rescues <= 0
+            or self.used_audio_seconds >= self.max_total_audio_seconds
+            or self.wall_exhausted
+        )
+
+    def check_wall_time(self, elapsed: float = 0.0) -> bool:
+        """Return True when another rescue is allowed under wall-clock budget."""
+
+        if self.max_wall_seconds <= 0:
+            return False
+        projected = self.used_wall_seconds + max(0.0, float(elapsed))
+        return projected < self.max_wall_seconds
+
+    def allow(self, duration_seconds: float, *, expected_wall_seconds: float = 0.0) -> bool:
         duration = max(0.0, float(duration_seconds))
         if self.exhausted:
             return False
         if duration <= 0 or duration > self.max_segment_seconds:
             return False
-        return self.used_audio_seconds + duration <= self.max_total_audio_seconds
+        if self.used_audio_seconds + duration > self.max_total_audio_seconds:
+            return False
+        return self.check_wall_time(expected_wall_seconds)
 
-    def consume(self, duration_seconds: float) -> None:
+    def consume(self, duration_seconds: float, *, wall_seconds: float = 0.0) -> None:
         self.used_rescues = min(self.max_rescues_per_job, self.used_rescues + 1)
         self.used_audio_seconds = min(
             self.max_total_audio_seconds,
             self.used_audio_seconds + max(0.0, float(duration_seconds)),
+        )
+        self.used_wall_seconds = min(
+            self.max_wall_seconds,
+            self.used_wall_seconds + max(0.0, float(wall_seconds)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -605,9 +633,12 @@ class MicroRescueBudget:
             "max_rescues_per_job": self.max_rescues_per_job,
             "max_total_audio_seconds": round(self.max_total_audio_seconds, 4),
             "max_segment_seconds": round(self.max_segment_seconds, 4),
+            "max_wall_seconds": round(self.max_wall_seconds, 4),
             "used_rescues": self.used_rescues,
             "used_audio_seconds": round(self.used_audio_seconds, 4),
+            "used_wall_seconds": round(self.used_wall_seconds, 4),
             "remaining_rescues": self.remaining_rescues,
+            "wall_exhausted": self.wall_exhausted,
             "exhausted": self.exhausted,
         }
 
@@ -692,6 +723,7 @@ class MicroRescueReport:
     dropped: int = 0
     rejected: int = 0
     skipped: int = 0
+    skipped_due_to_budget: int = 0
     seconds_total: float = 0.0
     inference_seconds: float = 0.0
     budget: dict[str, Any] = field(default_factory=dict)
@@ -707,6 +739,7 @@ class MicroRescueReport:
             "dropped": self.dropped,
             "rejected": self.rejected,
             "skipped": self.skipped,
+            "skipped_due_to_budget": self.skipped_due_to_budget,
             "seconds_total": round(self.seconds_total, 4),
             "inference_seconds": round(self.inference_seconds, 4),
             "budget": self.budget,
