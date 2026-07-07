@@ -38,6 +38,36 @@ class WhisperXAlignmentReport:
         }
 
 
+@dataclass(slots=True)
+class _AlignedWord:
+    """Normalized WhisperX word item with absolute timestamps."""
+
+    start: float
+    end: float
+    word: str
+    probability: float | None = None
+
+    @property
+    def midpoint(self) -> float:
+        return (self.start + self.end) / 2.0
+
+
+@dataclass(slots=True)
+class _WordAssignmentStats:
+    """Diagnostics for the WhisperX -> TranscriptSegment merge step."""
+
+    raw_words: int = 0
+    assigned_words: int = 0
+    orphan_words: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "raw_words": self.raw_words,
+            "assigned_words": self.assigned_words,
+            "orphan_words": self.orphan_words,
+        }
+
+
 class WhisperXAligner:
     """Optional WhisperX forced-alignment adapter.
 
@@ -45,10 +75,28 @@ class WhisperXAligner:
     changed, the transcription remains valid and the alignment report records the
     failure. Segment-level timing remains owned by Faster-Whisper; this stage only
     enriches `TranscriptSegment.words` when reliable word timings are returned.
+
+    Important implementation detail:
+    WhisperX may split or merge its returned aligned segments differently from
+    our final `TranscriptSegment` list. Therefore word timings must never be
+    merged back by list index. We flatten all WhisperX words and re-assign every
+    word to the original segment whose time interval contains the word midpoint.
+    Border cases are resolved by maximum time-overlap and finally by a small
+    nearest-segment tolerance.
     """
 
     _model_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
     _lock = threading.RLock()
+
+    # WhisperX word timings can sit a few milliseconds outside the source
+    # segment because of frame rounding. Keep this small so words are not moved
+    # into unrelated neighboring segments.
+    _MIDPOINT_TOLERANCE_SECONDS = 0.08
+
+    # Fallback tolerance for words that do not overlap any segment after
+    # sentence-splitting/refinement. This catches boundary jitter, but not large
+    # timing shifts.
+    _NEAREST_SEGMENT_TOLERANCE_SECONDS = 0.35
 
     def __init__(self, device: str = "cpu", logger: logging.Logger | None = None) -> None:
         self.device = "cuda" if device == "cuda" else "cpu"
@@ -108,8 +156,9 @@ class WhisperXAligner:
                     return_char_alignments=False,
                 )
 
-            updated = self._merge_words(segments, aligned_payload)
+            updated, assignment_stats = self._merge_words(segments, aligned_payload)
             aligned_words = sum(len(segment.words) for segment in updated)
+
             report.status = "done"
             report.aligned_segments = sum(1 for segment in updated if segment.words)
             report.aligned_words = aligned_words
@@ -117,6 +166,8 @@ class WhisperXAligner:
             report.metadata = {
                 "input_segments": len(segments),
                 "device": self.device,
+                "assignment_strategy": "word_midpoint_then_overlap",
+                **assignment_stats.to_dict(),
             }
             return updated, report
         except Exception as exc:
@@ -142,43 +193,215 @@ class WhisperXAligner:
             self._model_cache[key] = (model, metadata)
         return model, metadata
 
-    @staticmethod
-    def _merge_words(segments: list[TranscriptSegment], aligned_payload: Any) -> list[TranscriptSegment]:
-        raw_segments = []
-        if isinstance(aligned_payload, dict):
-            raw_segments = list(aligned_payload.get("segments") or [])
-        elif isinstance(aligned_payload, list):
-            raw_segments = aligned_payload
+    @classmethod
+    def _merge_words(
+        cls,
+        segments: list[TranscriptSegment],
+        aligned_payload: Any,
+    ) -> tuple[list[TranscriptSegment], _WordAssignmentStats]:
+        """Merge WhisperX word timings back into project segments by time.
 
-        if not raw_segments:
-            return segments
+        Older implementation assumed `aligned_payload["segments"][i]` matched
+        `segments[i]`. That is unsafe because WhisperX can split a long segment
+        into smaller aligned fragments. The production-safe invariant is time:
+        each aligned word is assigned to the segment containing its midpoint.
 
-        updated: list[TranscriptSegment] = []
-        for index, segment in enumerate(segments):
-            raw = raw_segments[index] if index < len(raw_segments) and isinstance(raw_segments[index], dict) else {}
-            words: list[TranscriptWord] = []
-            for item in raw.get("words") or []:
-                if not isinstance(item, dict):
-                    continue
-                word = str(item.get("word") or item.get("text") or "").strip()
-                if not word:
-                    continue
-                try:
-                    start = float(item["start"])
-                    end = float(item["end"])
-                except Exception:
-                    continue
-                if end <= start:
-                    continue
-                words.append(
-                    TranscriptWord(
-                        start=start,
-                        end=end,
-                        word=word,
-                        probability=None if item.get("score") is None else float(item.get("score")),
-                    )
+        This keeps segment text, quality flags, speaker labels and segment IDs
+        untouched while replacing only `segment.words`.
+        """
+
+        stats = _WordAssignmentStats()
+        if not segments:
+            return segments, stats
+
+        aligned_words = cls._extract_aligned_words(aligned_payload)
+        stats.raw_words = len(aligned_words)
+        if not aligned_words:
+            for segment in segments:
+                segment.words = []
+            return segments, stats
+
+        segment_words: list[list[TranscriptWord]] = [[] for _ in segments]
+
+        for aligned_word in aligned_words:
+            segment_index = cls._find_segment_index_for_word(segments, aligned_word)
+            if segment_index is None:
+                stats.orphan_words += 1
+                continue
+
+            segment_words[segment_index].append(
+                TranscriptWord(
+                    start=aligned_word.start,
+                    end=aligned_word.end,
+                    word=aligned_word.word,
+                    probability=aligned_word.probability,
                 )
-            if words:
-                segment.words = words
-            updated.append(segment)
-        return updated
+            )
+            stats.assigned_words += 1
+
+        for segment, words in zip(segments, segment_words, strict=True):
+            segment.words = sorted(words, key=lambda item: (item.start, item.end, item.word))
+
+        return segments, stats
+
+    @classmethod
+    def _extract_aligned_words(cls, aligned_payload: Any) -> list[_AlignedWord]:
+        """Return a flat, de-duplicated word list from any supported WhisperX payload.
+
+        WhisperX commonly returns both:
+        - `segments[*].words`
+        - `word_segments`
+
+        `word_segments` is already global, so it is preferred when present.
+        Some versions only return segment-local `words`, so we support both.
+        """
+
+        raw_items: list[Any] = []
+
+        if isinstance(aligned_payload, dict):
+            word_segments = aligned_payload.get("word_segments")
+            if isinstance(word_segments, list) and word_segments:
+                raw_items = word_segments
+            else:
+                raw_items = cls._collect_words_from_raw_segments(aligned_payload.get("segments"))
+        elif isinstance(aligned_payload, list):
+            raw_items = cls._collect_words_from_raw_segments(aligned_payload)
+
+        words: list[_AlignedWord] = []
+        seen: set[tuple[int, int, str]] = set()
+
+        for item in raw_items:
+            parsed = cls._parse_word_item(item)
+            if parsed is None:
+                continue
+
+            # Float timestamps can contain tiny binary differences. Millisecond
+            # rounding is enough for duplicate suppression without changing the
+            # actual stored timestamps.
+            key = (round(parsed.start * 1000), round(parsed.end * 1000), parsed.word)
+            if key in seen:
+                continue
+            seen.add(key)
+            words.append(parsed)
+
+        return sorted(words, key=lambda item: (item.start, item.end, item.word))
+
+    @staticmethod
+    def _collect_words_from_raw_segments(raw_segments: Any) -> list[Any]:
+        if not isinstance(raw_segments, list):
+            return []
+
+        items: list[Any] = []
+        for raw_segment in raw_segments:
+            if not isinstance(raw_segment, dict):
+                continue
+            raw_words = raw_segment.get("words")
+            if isinstance(raw_words, list):
+                items.extend(raw_words)
+        return items
+
+    @staticmethod
+    def _parse_word_item(item: Any) -> _AlignedWord | None:
+        if not isinstance(item, dict):
+            return None
+
+        word = str(item.get("word") or item.get("text") or "").strip()
+        if not word:
+            return None
+
+        try:
+            start = float(item["start"])
+            end = float(item["end"])
+        except Exception:
+            return None
+
+        if end <= start:
+            return None
+
+        raw_probability = item.get("score")
+        if raw_probability is None:
+            raw_probability = item.get("probability")
+
+        probability: float | None
+        try:
+            probability = None if raw_probability is None else float(raw_probability)
+        except Exception:
+            probability = None
+
+        return _AlignedWord(
+            start=start,
+            end=end,
+            word=word,
+            probability=probability,
+        )
+
+    @classmethod
+    def _find_segment_index_for_word(
+        cls,
+        segments: list[TranscriptSegment],
+        word: _AlignedWord,
+    ) -> int | None:
+        """Find the best owning segment for one aligned word.
+
+        Primary rule:
+        - assign by word midpoint inside segment interval.
+
+        Fallback rules:
+        - if midpoint is marginally outside because of frame rounding, allow a
+          small tolerance;
+        - if multiple segments overlap, choose maximum time-overlap;
+        - if there is no overlap, choose the nearest segment only when the word is
+          very close to the boundary.
+        """
+
+        midpoint = word.midpoint
+        candidates: list[tuple[float, float, int]] = []
+
+        for index, segment in enumerate(segments):
+            if segment.end <= segment.start:
+                continue
+
+            segment_start = float(segment.start)
+            segment_end = float(segment.end)
+            overlap = max(0.0, min(word.end, segment_end) - max(word.start, segment_start))
+
+            midpoint_inside = segment_start <= midpoint <= segment_end
+            midpoint_near = (
+                segment_start - cls._MIDPOINT_TOLERANCE_SECONDS
+                <= midpoint
+                <= segment_end + cls._MIDPOINT_TOLERANCE_SECONDS
+            )
+
+            if midpoint_inside or midpoint_near or overlap > 0:
+                # Higher overlap is better. If overlap ties, prefer the segment
+                # whose center is closer to the word midpoint.
+                segment_center = (segment_start + segment_end) / 2.0
+                center_distance = abs(midpoint - segment_center)
+                candidates.append((overlap, -center_distance, index))
+
+        if candidates:
+            candidates.sort(reverse=True)
+            return candidates[0][2]
+
+        nearest_index: int | None = None
+        nearest_distance = float("inf")
+
+        for index, segment in enumerate(segments):
+            if segment.end <= segment.start:
+                continue
+
+            if word.end < segment.start:
+                distance = segment.start - word.end
+            elif word.start > segment.end:
+                distance = word.start - segment.end
+            else:
+                distance = 0.0
+
+            if distance < nearest_distance:
+                nearest_distance = distance
+                nearest_index = index
+
+        if nearest_index is not None and nearest_distance <= cls._NEAREST_SEGMENT_TOLERANCE_SECONDS:
+            return nearest_index
+
+        return None
