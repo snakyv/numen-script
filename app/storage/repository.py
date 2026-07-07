@@ -12,7 +12,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 
-JobStatus = Literal["queued", "running", "processing", "done", "completed", "failed", "cancelled"]
+JobStatus = Literal["queued", "running", "processing", "done", "completed", "failed", "cancelled", "pending_deletion"]
 
 
 def utc_datetime() -> datetime:
@@ -195,6 +195,14 @@ class JobRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def list_pending_deletion(self, *, older_than_seconds: float = 0.0, limit: int = 50) -> list[WebJob]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def purge_job_row(self, job_id: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
     def cancel_job(self, job_id: str) -> WebJob | None:
         raise NotImplementedError
 
@@ -328,6 +336,51 @@ class SQLiteJobRepository(JobRepository):
             return [self._job_from_row(row) for row in rows]
 
     def delete(self, job_id: str) -> bool:
+        """Mark a job for asynchronous physical deletion.
+
+        API delete is intentionally two-phase: route handlers should not remove
+        files while a worker may still hold file descriptors. The background GC
+        worker later removes filesystem artifacts and calls purge_job_row().
+        """
+
+        with self.session_factory.begin() as session:
+            row = session.get(JobRow, job_id)
+            if row is None:
+                return False
+
+            settings = dict(row.settings or {})
+            deletion = dict(settings.get("deletion") or {})
+            deletion.setdefault("previous_status", row.status)
+            deletion["requested_at"] = _format_datetime(utc_datetime())
+            settings["deletion"] = deletion
+
+            row.status = "pending_deletion"
+            row.progress_message = "Pending deletion"
+            row.error = None
+            row.settings = settings
+            row.updated_at = utc_datetime()
+            self._add_event_row(session, job_id, "pending_deletion", "Job marked for background deletion")
+            session.flush()
+            return True
+
+    def list_pending_deletion(self, *, older_than_seconds: float = 0.0, limit: int = 50) -> list[WebJob]:
+        cutoff = utc_datetime().timestamp() - max(0.0, float(older_than_seconds))
+        with self.session_factory() as session:
+            rows = session.scalars(
+                select(JobRow)
+                .where(JobRow.status == "pending_deletion")
+                .order_by(JobRow.updated_at.asc())
+                .limit(max(1, int(limit)))
+            ).all()
+            return [
+                self._job_from_row(row)
+                for row in rows
+                if row.updated_at.timestamp() <= cutoff
+            ]
+
+    def purge_job_row(self, job_id: str) -> bool:
+        """Physically remove a job row after filesystem GC succeeded."""
+
         with self.session_factory.begin() as session:
             result = session.execute(delete(JobRow).where(JobRow.id == job_id))
             return bool(result.rowcount)

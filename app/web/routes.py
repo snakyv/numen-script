@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import mimetypes
 import uuid
 from dataclasses import fields, replace
@@ -21,6 +23,7 @@ from app.core.config import AppConfig, ENGINE_NAMES, PROFILE_NAMES
 from app.core.exceptions import MediaError
 from app.media.file_utils import MEDIA_EXTENSIONS
 from app.media.probe import get_media_duration_seconds
+from app.storage.job_gc import cancel_task, pending_deletion_gc_loop
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob, utc_now
 
 
@@ -287,12 +290,15 @@ def _event_label(stage: str) -> str:
         "silence_drop": "Silence guard",
         "context_guard": "Context Guard",
         "diarization": "Running diarization",
+        "alignment": "Aligning words",
         "summary": "Building summary",
         "exporting": "Saving exports",
         "finalizing": "Finalizing result",
         "completed": "Completed",
         "done": "Completed",
         "cancelled": "Cancelled",
+        "pending_deletion": "Pending deletion",
+        "deleted": "Deleted",
         "failed": "Failed",
         "traceback": "Traceback",
         "metadata": "Metadata updated",
@@ -309,7 +315,7 @@ def _event_state(stage: str) -> str:
     if normalized in {"failed", "traceback", "error"}:
         return "danger"
 
-    if normalized == "cancelled":
+    if normalized in {"cancelled", "pending_deletion", "deleted"}:
         return "neutral"
 
     if normalized in {"completed", "done"}:
@@ -334,6 +340,7 @@ def _event_state(stage: str) -> str:
         "postprocess",
         "retry",
         "diarization",
+        "alignment",
         "summary",
         "exporting",
         "finalizing",
@@ -502,6 +509,19 @@ def _accepted_payload(job: WebJob) -> JSONResponse:
 def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
     upload_dir = base_config.temp_dir / "web_uploads"
     store: JobRepository = SQLiteJobRepository(base_config.job_db_path)
+    logger = logging.getLogger(__name__)
+    gc_task: asyncio.Task[Any] | None = None
+
+    @app.on_event("startup")
+    async def _start_job_gc() -> None:
+        nonlocal gc_task
+        if not base_config.job_gc_enabled:
+            return
+        gc_task = asyncio.create_task(pending_deletion_gc_loop(store, base_config, logger))
+
+    @app.on_event("shutdown")
+    async def _stop_job_gc() -> None:
+        await cancel_task(gc_task)
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -921,7 +941,7 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
         if not deleted:
             return JSONResponse({"error": "job could not be deleted"}, status_code=500)
 
-        return {"job_id": job_id, "status": "deleted"}
+        return {"job_id": job_id, "status": "pending_deletion"}
 
     @app.get("/api/jobs/{job_id}/result", response_model=None)
     def api_job_result(job_id: str):

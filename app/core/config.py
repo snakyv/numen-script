@@ -379,6 +379,7 @@ class AppConfig:
     initial_prompt: str | None
     cpu_threads: int
     num_workers: int
+    model_cache_max_items: int
     sample_rate: int
     export_txt: bool
     export_txt_timestamps: bool
@@ -443,6 +444,12 @@ class AppConfig:
     realtime_micro_rescue_best_of: int
     realtime_micro_rescue_temperature: float
     realtime_micro_rescue_min_score_improvement: int
+    dynamic_language_policy: bool
+    language_window_size: int
+    language_window_min_probability: float
+    job_gc_enabled: bool
+    job_gc_interval_seconds: float
+    job_gc_pending_min_age_seconds: float
     adaptive_strategy: TranscriptionStrategy | None
     explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
@@ -487,6 +494,7 @@ class AppConfig:
             initial_prompt=_env_optional_str("INITIAL_PROMPT"),
             cpu_threads=_env_int("CPU_THREADS", 0),
             num_workers=_env_int("NUM_WORKERS", 1),
+            model_cache_max_items=_env_int("MODEL_CACHE_MAX_ITEMS", 2),
             sample_rate=_env_int("SAMPLE_RATE", 16000),
             export_txt=_env_bool("EXPORT_TXT", True),
             export_txt_timestamps=_env_bool("EXPORT_TXT_TIMESTAMPS", True),
@@ -510,7 +518,7 @@ class AppConfig:
             diarize=False,
             min_speakers=None,
             max_speakers=None,
-            align_words=False,
+            align_words=_env_bool("ALIGN_WORDS", False),
             summary=False,
             chapters=False,
             action_items=False,
@@ -551,6 +559,12 @@ class AppConfig:
             realtime_micro_rescue_best_of=_env_int("REALTIME_MICRO_RESCUE_BEST_OF", 1),
             realtime_micro_rescue_temperature=_env_float("REALTIME_MICRO_RESCUE_TEMPERATURE", 0.0),
             realtime_micro_rescue_min_score_improvement=_env_int("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT", 8),
+            dynamic_language_policy=_env_bool("DYNAMIC_LANGUAGE_POLICY", True),
+            language_window_size=_env_int("LANGUAGE_WINDOW_SIZE", 5),
+            language_window_min_probability=_env_float("LANGUAGE_WINDOW_MIN_PROBABILITY", 0.72),
+            job_gc_enabled=_env_bool("JOB_GC_ENABLED", True),
+            job_gc_interval_seconds=_env_float("JOB_GC_INTERVAL_SECONDS", 60.0),
+            job_gc_pending_min_age_seconds=_env_float("JOB_GC_PENDING_MIN_AGE_SECONDS", 300.0),
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
@@ -625,6 +639,14 @@ class AppConfig:
             "realtime_micro_rescue_best_of",
             "realtime_micro_rescue_temperature",
             "realtime_micro_rescue_min_score_improvement",
+            "dynamic_language_policy",
+            "language_window_size",
+            "language_window_min_probability",
+            "model_cache_max_items",
+            "job_gc_enabled",
+            "job_gc_interval_seconds",
+            "job_gc_pending_min_age_seconds",
+            "align_words",
         }
         explicit = set(self.explicit_overrides)
 
@@ -750,6 +772,16 @@ class AppConfig:
             raise ValueError("REALTIME_MICRO_RESCUE_TEMPERATURE must be >= 0.")
         if self.realtime_micro_rescue_min_score_improvement < 0:
             raise ValueError("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT must be >= 0.")
+        if self.model_cache_max_items < 1:
+            raise ValueError("MODEL_CACHE_MAX_ITEMS must be >= 1.")
+        if self.language_window_size < 1:
+            raise ValueError("LANGUAGE_WINDOW_SIZE must be >= 1.")
+        if not (0.0 <= self.language_window_min_probability <= 1.0):
+            raise ValueError("LANGUAGE_WINDOW_MIN_PROBABILITY must be in range [0, 1].")
+        if self.job_gc_interval_seconds < 1:
+            raise ValueError("JOB_GC_INTERVAL_SECONDS must be >= 1.")
+        if self.job_gc_pending_min_age_seconds < 0:
+            raise ValueError("JOB_GC_PENDING_MIN_AGE_SECONDS must be >= 0.")
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
         if self.max_upload_bytes < 1024 * 1024:

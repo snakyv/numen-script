@@ -11,6 +11,7 @@ from typing import Any
 
 from app.core.config import AppConfig
 from app.core.pipeline import LocalTranscriber
+from app.core.resource_manager import release_torch_memory
 from app.media.file_utils import validate_input_file
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob
 from app.ui.logger import setup_logger
@@ -221,6 +222,8 @@ class LocalTranscriptionWorker:
             )
             self.repository.add_event(job.id, "failed", str(exc))
             self.repository.add_event(job.id, "traceback", tb)
+        finally:
+            release_torch_memory(self.logger, reason="worker_job_finished")
 
     def _job_was_cancelled(self, job_id: str) -> bool:
         try:
@@ -229,7 +232,7 @@ class LocalTranscriptionWorker:
             self.logger.exception("Failed to read cancellation state: job_id=%s", job_id)
             return False
 
-        return current is not None and current.status == "cancelled"
+        return current is not None and current.status in {"cancelled", "pending_deletion"}
 
     def _record_pipeline_event(self, job_id: str, stage: str, message: str) -> None:
         """Persist pipeline-level telemetry and keep the job headline fresh.
@@ -261,6 +264,7 @@ class LocalTranscriptionWorker:
                 "context_guard",
                 "silence_drop",
                 "diarization",
+                "alignment",
                 "summary",
                 "finalizing",
                 "exporting",

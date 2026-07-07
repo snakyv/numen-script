@@ -23,12 +23,13 @@ class FasterWhisperEngine(ASREngine):
         cpu_threads: int = 0,
         num_workers: int = 1,
         logger: logging.Logger | None = None,
+        model: Any | None = None,
     ) -> None:
         self.settings = settings
         self.cpu_threads = cpu_threads
         self.num_workers = num_workers
         self.logger = logger or logging.getLogger(__name__)
-        self.model = self._load_model()
+        self.model = model if model is not None else self._load_model()
         self.pipeline = self._build_pipeline_if_needed()
 
     def _load_model(self):

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.core.config import AppConfig
+from app.core.language_policy import SlidingLanguageWindow
 from app.core.models import (
     ASRAttemptResult,
     ASRChunkResult,
@@ -63,6 +64,11 @@ class ASROrchestrator:
         self.max_context_chars = max_context_chars
         self.clean_context: deque[str] = deque(maxlen=max_context_segments)
         self.previous_clean_language: str | None = None
+        self.language_window = SlidingLanguageWindow(
+            enabled=bool(getattr(config, "dynamic_language_policy", True)),
+            max_size=max(1, int(getattr(config, "language_window_size", 5) or 5)),
+            min_probability=float(getattr(config, "language_window_min_probability", 0.72) or 0.72),
+        )
 
         self.cascade_enabled = self._is_realtime_cascade_enabled()
         self.throttle_after_chunks = max(1, int(getattr(config, "realtime_throttle_after_chunks", 2) or 2))
@@ -82,6 +88,16 @@ class ASROrchestrator:
                 max_job_retries=999,
                 retry_only_danger=False,
             )
+
+
+    def current_language_policy(self) -> dict[str, Any]:
+        """Return the current dynamic language-policy snapshot for downstream stages."""
+
+        explicit_language = None if self.runtime.language == "auto" else self.runtime.language
+        return self.language_window.snapshot(
+            explicit_language=explicit_language,
+            previous_language=self.previous_clean_language,
+        ).to_dict()
 
     @property
     def current_rtf(self) -> float:
@@ -104,7 +120,11 @@ class ASROrchestrator:
         total_chunks: int,
         source: str = "unknown",
     ) -> ASRChunkResult:
-        expected_language = None if self.runtime.language == "auto" else self.runtime.language
+        explicit_language = None if self.runtime.language == "auto" else self.runtime.language
+        language_policy = self.language_window.snapshot(
+            explicit_language=explicit_language,
+            previous_language=self.previous_clean_language,
+        )
         features = ChunkQualityAudioFeatures(
             chunk_index=chunk_index,
             total_chunks=total_chunks,
@@ -112,8 +132,10 @@ class ASROrchestrator:
             chunk_duration=chunk_duration,
             speech_window_count=speech_window_count,
             speech_duration=speech_duration,
-            expected_language=expected_language,
+            expected_language=language_policy.expected_language,
             previous_language=self.previous_clean_language,
+            expected_scripts=language_policy.expected_scripts,
+            language_policy_source=language_policy.source,
             source=source,
         )
 
@@ -172,6 +194,13 @@ class ASROrchestrator:
                 f"Skipped prompt context update after chunk {chunk_index + 1}/{total_chunks}; gate={final_decision.status}, score={final_decision.score}.",
             )
 
+        self.language_window.observe(
+            language=final_attempt.detected_language,
+            probability=final_attempt.language_probability,
+            chunk_index=chunk_index,
+            accepted=final_decision.is_clean,
+        )
+
         chunk_wall = time.perf_counter() - chunk_started
         self._update_speed_state(chunk_duration, chunk_wall)
 
@@ -194,6 +223,8 @@ class ASROrchestrator:
                 "cascade_enabled": self.cascade_enabled,
                 "retry_budget": self.retry_budget.to_dict(),
                 "speed_state": self.speed_state.to_dict(),
+                "language_policy": language_policy.to_dict(),
+                "language_window": self.language_window.to_dict(),
                 "target_rtf": self.speed_state.target_rtf,
                 "current_rtf": round(self.current_rtf, 6),
                 "speed_governor_active": self.speed_governor_active,
@@ -296,6 +327,8 @@ class ASROrchestrator:
                 speech_duration=features.speech_duration,
                 expected_language=features.expected_language,
                 previous_language=features.previous_language,
+                expected_scripts=features.expected_scripts,
+                language_policy_source=features.language_policy_source,
                 detected_language=detected_language,
                 language_probability=language_probability,
                 source=features.source,

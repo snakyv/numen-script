@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import subprocess
 import tempfile
 import warnings
@@ -13,6 +14,7 @@ from typing import Any, Iterable
 import numpy as np
 
 from app.core.exceptions import OptionalFeatureError
+from app.core.resource_manager import heavy_allocation_guard, release_torch_memory
 
 
 @dataclass(slots=True)
@@ -49,6 +51,8 @@ class PyannoteDiarizer:
         "pyannote/speaker-diarization-3.1",
     )
     TARGET_SAMPLE_RATE = 16000
+    _pipeline_cache: dict[str, Any] = {}
+    _pipeline_lock = threading.RLock()
 
     def __init__(self, hf_token: str | None = None, logger: logging.Logger | None = None) -> None:
         self.logger = logger or logging.getLogger(__name__)
@@ -75,7 +79,29 @@ class PyannoteDiarizer:
                 "Не установлен pyannote.audio. Выполните: pip install pyannote.audio"
             ) from exc
 
-        self.pipeline = self._load_pipeline(Pipeline)
+        self.pipeline = self._get_or_load_pipeline(Pipeline)
+
+
+    def _get_or_load_pipeline(self, pipeline_class: Any) -> Any:
+        """Return a cached pyannote pipeline for the current worker process."""
+
+        # Do not use the raw token as a cache key in logs/telemetry. A short hash
+        # is sufficient to avoid mixing pipelines when operators rotate tokens.
+        import hashlib
+
+        token_key = hashlib.sha1(self.hf_token.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        with self._pipeline_lock:
+            cached = self._pipeline_cache.get(token_key)
+            if cached is not None:
+                self.logger.info("Reusing cached diarization pipeline.")
+                return cached
+
+        with heavy_allocation_guard(self.logger, reason="load pyannote pipeline"):
+            pipeline = self._load_pipeline(pipeline_class)
+
+        with self._pipeline_lock:
+            self._pipeline_cache[token_key] = pipeline
+        return pipeline
 
     @classmethod
     def _prepare_quiet_runtime(cls) -> None:
@@ -179,13 +205,14 @@ class PyannoteDiarizer:
 
             with warnings.catch_warnings():
                 self._suppress_noisy_optional_warnings()
-                return self.pipeline(
-                    {
-                        "waveform": waveform,
-                        "sample_rate": sample_rate,
-                    },
-                    **kwargs,
-                )
+                with heavy_allocation_guard(self.logger, reason="run pyannote diarization"):
+                    return self.pipeline(
+                        {
+                            "waveform": waveform,
+                            "sample_rate": sample_rate,
+                        },
+                        **kwargs,
+                    )
         except OptionalFeatureError:
             raise
         except Exception as exc:

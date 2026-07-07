@@ -61,6 +61,7 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--initial-prompt")
     parser.add_argument("--cpu-threads", type=int)
     parser.add_argument("--num-workers", type=int)
+    parser.add_argument("--model-cache-max-items", type=int)
     parser.add_argument("--sample-rate", type=int)
     parser.add_argument("--audio-enhance", action="store_true", default=None)
     parser.add_argument("--normalize-audio", action="store_true", default=None)
@@ -89,6 +90,12 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--realtime-target-rtf", type=float)
     parser.add_argument("--realtime-in-memory-chunks", type=str_to_bool, nargs="?", const=True)
     parser.add_argument("--realtime-throttle-after-chunks", type=int)
+    parser.add_argument("--dynamic-language-policy", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--language-window-size", type=int)
+    parser.add_argument("--language-window-min-probability", type=float)
+    parser.add_argument("--job-gc-enabled", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--job-gc-interval-seconds", type=float)
+    parser.add_argument("--job-gc-pending-min-age-seconds", type=float)
 
     for export in [
         "txt",

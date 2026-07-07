@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from app.alignment.whisperx_aligner import WhisperXAligner, WhisperXAlignmentReport
 from app.asr.model_manager import build_asr_engine
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.asr_orchestrator import ASROrchestrator
@@ -12,6 +13,7 @@ from app.core.micro_rescue import MicroRescueController
 from app.core.exceptions import OptionalFeatureError
 from app.core.models import AudioPreparationReport, MicroRescueBudget, PipelineStageTimings, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
 from app.core.profile_selector import AdaptiveProfileSelector
+from app.core.resource_manager import heavy_allocation_guard, release_torch_memory
 from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
@@ -241,6 +243,7 @@ class LocalTranscriber:
         retry_report: dict[str, Any] | None = None,
         pipeline_telemetry: PipelineTelemetry | None = None,
         diarization_report: dict[str, Any] | None = None,
+        alignment_report: dict[str, Any] | None = None,
         segmentation_report: dict[str, Any] | None = None,
         micro_rescue_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -251,6 +254,11 @@ class LocalTranscriber:
             "smart_audio_prep": self.config.smart_audio_prep,
             "neural_audio_enhance": self.config.neural_audio_enhance,
             "audio_forensics_backend": self.config.audio_forensics_backend,
+            "align_words": self.config.align_words,
+            "dynamic_language_policy": self.config.dynamic_language_policy,
+            "language_window_size": self.config.language_window_size,
+            "language_window_min_probability": self.config.language_window_min_probability,
+            "model_cache_max_items": self.config.model_cache_max_items,
             "confidence_retry": self.config.confidence_retry,
             "speech_windows_total": speech_windows_total,
             "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),
@@ -290,6 +298,9 @@ class LocalTranscriber:
 
         if diarization_report is not None:
             payload["diarization_report"] = diarization_report
+
+        if alignment_report is not None:
+            payload["alignment_report"] = alignment_report
 
         if segmentation_report is not None:
             payload["segmentation_report"] = segmentation_report
@@ -470,8 +481,7 @@ class LocalTranscriber:
             return False, [segment], report
         finally:
             self.runtime.beam_size = original_beam
-            if self.config.privacy_mode:
-                remove_file_silent(retry_file)
+            remove_file_silent(retry_file)
 
     def _apply_confidence_retry(
         self,
@@ -822,8 +832,7 @@ class LocalTranscriber:
                     store.save(manifest)
                     raise
                 finally:
-                    if self.config.privacy_mode:
-                        remove_file_silent(chunk_file)
+                    remove_file_silent(chunk_file)
 
             postprocess_started = time.perf_counter()
             self._emit_event("postprocess", "Merging chunk transcripts and removing duplicate segments.")
@@ -858,15 +867,21 @@ class LocalTranscriber:
                         max_segment_seconds=self.config.realtime_max_micro_rescue_segment_seconds,
                         max_wall_seconds=self.config.realtime_micro_rescue_max_wall_seconds,
                     )
+                    language_policy_snapshot = asr_orchestrator.current_language_policy()
                     merged_segments, micro_report = controller.run(
                         audio=decoded_audio,
                         sample_rate=self.config.sample_rate,
                         segments=merged_segments,
-                        file_language=first_language or (None if self.runtime.language == "auto" else self.runtime.language),
+                        file_language=(
+                            language_policy_snapshot.get("expected_language")
+                            or first_language
+                            or (None if self.runtime.language == "auto" else self.runtime.language)
+                        ),
                         language_probability=first_language_probability,
                         budget=budget,
                         speed_state=asr_orchestrator.speed_state,
                     )
+                    micro_report.target_language_policy["dynamic_language_policy"] = language_policy_snapshot
                     micro_rescue_report = micro_report.to_dict()
                     asr_inference_seconds_total += float(micro_rescue_report.get("inference_seconds", 0.0) or 0.0)
                     self._emit_event(
@@ -926,12 +941,13 @@ class LocalTranscriber:
                 diarization_started = time.perf_counter()
                 self._emit_event("diarization", "Starting speaker diarization with pyannote.")
                 try:
-                    diarizer = PyannoteDiarizer(self.config.hf_token, logger=self.logger)
-                    turns = diarizer.diarize(
-                        source_audio,
-                        min_speakers=self.config.min_speakers,
-                        max_speakers=self.config.max_speakers,
-                    )
+                    with heavy_allocation_guard(self.logger, reason="diarization stage"):
+                        diarizer = PyannoteDiarizer(self.config.hf_token, logger=self.logger)
+                        turns = diarizer.diarize(
+                            source_audio,
+                            min_speakers=self.config.min_speakers,
+                            max_speakers=self.config.max_speakers,
+                        )
                     merged_segments = assign_speakers(merged_segments, turns)
                     merged_segments = self._postprocess_segments(
                         merged_segments,
@@ -975,6 +991,33 @@ class LocalTranscriber:
                     self._emit_event("diarization", f"Diarization skipped: {first_line}")
                     self.logger.warning("Diarization skipped: %s", first_line)
 
+            alignment_report: dict[str, Any] | None = None
+            if self.config.align_words:
+                alignment_started = time.perf_counter()
+                self._emit_event("alignment", "Starting WhisperX word alignment.")
+                try:
+                    aligner = WhisperXAligner(device=self.runtime.device, logger=self.logger)
+                    merged_segments, align_report_obj = aligner.align(
+                        source_audio,
+                        merged_segments,
+                        first_language or (None if self.runtime.language == "auto" else self.runtime.language) or self.runtime.language,
+                    )
+                    alignment_report = align_report_obj.to_dict()
+                    stage_timings.alignment_seconds = time.perf_counter() - alignment_started
+                    self._emit_event(
+                        "alignment",
+                        f"WhisperX alignment {alignment_report.get('status')}: words={alignment_report.get('aligned_words', 0)}.",
+                    )
+                except OptionalFeatureError as exc:
+                    alignment_report = WhisperXAlignmentReport(
+                        enabled=True,
+                        status="failed",
+                        error=str(exc),
+                        processing_seconds=time.perf_counter() - alignment_started,
+                    ).to_dict()
+                    stage_timings.alignment_seconds = time.perf_counter() - alignment_started
+                    self._emit_event("alignment", f"WhisperX alignment skipped: {str(exc).splitlines()[0] if str(exc) else 'unknown error'}")
+
             summary_payload = None
             if self.config.summary or self.config.chapters or self.config.action_items or self.config.keywords:
                 summary_started = time.perf_counter()
@@ -1003,6 +1046,7 @@ class LocalTranscriber:
                 retry_budget=asr_orchestrator.retry_budget.to_dict(),
                 speed_state=asr_orchestrator.speed_state.to_dict(),
                 micro_rescue=micro_rescue_report or {},
+                alignment=alignment_report or {},
             )
 
             self._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
@@ -1027,6 +1071,7 @@ class LocalTranscriber:
                     retry_report=retry_report,
                     pipeline_telemetry=pipeline_telemetry,
                     diarization_report=diarization_report,
+                    alignment_report=alignment_report,
                     segmentation_report=segmentation_report,
                     micro_rescue_report=micro_rescue_report,
                 ),
@@ -1037,6 +1082,7 @@ class LocalTranscriber:
                 browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
                 summary=summary_payload,
                 pipeline_telemetry=pipeline_telemetry,
+                alignment_report=alignment_report,
                 adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
             )
             export_started = time.perf_counter()
@@ -1056,6 +1102,7 @@ class LocalTranscriber:
             manifest["pipeline_metrics"] = pipeline_telemetry.to_dict()
             manifest["chunk_telemetry"] = chunk_telemetry
             manifest["diarization_report"] = diarization_report
+            manifest["alignment_report"] = alignment_report
             manifest["segmentation_report"] = segmentation_report
             manifest["micro_rescue_report"] = micro_rescue_report
             manifest["adaptive_strategy"] = None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
@@ -1063,8 +1110,8 @@ class LocalTranscriber:
             self._emit_event("completed", "Pipeline completed and manifest saved.")
             return result, saved
         finally:
-            if self.config.privacy_mode:
-                remove_directory_silent(temp_root)
+            remove_directory_silent(temp_root)
+            release_torch_memory(self.logger, reason="pipeline_finished")
 
 
 def _segment_from_dict(data: dict[str, Any]) -> TranscriptSegment:

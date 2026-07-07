@@ -323,12 +323,16 @@ def _language_drift_issue(text: str, features: ChunkQualityAudioFeatures) -> Qua
         )
 
     dominant_script = _dominant_script(text)
-    expected_scripts = _LANG_SCRIPT_HINTS.get(expected) or _LANG_SCRIPT_HINTS.get(previous) or set()
+    explicit_scripts = set(features.expected_scripts or ())
+    expected_scripts = explicit_scripts or _LANG_SCRIPT_HINTS.get(expected) or _LANG_SCRIPT_HINTS.get(previous) or set()
     if dominant_script and expected_scripts and dominant_script not in expected_scripts:
         return QualityIssue(
             code="language_drift_risk",
             severity=QualityIssueSeverity.WARNING,
-            message=f"Dominant script changed to {dominant_script}; expected one of {sorted(expected_scripts)}.",
+            message=(
+                f"Dominant script changed to {dominant_script}; expected one of {sorted(expected_scripts)}"
+                + (f" via {features.language_policy_source}." if features.language_policy_source else ".")
+            ),
             score_delta=14,
         )
 
@@ -564,6 +568,8 @@ def evaluate_chunk_quality(
             audio_features.expected_language or audio_features.previous_language,
             audio_features.language_probability,
         )
+        if audio_features.expected_scripts:
+            policy.expected_scripts = tuple(audio_features.expected_scripts)
         mismatch, _script = _script_mismatch(text, policy)
         if (
             policy.enabled
