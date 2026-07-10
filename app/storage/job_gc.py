@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import AppConfig
+from app.storage.artifact_store import ArtifactStore, ArtifactStoreError
 from app.storage.repository import JobRepository, WebJob
 
 
@@ -68,9 +69,7 @@ def _candidate_paths(job: WebJob, config: AppConfig) -> list[Path]:
         path = _resolve_existing(value)
         if path is None:
             return
-        if _safe_under(path, [config.output_dir]):
-            candidates.append(path.parent if path.is_file() else path)
-        elif _safe_under(path, [config.temp_dir]):
+        if _safe_under(path, [config.output_dir]) or _safe_under(path, [config.temp_dir]):
             candidates.append(path.parent if path.is_file() else path)
 
     for value in (job.files or {}).values():
@@ -106,8 +105,21 @@ def _candidate_paths(job: WebJob, config: AppConfig) -> list[Path]:
     return sorted(unique.values(), key=lambda p: len(p.parts), reverse=True)
 
 
-def collect_pending_deletion_job(job: WebJob, repository: JobRepository, config: AppConfig) -> JobGCReport:
+def collect_pending_deletion_job(
+    job: WebJob,
+    repository: JobRepository,
+    config: AppConfig,
+    artifact_store: ArtifactStore | None = None,
+) -> JobGCReport:
     report = JobGCReport(job_id=job.id)
+
+    if artifact_store is not None:
+        try:
+            artifact_directory = artifact_store.job_directory(job.id, create=False)
+            if artifact_store.delete_job(job.id):
+                report.deleted_paths.append(str(artifact_directory))
+        except ArtifactStoreError as exc:
+            report.errors.append(f"artifact_store:{job.id}: {exc}")
     for path in _candidate_paths(job, config):
         try:
             if not path.exists():
@@ -129,6 +141,7 @@ async def run_pending_deletion_gc_once(
     repository: JobRepository,
     config: AppConfig,
     logger: logging.Logger | None = None,
+    artifact_store: ArtifactStore | None = None,
 ) -> list[JobGCReport]:
     logger = logger or logging.getLogger(__name__)
     jobs = repository.list_pending_deletion(
@@ -137,7 +150,13 @@ async def run_pending_deletion_gc_once(
     )
     reports: list[JobGCReport] = []
     for job in jobs:
-        report = await asyncio.to_thread(collect_pending_deletion_job, job, repository, config)
+        report = await asyncio.to_thread(
+            collect_pending_deletion_job,
+            job,
+            repository,
+            config,
+            artifact_store,
+        )
         reports.append(report)
         if report.errors:
             logger.warning("Job GC failed partially: %s", report.to_dict())
@@ -150,11 +169,12 @@ async def pending_deletion_gc_loop(
     repository: JobRepository,
     config: AppConfig,
     logger: logging.Logger | None = None,
+    artifact_store: ArtifactStore | None = None,
 ) -> None:
     logger = logger or logging.getLogger(__name__)
     while True:
         try:
-            await run_pending_deletion_gc_once(repository, config, logger)
+            await run_pending_deletion_gc_once(repository, config, logger, artifact_store)
         except asyncio.CancelledError:
             raise
         except Exception:

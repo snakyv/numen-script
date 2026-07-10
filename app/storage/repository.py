@@ -1,24 +1,46 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, select, update
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, event, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 
-JobStatus = Literal["queued", "running", "processing", "done", "completed", "failed", "cancelled", "pending_deletion"]
+from app.storage.artifact_store import ArtifactStore
+
+JobStatus = Literal[
+    "queued",
+    "running",
+    "processing",
+    "done",
+    "completed",
+    "failed",
+    "cancelled",
+    "pending_deletion",
+]
+
+
+def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
+    """Apply mandatory SQLite safety and concurrency pragmas per connection."""
+
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cursor.close()
 
 
 def utc_datetime() -> datetime:
     """Return a timezone-aware UTC datetime."""
 
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def utc_now() -> str:
@@ -29,7 +51,7 @@ def utc_now() -> str:
 
 def _parse_datetime(value: str | datetime | None) -> datetime:
     if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
     if not value:
         return utc_datetime()
@@ -39,7 +61,7 @@ def _parse_datetime(value: str | datetime | None) -> datetime:
     except ValueError:
         return utc_datetime()
 
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _format_datetime(value: datetime | None) -> str:
@@ -47,9 +69,9 @@ def _format_datetime(value: datetime | None) -> str:
         return utc_now()
 
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
+        value = value.replace(tzinfo=UTC)
 
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return value.astimezone(UTC).isoformat(timespec="seconds")
 
 
 @dataclass(slots=True)
@@ -127,12 +149,12 @@ class JobRow(Base):
     files: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, nullable=False)
     settings: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
-    events: Mapped[list["JobEventRow"]] = relationship(
+    events: Mapped[list[JobEventRow]] = relationship(
         back_populates="job",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    metrics: Mapped[list["JobMetricRow"]] = relationship(
+    metrics: Mapped[list[JobMetricRow]] = relationship(
         back_populates="job",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -253,10 +275,61 @@ class SQLiteJobRepository(JobRepository):
             f"sqlite:///{self.db_path.as_posix()}",
             echo=echo,
             future=True,
-            connect_args={"check_same_thread": False},
+            connect_args={"check_same_thread": False, "timeout": 5.0},
         )
+        event.listen(self.engine, "connect", _configure_sqlite_connection)
         self.session_factory = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
         Base.metadata.create_all(self.engine)
+
+    def close(self) -> None:
+        """Dispose pooled SQLite connections owned by this repository."""
+
+        self.engine.dispose()
+
+    def migrate_legacy_inline_results(
+        self,
+        artifact_store: ArtifactStore,
+        *,
+        batch_size: int = 25,
+    ) -> int:
+        """Move legacy inline transcript JSON into ArtifactStore in small batches."""
+
+        migrated = 0
+        safe_batch_size = max(1, int(batch_size))
+
+        while True:
+            with self.session_factory.begin() as session:
+                rows = session.scalars(
+                    select(JobRow)
+                    .where(
+                        JobRow.result.is_not(None),
+                        func.json_extract(JobRow.result, "$.relative_path").is_(None),
+                    )
+                    .order_by(JobRow.created_at.asc())
+                    .limit(safe_batch_size)
+                ).all()
+
+                if not rows:
+                    break
+
+                for row in rows:
+                    payload = dict(row.result or {})
+                    record = artifact_store.save_json(
+                        row.id,
+                        kind="result",
+                        payload=payload,
+                        filename="result.json",
+                    )
+                    metadata = record.to_dict()
+                    metadata["segment_count"] = ArtifactStore.segment_count(payload)
+                    files = dict(row.files or {})
+                    files["json"] = record.relative_path
+                    row.result = metadata
+                    row.files = files
+                    row.updated_at = utc_datetime()
+                    migrated += 1
+
+        return migrated
 
     def create(self, job: WebJob) -> WebJob:
         with self.session_factory.begin() as session:
@@ -327,13 +400,55 @@ class SQLiteJobRepository(JobRepository):
             return self._job_from_row(row)
 
     def list(self, limit: int = 100) -> list[WebJob]:
+        """Return a lightweight collection projection without loading result JSON."""
+
+        safe_limit = max(1, int(limit))
+        segment_count = func.coalesce(
+            func.json_extract(JobRow.result, "$.segment_count"),
+            0,
+        ).label("segment_count")
+        has_result = JobRow.result.is_not(None).label("has_result")
+
         with self.session_factory() as session:
-            rows = session.scalars(
-                select(JobRow)
+            rows = session.execute(
+                select(
+                    JobRow.id,
+                    JobRow.status,
+                    JobRow.original_filename,
+                    JobRow.file_path,
+                    JobRow.created_at,
+                    JobRow.updated_at,
+                    JobRow.profile,
+                    JobRow.language,
+                    JobRow.device,
+                    JobRow.engine,
+                    JobRow.progress_message,
+                    JobRow.error,
+                    segment_count,
+                    has_result,
+                )
                 .order_by(JobRow.created_at.desc())
-                .limit(max(1, int(limit)))
+                .limit(safe_limit)
             ).all()
-            return [self._job_from_row(row) for row in rows]
+
+        return [
+            WebJob(
+                id=row.id,
+                status=row.status,
+                original_filename=row.original_filename,
+                uploaded_path=row.file_path,
+                created_at=_format_datetime(row.created_at),
+                updated_at=_format_datetime(row.updated_at),
+                profile=row.profile,
+                language=row.language,
+                device=row.device,
+                engine=row.engine,
+                progress_message=row.progress_message,
+                error=row.error,
+                result={"segment_count": int(row.segment_count or 0)} if row.has_result else None,
+            )
+            for row in rows
+        ]
 
     def delete(self, job_id: str) -> bool:
         """Mark a job for asynchronous physical deletion.
@@ -372,11 +487,7 @@ class SQLiteJobRepository(JobRepository):
                 .order_by(JobRow.updated_at.asc())
                 .limit(max(1, int(limit)))
             ).all()
-            return [
-                self._job_from_row(row)
-                for row in rows
-                if row.updated_at.timestamp() <= cutoff
-            ]
+            return [self._job_from_row(row) for row in rows if row.updated_at.timestamp() <= cutoff]
 
     def purge_job_row(self, job_id: str) -> bool:
         """Physically remove a job row after filesystem GC succeeded."""
@@ -505,10 +616,7 @@ class SQLiteJobRepository(JobRepository):
 
         with self.session_factory() as session:
             row = session.scalars(
-                select(JobRow)
-                .where(JobRow.status == "queued")
-                .order_by(JobRow.created_at.asc())
-                .limit(1)
+                select(JobRow).where(JobRow.status == "queued").order_by(JobRow.created_at.asc()).limit(1)
             ).first()
             return self._job_from_row(row) if row is not None else None
 
@@ -522,10 +630,7 @@ class SQLiteJobRepository(JobRepository):
 
         with self.session_factory.begin() as session:
             row = session.scalars(
-                select(JobRow)
-                .where(JobRow.status == "queued")
-                .order_by(JobRow.created_at.asc())
-                .limit(1)
+                select(JobRow).where(JobRow.status == "queued").order_by(JobRow.created_at.asc()).limit(1)
             ).first()
 
             if row is None:
@@ -545,9 +650,7 @@ class SQLiteJobRepository(JobRepository):
         failed = 0
 
         with self.session_factory.begin() as session:
-            rows = session.scalars(
-                select(JobRow).where(JobRow.status.in_(["running", "processing"]))
-            ).all()
+            rows = session.scalars(select(JobRow).where(JobRow.status.in_(["running", "processing"]))).all()
 
             for row in rows:
                 if row.updated_at.timestamp() >= cutoff:
@@ -694,7 +797,26 @@ class InMemoryJobRepository(JobRepository):
         return sorted(self._jobs.values(), key=lambda item: item.created_at, reverse=True)[:limit]
 
     def delete(self, job_id: str) -> bool:
-        return self._jobs.pop(job_id, None) is not None
+        job = self._jobs.get(job_id)
+        if job is None:
+            return False
+        job.status = "pending_deletion"
+        job.progress_message = "Pending deletion"
+        job.updated_at = utc_now()
+        return True
+
+    def list_pending_deletion(self, *, older_than_seconds: float = 0.0, limit: int = 50) -> list[WebJob]:
+        del older_than_seconds
+        pending = [job for job in self._jobs.values() if job.status == "pending_deletion"]
+        return sorted(pending, key=lambda item: item.updated_at)[: max(1, int(limit))]
+
+    def purge_job_row(self, job_id: str) -> bool:
+        removed = self._jobs.pop(job_id, None)
+        if removed is None:
+            return False
+        self._events = [event for event in self._events if event.job_id != job_id]
+        self._metrics = [metric for metric in self._metrics if metric.job_id != job_id]
+        return True
 
     def cancel_job(self, job_id: str) -> WebJob | None:
         job = self._jobs.get(job_id)

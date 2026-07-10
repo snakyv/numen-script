@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import signal
 import time
@@ -13,6 +12,7 @@ from app.core.config import AppConfig
 from app.core.pipeline import LocalTranscriber
 from app.core.resource_manager import release_torch_memory
 from app.media.file_utils import validate_input_file
+from app.storage.artifact_store import ArtifactStore
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob
 from app.ui.logger import setup_logger
 
@@ -41,11 +41,13 @@ class LocalTranscriptionWorker:
         *,
         base_config: AppConfig,
         repository: JobRepository,
+        artifact_store: ArtifactStore | None = None,
         worker_config: WorkerConfig | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.base_config = base_config
         self.repository = repository
+        self.artifact_store = artifact_store or ArtifactStore.from_database_path(base_config.job_db_path)
         self.worker_config = worker_config or WorkerConfig()
         self.logger = logger or setup_logger(
             base_config.log_dir,
@@ -59,11 +61,13 @@ class LocalTranscriptionWorker:
         config: AppConfig,
         *,
         worker_config: WorkerConfig | None = None,
-    ) -> "LocalTranscriptionWorker":
+    ) -> LocalTranscriptionWorker:
         repository = SQLiteJobRepository(config.job_db_path)
+        artifact_store = ArtifactStore.from_database_path(config.job_db_path)
         return cls(
             base_config=config,
             repository=repository,
+            artifact_store=artifact_store,
             worker_config=worker_config,
         )
 
@@ -139,7 +143,11 @@ class LocalTranscriptionWorker:
                 error=None,
             )
             self.repository.add_event(job.id, "worker", f"Started by {self.worker_config.worker_id}")
-            self.repository.add_event(job.id, "preparing", "Preparing runtime configuration from saved job settings.")
+            self.repository.add_event(
+                job.id,
+                "preparing",
+                "Preparing runtime configuration from saved job settings.",
+            )
 
             job_config = self._build_job_config(job)
             job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
@@ -157,19 +165,31 @@ class LocalTranscriptionWorker:
             input_path = validate_input_file(job.uploaded_path)
 
             if self._job_was_cancelled(job.id):
-                self.repository.add_event(job.id, "cancelled", "Worker stopped before transcription pipeline after user cancellation.")
+                self.repository.add_event(
+                    job.id,
+                    "cancelled",
+                    "Worker stopped before transcription pipeline after user cancellation.",
+                )
                 return
 
             self.repository.update(
                 job.id,
                 progress_message="Running transcription pipeline...",
             )
-            self.repository.add_event(job.id, "processing", "Worker handed off to the transcription pipeline.")
+            self.repository.add_event(
+                job.id,
+                "processing",
+                "Worker handed off to the transcription pipeline.",
+            )
 
             result, saved = transcriber.transcribe_file(input_path)
 
             if self._job_was_cancelled(job.id):
-                self.repository.add_event(job.id, "cancelled", "Worker finished current safe section and preserved cancelled status.")
+                self.repository.add_event(
+                    job.id,
+                    "cancelled",
+                    "Worker finished current safe section and preserved cancelled status.",
+                )
                 self.logger.info("Job cancelled after pipeline returned: id=%s", job.id)
                 return
 
@@ -183,12 +203,19 @@ class LocalTranscriptionWorker:
             )
             chunks_processed = telemetry.chunk_count if telemetry is not None else None
 
+            result_payload = result.to_dict()
+            result_metadata, artifact_files = self.artifact_store.publish_transcription(
+                job.id,
+                result_payload=result_payload,
+                exported_files=saved,
+            )
+
             self.repository.update(
                 job.id,
                 status="completed",
                 progress_message="Completed",
-                result=result.to_dict(),
-                files={key: str(path) for key, path in saved.items()},
+                result=result_metadata,
+                files=artifact_files,
                 profile=result.profile_name,
                 language=result.detected_language,
                 device=result.device,
@@ -324,7 +351,9 @@ class LocalTranscriptionWorker:
             elif key in tuple_path_fields:
                 converted[key] = tuple(Path(str(item)) for item in value) if isinstance(value, list) else ()
             elif key in tuple_str_fields:
-                converted[key] = tuple(str(item) for item in value) if isinstance(value, list | tuple) else tuple()
+                converted[key] = (
+                    tuple(str(item) for item in value) if isinstance(value, list | tuple) else tuple()
+                )
             else:
                 converted[key] = value
 

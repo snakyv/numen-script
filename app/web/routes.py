@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import asyncio
-import logging
 import mimetypes
 import uuid
 from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Request, UploadFile, status
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -19,13 +17,18 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app.core.config import AppConfig, ENGINE_NAMES, PROFILE_NAMES
+from app.api.schemas.jobs import JobDetailResponse, JobListResponse, JobSummaryResponse
+from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig
 from app.core.exceptions import MediaError
 from app.media.file_utils import MEDIA_EXTENSIONS
 from app.media.probe import get_media_duration_seconds
-from app.storage.job_gc import cancel_task, pending_deletion_gc_loop
-from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob, utc_now
-
+from app.storage.artifact_store import (
+    ArtifactNotFoundError,
+    ArtifactSecurityError,
+    ArtifactStore,
+    ArtifactStoreError,
+)
+from app.storage.repository import JobRepository, WebJob, utc_now
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
@@ -127,10 +130,10 @@ def _safe_filename(filename: str) -> str:
 
 
 def _format_size_limit(size_bytes: int) -> str:
-    gib = size_bytes / (1024 ** 3)
+    gib = size_bytes / (1024**3)
     if gib >= 1:
         return f"{gib:.2f} GB"
-    mib = size_bytes / (1024 ** 2)
+    mib = size_bytes / (1024**2)
     return f"{mib:.0f} MB"
 
 
@@ -158,8 +161,7 @@ async def _save_upload_with_limit(
 
                 if bytes_written > max_bytes:
                     raise ValueError(
-                        "Uploaded file is too large. "
-                        f"Limit: {_format_size_limit(max_bytes)}."
+                        "Uploaded file is too large. " f"Limit: {_format_size_limit(max_bytes)}."
                     )
 
                 target.write(chunk)
@@ -205,8 +207,8 @@ def _validate_uploaded_media_limits(
 
 def _safe_header_filename(filename: str) -> str:
     return (
-        Path(filename).name
-        .replace("\\", "_")
+        Path(filename)
+        .name.replace("\\", "_")
         .replace("/", "_")
         .replace('"', "_")
         .replace("\r", "_")
@@ -250,19 +252,170 @@ def _worker_config_overrides(config: AppConfig) -> dict[str, Any]:
     return payload
 
 
-def _job_public_payload(job: WebJob) -> dict[str, Any]:
-    payload = job.to_dict()
+_RESULT_NOT_LOADED = object()
 
-    if payload.get("result"):
-        payload["segment_count"] = len(payload["result"].get("segments", []))
-    else:
-        payload["segment_count"] = 0
 
-    payload["media_url"] = f"/media/{job.id}"
-    payload["is_completed"] = job.status in COMPLETED_STATUSES
-    payload["is_active"] = job.status in ACTIVE_STATUSES
+def _load_job_result(job: WebJob, artifact_store: ArtifactStore) -> dict[str, Any] | None:
+    """Load a new filesystem-backed result or return a legacy inline result."""
 
-    return payload
+    if not job.result:
+        return None
+    if artifact_store.is_reference(job.result):
+        return artifact_store.load_json(job.id, job.result)
+    return dict(job.result)
+
+
+def _download_urls(job: WebJob) -> dict[str, str]:
+    return {kind: f"/api/jobs/{job.id}/download/{kind}" for kind in sorted((job.files or {}).keys())}
+
+
+def _job_public_payload(
+    job: WebJob,
+    *,
+    result: dict[str, Any] | None | object = _RESULT_NOT_LOADED,
+) -> dict[str, Any]:
+    """Build an explicit web payload without leaking ORM or filesystem paths."""
+
+    result_payload = None if result is _RESULT_NOT_LOADED else result
+    count_source = job.result if result is _RESULT_NOT_LOADED else result_payload
+    return {
+        "id": job.id,
+        "status": job.status,
+        "original_filename": job.original_filename,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "profile": job.profile,
+        "language": job.language,
+        "device": job.device,
+        "engine": job.engine,
+        "progress_message": job.progress_message,
+        "error": job.error,
+        "result": result_payload,
+        "files": _download_urls(job),
+        "segment_count": ArtifactStore.segment_count(
+            count_source if isinstance(count_source, dict) else None
+        ),
+        "media_url": f"/media/{job.id}",
+        "is_completed": job.status in COMPLETED_STATUSES,
+        "is_active": job.status in ACTIVE_STATUSES,
+    }
+
+
+def _job_summary_response(job: WebJob) -> JobSummaryResponse:
+    payload = _job_public_payload(job)
+    return JobSummaryResponse(
+        id=payload["id"],
+        status=payload["status"],
+        original_filename=payload["original_filename"],
+        created_at=payload["created_at"],
+        updated_at=payload["updated_at"],
+        profile=payload["profile"],
+        language=payload["language"],
+        device=payload["device"],
+        engine=payload["engine"],
+        progress_message=payload["progress_message"],
+        error=payload["error"],
+        segment_count=payload["segment_count"],
+        is_completed=payload["is_completed"],
+        is_active=payload["is_active"],
+        media_url=payload["media_url"],
+        status_url=f"/api/jobs/{job.id}",
+        result_url=f"/api/jobs/{job.id}/result" if job.result else None,
+    )
+
+
+def _job_detail_response(job: WebJob) -> JobDetailResponse:
+    summary = _job_summary_response(job)
+    return JobDetailResponse(
+        **summary.model_dump(),
+        events_url=f"/api/jobs/{job.id}/events",
+        files=_download_urls(job),
+    )
+
+
+def _legacy_job_roots(
+    job: WebJob,
+    *,
+    result: dict[str, Any] | None,
+    base_config: AppConfig,
+    upload_dir: Path,
+) -> list[Path]:
+    """Return exact legacy directories that are demonstrably owned by a job."""
+
+    roots = [upload_dir / job.id]
+    uploaded_parent = Path(job.uploaded_path).expanduser().resolve(strict=False).parent
+    if _is_inside_directory(uploaded_parent, upload_dir):
+        roots.append(uploaded_parent)
+
+    settings_sources: list[dict[str, Any]] = []
+    if isinstance(job.settings, dict):
+        settings_sources.append(job.settings)
+    if isinstance(result, dict) and isinstance(result.get("settings"), dict):
+        settings_sources.append(result["settings"])
+
+    for settings in settings_sources:
+        manifest_path = settings.get("manifest_path")
+        if not manifest_path:
+            continue
+        manifest_parent = Path(str(manifest_path)).expanduser().resolve(strict=False).parent
+        if any(
+            _is_inside_directory(manifest_parent, allowed_root)
+            for allowed_root in (base_config.output_dir, base_config.temp_dir)
+        ):
+            roots.append(manifest_parent)
+
+    unique: dict[str, Path] = {}
+    for root in roots:
+        try:
+            resolved = root.resolve(strict=False)
+        except OSError:
+            continue
+        unique[str(resolved)] = resolved
+    return list(unique.values())
+
+
+def _resolve_download_path(
+    job: WebJob,
+    kind: str,
+    *,
+    store: JobRepository,
+    artifact_store: ArtifactStore,
+    base_config: AppConfig,
+    upload_dir: Path,
+) -> Path:
+    """Resolve a download safely and lazily migrate trusted legacy exports."""
+
+    stored_reference = (job.files or {}).get(kind)
+    if not stored_reference:
+        raise ArtifactNotFoundError(f"Unknown artifact kind: {kind}")
+
+    try:
+        return artifact_store.resolve(job.id, stored_reference)
+    except ArtifactNotFoundError:
+        raise
+    except ArtifactSecurityError:
+        pass
+
+    try:
+        legacy_path = Path(stored_reference).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ArtifactNotFoundError(f"Legacy artifact does not exist: {kind}") from exc
+
+    result = _load_job_result(job, artifact_store)
+    allowed_roots = _legacy_job_roots(
+        job,
+        result=result,
+        base_config=base_config,
+        upload_dir=upload_dir,
+    )
+    if not any(_is_inside_directory(legacy_path, root) for root in allowed_roots):
+        raise ArtifactSecurityError("Legacy artifact is outside this job's allowed directories.")
+
+    record = artifact_store.import_file(job.id, kind=kind, source=legacy_path)
+    files = dict(job.files or {})
+    files[kind] = record.relative_path
+    store.update(job.id, files=files)
+    return artifact_store.resolve(job.id, record.relative_path)
 
 
 def _event_label(stage: str) -> str:
@@ -506,22 +659,14 @@ def _accepted_payload(job: WebJob) -> JSONResponse:
     )
 
 
-def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
+def register_web_routes(
+    app: FastAPI,
+    base_config: AppConfig,
+    *,
+    store: JobRepository,
+    artifact_store: ArtifactStore,
+) -> None:
     upload_dir = base_config.temp_dir / "web_uploads"
-    store: JobRepository = SQLiteJobRepository(base_config.job_db_path)
-    logger = logging.getLogger(__name__)
-    gc_task: asyncio.Task[Any] | None = None
-
-    @app.on_event("startup")
-    async def _start_job_gc() -> None:
-        nonlocal gc_task
-        if not base_config.job_gc_enabled:
-            return
-        gc_task = asyncio.create_task(pending_deletion_gc_loop(store, base_config, logger))
-
-    @app.on_event("shutdown")
-    async def _stop_job_gc() -> None:
-        await cancel_task(gc_task)
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -674,11 +819,23 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
                 },
             )
 
+        try:
+            result = _load_job_result(job, artifact_store)
+        except ArtifactStoreError as exc:
+            return render(
+                request,
+                "error.html",
+                {
+                    "title": "Result artifact error",
+                    "message": str(exc),
+                },
+            )
+
         return render(
             request,
             "job_detail.html",
             {
-                "job": _job_public_payload(job),
+                "job": _job_public_payload(job, result=result),
                 "job_events": _job_events_payload(store, job_id, limit=100),
             },
         )
@@ -714,12 +871,24 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
         if job.status not in COMPLETED_STATUSES or not job.result:
             return RedirectResponse(url=f"/jobs/{job_id}", status_code=303)
 
+        try:
+            result = _load_job_result(job, artifact_store)
+        except ArtifactStoreError as exc:
+            return render(
+                request,
+                "error.html",
+                {
+                    "title": "Result artifact error",
+                    "message": str(exc),
+                },
+            )
+
         return render(
             request,
             "editor.html",
             {
-                "job": _job_public_payload(job),
-                "result": job.result,
+                "job": _job_public_payload(job, result=result),
+                "result": result,
             },
         )
 
@@ -730,12 +899,23 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
         if job is None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
-        path = job.files.get(kind)
-
-        if not path or not Path(path).exists():
+        try:
+            path = _resolve_download_path(
+                job,
+                kind,
+                store=store,
+                artifact_store=artifact_store,
+                base_config=base_config,
+                upload_dir=upload_dir,
+            )
+        except ArtifactNotFoundError:
             return JSONResponse({"error": "file not found"}, status_code=404)
+        except ArtifactSecurityError:
+            return JSONResponse({"error": "artifact path is not allowed"}, status_code=403)
+        except ArtifactStoreError:
+            return JSONResponse({"error": "artifact could not be read"}, status_code=500)
 
-        return FileResponse(path, filename=Path(path).name)
+        return FileResponse(path, filename=_safe_header_filename(path.name))
 
     @app.get("/media/{job_id}", response_model=None)
     def media_file(job_id: str):
@@ -745,20 +925,19 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
         candidate_paths: list[Path] = []
+        try:
+            result = _load_job_result(job, artifact_store)
+        except ArtifactStoreError:
+            result = None
 
-        if job.result:
-            browser_media = job.result.get("browser_media_path")
-            prepared_audio = job.result.get("prepared_audio_path")
+        if result:
+            browser_media = result.get("browser_media_path")
+            prepared_audio = result.get("prepared_audio_path")
 
             if browser_media:
                 candidate_paths.append(Path(browser_media))
             if prepared_audio:
                 candidate_paths.append(Path(prepared_audio))
-
-        if job.files.get("browser_media"):
-            candidate_paths.append(Path(job.files["browser_media"]))
-        if job.files.get("prepared_audio"):
-            candidate_paths.append(Path(job.files["prepared_audio"]))
 
         candidate_paths.append(Path(job.uploaded_path))
 
@@ -767,7 +946,13 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
         if path is None:
             return JSONResponse({"error": "media file not found"}, status_code=404)
 
-        allowed_roots = [upload_dir, base_config.output_dir, base_config.temp_dir]
+        allowed_roots = _legacy_job_roots(
+            job,
+            result=result,
+            base_config=base_config,
+            upload_dir=upload_dir,
+        )
+        allowed_roots.append(artifact_store.job_directory(job.id, create=False))
         if not any(_is_inside_directory(path, root) for root in allowed_roots):
             return JSONResponse({"error": "media file is outside allowed directories"}, status_code=403)
 
@@ -784,18 +969,18 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
             },
         )
 
-    @app.get("/api/jobs", response_model=None)
-    def api_jobs():
-        return {"jobs": [_job_public_payload(job) for job in store.list(limit=100)]}
+    @app.get("/api/jobs", response_model=JobListResponse)
+    def api_jobs() -> JobListResponse:
+        return JobListResponse(jobs=[_job_summary_response(job) for job in store.list(limit=100)])
 
-    @app.get("/api/jobs/{job_id}", response_model=None)
-    def api_job(job_id: str):
+    @app.get("/api/jobs/{job_id}", response_model=JobDetailResponse)
+    def api_job(job_id: str) -> JobDetailResponse:
         job = store.get(job_id)
 
         if job is None:
-            return JSONResponse({"error": "job not found"}, status_code=404)
+            raise HTTPException(status_code=404, detail="job not found")
 
-        return _job_public_payload(job)
+        return _job_detail_response(job)
 
     @app.get("/api/jobs/{job_id}/events", response_model=None)
     def api_job_events(job_id: str, limit: int = 100):
@@ -895,7 +1080,7 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
             "job": _job_public_payload(new_job),
         }
 
-    @app.patch("/api/jobs/{job_id}", response_model=None)
+    @app.patch("/api/jobs/{job_id}", response_model=JobDetailResponse)
     async def api_update_job(job_id: str, request: Request):
         job = store.get(job_id)
 
@@ -927,7 +1112,7 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
 
         store.add_event(job_id, "metadata", "Job metadata updated from web dashboard.")
 
-        return _job_public_payload(updated)
+        return _job_detail_response(updated)
 
     @app.delete("/api/jobs/{job_id}", response_model=None)
     def api_delete_job(job_id: str):
@@ -956,7 +1141,16 @@ def register_web_routes(app: FastAPI, base_config: AppConfig) -> None:
                 status_code=409,
             )
 
-        return job.result
+        try:
+            result = _load_job_result(job, artifact_store)
+        except ArtifactNotFoundError:
+            return JSONResponse({"error": "result artifact not found"}, status_code=404)
+        except ArtifactSecurityError:
+            return JSONResponse({"error": "result artifact path is not allowed"}, status_code=403)
+        except ArtifactStoreError:
+            return JSONResponse({"error": "result artifact could not be read"}, status_code=500)
+
+        return result
 
     @app.get("/api/jobs/{job_id}/download/{kind}", response_model=None)
     def api_download(job_id: str, kind: str):
