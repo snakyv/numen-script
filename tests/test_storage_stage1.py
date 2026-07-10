@@ -205,9 +205,11 @@ def test_worker_persists_large_result_outside_sqlite(tmp_path: Path, monkeypatch
     assert stored.result is not None
     assert "segments" not in stored.result
     assert stored.result["segment_count"] == 250
+    assert stored.active_run_id is not None
+    run_prefix = f"job-worker/runs/{stored.active_run_id}"
     assert stored.files == {
-        "json": "job-worker/result.json",
-        "txt": "job-worker/txt.txt",
+        "json": f"{run_prefix}/result.json",
+        "txt": f"{run_prefix}/txt.txt",
     }
     assert artifact_store.load_json(job.id, stored.result) == large_result
 
@@ -238,7 +240,8 @@ def test_lifespan_migrates_legacy_inline_result(tmp_path: Path) -> None:
         assert migrated is not None
         assert migrated.result is not None
         assert "segments" not in migrated.result
-        assert migrated.result["relative_path"] == "job-legacy/result.json"
+        assert migrated.active_run_id is not None
+        assert migrated.result["relative_path"] == (f"job-legacy/runs/{migrated.active_run_id}/result.json")
         assert migrated.result["segment_count"] == 1
 
         response = client.get(f"/api/jobs/{job.id}/result")
@@ -278,5 +281,6 @@ def test_legacy_download_is_migrated_only_from_job_owned_directory(tmp_path: Pat
 
         migrated = app.state.job_repository.get(job.id)
         assert migrated is not None
-        assert migrated.files["srt"] == "job-download/srt.srt"
+        assert migrated.active_run_id is not None
+        assert migrated.files["srt"] == (f"job-download/runs/{migrated.active_run_id}/srt.srt")
         assert app.state.artifact_store.resolve(job.id, migrated.files["srt"]).is_file()

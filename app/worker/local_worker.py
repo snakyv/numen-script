@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
+import threading
 import time
 import traceback
-from dataclasses import dataclass, replace
+import uuid
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,14 +20,79 @@ from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob
 from app.ui.logger import setup_logger
 
 
+def _default_worker_id() -> str:
+    """Return a process-scoped worker identity without exposing host metadata."""
+
+    return f"local-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
 @dataclass(frozen=True, slots=True)
 class WorkerConfig:
     """Runtime settings for the local SQLite polling worker."""
 
-    worker_id: str = "local-worker"
+    worker_id: str = field(default_factory=_default_worker_id)
     poll_interval_seconds: float = 2.0
     stale_job_timeout_seconds: int = 6 * 60 * 60
+    lease_seconds: int = 120
+    heartbeat_interval_seconds: float = 30.0
+    stale_scan_interval_seconds: float = 60.0
     once: bool = False
+
+
+class _RunHeartbeat:
+    """Background lease renewal for a single worker-owned run."""
+
+    def __init__(
+        self,
+        *,
+        repository: JobRepository,
+        job_id: str,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: int,
+        interval_seconds: float,
+        logger: logging.Logger,
+    ) -> None:
+        self.repository = repository
+        self.job_id = job_id
+        self.run_id = run_id
+        self.worker_id = worker_id
+        self.lease_seconds = max(30, int(lease_seconds))
+        requested_interval = max(1.0, float(interval_seconds))
+        self.interval_seconds = min(requested_interval, max(1.0, self.lease_seconds / 3))
+        self.logger = logger
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"numen-heartbeat-{run_id[:8]}",
+            daemon=True,
+        )
+
+    def __enter__(self) -> _RunHeartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=self.interval_seconds + 1.0)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_seconds):
+            try:
+                renewed = self.repository.heartbeat_run(
+                    self.job_id,
+                    self.run_id,
+                    worker_id=self.worker_id,
+                    lease_seconds=self.lease_seconds,
+                )
+                if not renewed:
+                    return
+            except Exception:
+                self.logger.exception(
+                    "Run heartbeat failed: job_id=%s run_id=%s",
+                    self.job_id,
+                    self.run_id,
+                )
 
 
 class LocalTranscriptionWorker:
@@ -54,6 +122,7 @@ class LocalTranscriptionWorker:
             privacy_mode=base_config.privacy_mode,
         )
         self._stop_requested = False
+        self._last_stale_scan_monotonic = 0.0
 
     @classmethod
     def from_config(
@@ -90,7 +159,7 @@ class LocalTranscriptionWorker:
     def run_forever(self) -> None:
         """Poll the repository forever until interrupted."""
 
-        self._mark_stale_jobs_if_supported()
+        self._maybe_mark_stale_jobs(force=True)
         self.logger.info(
             "Worker started: id=%s db=%s poll_interval=%.2fs",
             self.worker_config.worker_id,
@@ -116,6 +185,7 @@ class LocalTranscriptionWorker:
         Returns False when the queue was empty.
         """
 
+        self._maybe_mark_stale_jobs()
         job = self._claim_next_job()
         if job is None:
             return False
@@ -125,130 +195,161 @@ class LocalTranscriptionWorker:
 
     def _claim_next_job(self) -> WebJob | None:
         try:
-            return self.repository.claim_next_queued(worker_id=self.worker_config.worker_id)
+            return self.repository.claim_next_queued(
+                worker_id=self.worker_config.worker_id,
+                lease_seconds=self.worker_config.lease_seconds,
+            )
         except Exception:
             self.logger.exception("Failed to claim queued job")
             time.sleep(max(0.1, self.worker_config.poll_interval_seconds))
             return None
 
     def _process_claimed_job(self, job: WebJob) -> None:
+        run_id = job.active_run_id
+        if not run_id:
+            self.logger.error("Claimed job has no active run: id=%s", job.id)
+            return
+
         started = time.perf_counter()
-        self.logger.info("Processing job: id=%s file=%s", job.id, job.original_filename)
+        self.logger.info(
+            "Processing job: id=%s run_id=%s attempt=%d file=%s",
+            job.id,
+            run_id,
+            job.attempt_number,
+            job.original_filename,
+        )
+
+        heartbeat = _RunHeartbeat(
+            repository=self.repository,
+            job_id=job.id,
+            run_id=run_id,
+            worker_id=self.worker_config.worker_id,
+            lease_seconds=self.worker_config.lease_seconds,
+            interval_seconds=self.worker_config.heartbeat_interval_seconds,
+            logger=self.logger,
+        )
 
         try:
-            self.repository.update(
-                job.id,
-                status="processing",
-                progress_message="Worker claimed job. Preparing runtime...",
-                error=None,
-            )
-            self.repository.add_event(job.id, "worker", f"Started by {self.worker_config.worker_id}")
-            self.repository.add_event(
-                job.id,
-                "preparing",
-                "Preparing runtime configuration from saved job settings.",
-            )
-
-            job_config = self._build_job_config(job)
-            job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
-            transcriber = LocalTranscriber(
-                job_config,
-                job_logger,
-                event_callback=lambda stage, message: self._record_pipeline_event(job.id, stage, message),
-            )
-
-            if self._job_was_cancelled(job.id):
-                self.repository.add_event(job.id, "cancelled", "Worker skipped job after user cancellation.")
-                return
-
-            self.repository.add_event(job.id, "validating", "Validating uploaded media path.")
-            input_path = validate_input_file(job.uploaded_path)
-
-            if self._job_was_cancelled(job.id):
+            with heartbeat:
                 self.repository.add_event(
                     job.id,
-                    "cancelled",
-                    "Worker stopped before transcription pipeline after user cancellation.",
+                    "worker",
+                    f"Attempt {job.attempt_number} started by {self.worker_config.worker_id}",
                 )
-                return
-
-            self.repository.update(
-                job.id,
-                progress_message="Running transcription pipeline...",
-            )
-            self.repository.add_event(
-                job.id,
-                "processing",
-                "Worker handed off to the transcription pipeline.",
-            )
-
-            result, saved = transcriber.transcribe_file(input_path)
-
-            if self._job_was_cancelled(job.id):
-                self.repository.add_event(
+                self._update_progress(
                     job.id,
-                    "cancelled",
-                    "Worker finished current safe section and preserved cancelled status.",
+                    run_id,
+                    "preparing",
+                    "Preparing runtime configuration from saved job settings.",
                 )
-                self.logger.info("Job cancelled after pipeline returned: id=%s", job.id)
-                return
 
-            self.repository.add_event(job.id, "exporting", "Saving transcript results and export metadata.")
+                job_config = self._build_job_config(job)
+                job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
+                transcriber = LocalTranscriber(
+                    job_config,
+                    job_logger,
+                    event_callback=lambda stage, message: self._record_pipeline_event(
+                        job.id,
+                        run_id,
+                        stage,
+                        message,
+                    ),
+                )
 
-            telemetry = result.pipeline_telemetry
-            execution_time = (
-                telemetry.processing_seconds
-                if telemetry is not None
-                else round(time.perf_counter() - started, 4)
-            )
-            chunks_processed = telemetry.chunk_count if telemetry is not None else None
+                if self._job_was_cancelled(job.id):
+                    self._finalize_cancellation(job.id, run_id)
+                    return
 
-            result_payload = result.to_dict()
-            result_metadata, artifact_files = self.artifact_store.publish_transcription(
-                job.id,
-                result_payload=result_payload,
-                exported_files=saved,
-            )
+                self._update_progress(job.id, run_id, "validating", "Validating uploaded media path.")
+                input_path = validate_input_file(job.uploaded_path)
 
-            self.repository.update(
-                job.id,
-                status="completed",
-                progress_message="Completed",
-                result=result_metadata,
-                files=artifact_files,
-                profile=result.profile_name,
-                language=result.detected_language,
-                device=result.device,
-                engine=result.settings.get("engine", job_config.engine or "profile"),
-                settings=result.settings,
-                error=None,
-            )
-            self.repository.add_metrics(
-                job.id,
-                execution_time=execution_time,
-                chunks_processed=chunks_processed,
-            )
-            self.repository.add_event(job.id, "completed", "Completed")
-            self.logger.info("Job completed: id=%s execution_time=%.2fs", job.id, execution_time or 0.0)
+                if self._job_was_cancelled(job.id):
+                    self._finalize_cancellation(job.id, run_id)
+                    return
+
+                self._update_progress(
+                    job.id,
+                    run_id,
+                    "processing",
+                    "Running transcription pipeline...",
+                )
+                result, saved = transcriber.transcribe_file(input_path)
+
+                if self._job_was_cancelled(job.id):
+                    self._finalize_cancellation(job.id, run_id)
+                    self.logger.info(
+                        "Job cancelled after pipeline returned: id=%s run_id=%s",
+                        job.id,
+                        run_id,
+                    )
+                    return
+
+                self._update_progress(
+                    job.id,
+                    run_id,
+                    "exporting",
+                    "Saving transcript results and export metadata.",
+                )
+                telemetry = result.pipeline_telemetry
+                execution_time = (
+                    telemetry.processing_seconds
+                    if telemetry is not None
+                    else round(time.perf_counter() - started, 4)
+                )
+                chunks_processed = telemetry.chunk_count if telemetry is not None else None
+                published = self.artifact_store.publish_transcription_records(
+                    job.id,
+                    result_payload=result.to_dict(),
+                    exported_files=saved,
+                    run_id=run_id,
+                )
+                self.repository.complete_run(
+                    job.id,
+                    run_id,
+                    worker_id=self.worker_config.worker_id,
+                    result_record=published.result,
+                    export_records=published.exports,
+                    segment_count=published.segment_count,
+                    profile=result.profile_name,
+                    language=result.detected_language,
+                    device=result.device,
+                    engine=result.settings.get("engine", job_config.engine or "profile"),
+                    settings=result.settings,
+                    execution_time=execution_time,
+                    chunks_processed=chunks_processed,
+                )
+                self.logger.info(
+                    "Job completed: id=%s run_id=%s execution_time=%.2fs",
+                    job.id,
+                    run_id,
+                    execution_time or 0.0,
+                )
 
         except Exception as exc:
             if self._job_was_cancelled(job.id):
-                self.logger.info("Job raised after cancellation; preserving cancelled status: id=%s", job.id)
-                self.repository.add_event(job.id, "cancelled", "Pipeline stopped after user cancellation.")
+                self.logger.info(
+                    "Job raised after cancellation; preserving cancellation: id=%s run_id=%s",
+                    job.id,
+                    run_id,
+                )
+                self._finalize_cancellation(job.id, run_id)
                 return
 
             tb = traceback.format_exc()
-            self.logger.error("Job failed: id=%s error=%s", job.id, exc)
-            self.logger.debug("Job traceback: id=%s\n%s", job.id, tb)
-
-            self.repository.update(
+            self.logger.error("Job failed: id=%s run_id=%s error=%s", job.id, run_id, exc)
+            self.logger.debug("Job traceback: id=%s run_id=%s\n%s", job.id, run_id, tb)
+            self.repository.fail_run(
                 job.id,
-                status="failed",
-                progress_message="Failed",
-                error=str(exc),
+                run_id,
+                worker_id=self.worker_config.worker_id,
+                error_code=type(exc).__name__,
+                error_message=str(exc),
             )
-            self.repository.add_event(job.id, "failed", str(exc))
-            self.repository.add_event(job.id, "traceback", tb)
+            self.repository.add_event(
+                job.id,
+                "worker_error",
+                "Detailed traceback was written to the worker log.",
+            )
         finally:
             release_torch_memory(self.logger, reason="worker_job_finished")
 
@@ -259,47 +360,52 @@ class LocalTranscriptionWorker:
             self.logger.exception("Failed to read cancellation state: job_id=%s", job_id)
             return False
 
-        return current is not None and current.status in {"cancelled", "pending_deletion"}
+        return current is not None and current.status in {
+            "cancelling",
+            "cancelled",
+            "pending_deletion",
+        }
 
-    def _record_pipeline_event(self, job_id: str, stage: str, message: str) -> None:
-        """Persist pipeline-level telemetry and keep the job headline fresh.
+    def _finalize_cancellation(self, job_id: str, run_id: str) -> None:
+        try:
+            self.repository.finalize_cancellation(
+                job_id,
+                run_id,
+                worker_id=self.worker_config.worker_id,
+            )
+        except Exception:
+            self.logger.exception(
+                "Failed to finalize cancellation: job_id=%s run_id=%s",
+                job_id,
+                run_id,
+            )
 
-        The compact frontend reads raw events for the activity monitor, while
-        ``progress_message`` powers the small status card at the top of the page.
-        Failures in telemetry must never interrupt the transcription pipeline.
-        """
+    def _update_progress(self, job_id: str, run_id: str, stage: str, message: str) -> None:
+        updated = self.repository.update_progress(
+            job_id,
+            run_id,
+            worker_id=self.worker_config.worker_id,
+            stage=stage,
+            message=message,
+            lease_seconds=self.worker_config.lease_seconds,
+        )
+        if not updated and not self._job_was_cancelled(job_id):
+            raise RuntimeError(f"Worker lost ownership of run {run_id}")
+
+    def _record_pipeline_event(self, job_id: str, run_id: str, stage: str, message: str) -> None:
+        """Persist one pipeline event while renewing the active run lease."""
 
         try:
             if self._job_was_cancelled(job_id):
                 return
-
-            self.repository.add_event(job_id, stage, message)
-
-            if stage in {
-                "preparing",
-                "probe",
-                "runtime",
-                "model",
-                "audio",
-                "vad",
-                "chunking",
-                "transcribing",
-                "progress",
-                "postprocess",
-                "retry",
-                "speed_governor",
-                "context_guard",
-                "silence_drop",
-                "diarization",
-                "alignment",
-                "summary",
-                "finalizing",
-                "exporting",
-                "completed",
-            }:
-                self.repository.update(job_id, progress_message=message)
+            self._update_progress(job_id, run_id, stage, message)
         except Exception:
-            self.logger.exception("Failed to record pipeline event: job_id=%s stage=%s", job_id, stage)
+            self.logger.exception(
+                "Failed to record pipeline event: job_id=%s run_id=%s stage=%s",
+                job_id,
+                run_id,
+                stage,
+            )
 
     def _build_job_config(self, job: WebJob) -> AppConfig:
         """Reconstruct job-specific AppConfig from stored DB params.
@@ -361,6 +467,14 @@ class LocalTranscriptionWorker:
         converted["hf_token"] = self.base_config.hf_token
         return converted
 
+    def _maybe_mark_stale_jobs(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        interval = max(1.0, self.worker_config.stale_scan_interval_seconds)
+        if not force and now - self._last_stale_scan_monotonic < interval:
+            return
+        self._last_stale_scan_monotonic = now
+        self._mark_stale_jobs_if_supported()
+
     def _mark_stale_jobs_if_supported(self) -> None:
         marker = getattr(self.repository, "mark_stale_running_as_failed", None)
         if not callable(marker):
@@ -379,7 +493,7 @@ class LocalTranscriptionWorker:
 def run_local_worker(
     config: AppConfig,
     *,
-    worker_id: str = "local-worker",
+    worker_id: str | None = None,
     poll_interval_seconds: float = 2.0,
     stale_job_timeout_seconds: int = 6 * 60 * 60,
     once: bool = False,
@@ -389,7 +503,7 @@ def run_local_worker(
     worker = LocalTranscriptionWorker.from_config(
         config,
         worker_config=WorkerConfig(
-            worker_id=worker_id,
+            worker_id=worker_id or _default_worker_id(),
             poll_interval_seconds=poll_interval_seconds,
             stale_job_timeout_seconds=stale_job_timeout_seconds,
             once=once,

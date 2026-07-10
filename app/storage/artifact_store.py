@@ -45,6 +45,25 @@ class ArtifactRecord:
         return asdict(self)
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedTranscription:
+    """Filesystem publication result with complete artifact metadata."""
+
+    result: ArtifactRecord
+    exports: dict[str, ArtifactRecord]
+    segment_count: int
+
+    def result_metadata(self) -> dict[str, Any]:
+        metadata = self.result.to_dict()
+        metadata["segment_count"] = self.segment_count
+        return metadata
+
+    def legacy_files(self) -> dict[str, str]:
+        files = {"json": self.result.relative_path}
+        files.update({kind: record.relative_path for kind, record in self.exports.items()})
+        return files
+
+
 class ArtifactStore:
     """Job-scoped filesystem store with atomic writes and strict path isolation.
 
@@ -75,6 +94,17 @@ class ArtifactStore:
         self._ensure_within(resolved, self.root)
         return resolved
 
+    def run_directory(self, job_id: str, run_id: str, *, create: bool = True) -> Path:
+        """Return an isolated directory for one durable execution attempt."""
+
+        safe_run_id = self._validate_job_id(run_id)
+        directory = self.job_directory(job_id, create=create) / "runs" / safe_run_id
+        if create:
+            directory.mkdir(parents=True, exist_ok=True)
+        resolved = directory.resolve(strict=False)
+        self._ensure_within(resolved, self.job_directory(job_id, create=False))
+        return resolved
+
     def save_json(
         self,
         job_id: str,
@@ -82,10 +112,11 @@ class ArtifactStore:
         kind: str,
         payload: Mapping[str, Any],
         filename: str,
+        run_id: str | None = None,
     ) -> ArtifactRecord:
         """Atomically serialize a JSON artifact inside the job directory."""
 
-        target = self._target_path(job_id, kind=kind, filename=filename)
+        target = self._target_path(job_id, kind=kind, filename=filename, run_id=run_id)
         encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self._atomic_write_bytes(target, encoded)
         return self._record(job_id, kind, target, media_type="application/json")
@@ -97,6 +128,7 @@ class ArtifactStore:
         kind: str,
         source: Path | str,
         filename: str | None = None,
+        run_id: str | None = None,
     ) -> ArtifactRecord:
         """Atomically copy an existing file into the job artifact directory."""
 
@@ -107,7 +139,7 @@ class ArtifactStore:
 
         suffix = source_path.suffix.lower()
         target_name = filename or f"{safe_kind}{suffix}"
-        target = self._target_path(job_id, kind=safe_kind, filename=target_name)
+        target = self._target_path(job_id, kind=safe_kind, filename=target_name, run_id=run_id)
 
         if source_path != target:
             self._atomic_copy(source_path, target)
@@ -120,40 +152,72 @@ class ArtifactStore:
             media_type=media_type or "application/octet-stream",
         )
 
-    def publish_transcription(
+    def publish_transcription_records(
         self,
         job_id: str,
         *,
         result_payload: Mapping[str, Any],
         exported_files: Mapping[str, Path | str],
-    ) -> tuple[dict[str, Any], dict[str, str]]:
-        """Persist the canonical result and downloadable exports for one job.
-
-        Prepared/browser media remain owned by the existing ML output directory
-        and are referenced only from the canonical result JSON. They are excluded
-        from SQLite's ``files`` mapping to avoid duplicating large audio files.
-        """
+        run_id: str | None = None,
+    ) -> PublishedTranscription:
+        """Persist a transcript and return complete metadata for DB registration."""
 
         result_record = self.save_json(
             job_id,
             kind="result",
             payload=result_payload,
             filename="result.json",
+            run_id=run_id,
         )
-        result_metadata = result_record.to_dict()
-        result_metadata["segment_count"] = self._segment_count(result_payload)
-
-        published: dict[str, str] = {"json": result_record.relative_path}
+        exports: dict[str, ArtifactRecord] = {}
         for kind, source in exported_files.items():
             if kind == "json" or kind in _MEDIA_ONLY_KINDS:
                 continue
+            exports[kind] = self.import_file(job_id, kind=kind, source=source, run_id=run_id)
 
-            record = self.import_file(job_id, kind=kind, source=source)
-            published[kind] = record.relative_path
+        return PublishedTranscription(
+            result=result_record,
+            exports=exports,
+            segment_count=self._segment_count(result_payload),
+        )
 
-        return result_metadata, published
+    def publish_transcription(
+        self,
+        job_id: str,
+        *,
+        result_payload: Mapping[str, Any],
+        exported_files: Mapping[str, Path | str],
+        run_id: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Compatibility wrapper returning the Stage 1 metadata shape."""
 
-    def load_json(self, job_id: str, reference: Mapping[str, Any] | str) -> dict[str, Any]:
+        published = self.publish_transcription_records(
+            job_id,
+            result_payload=result_payload,
+            exported_files=exported_files,
+            run_id=run_id,
+        )
+        return published.result_metadata(), published.legacy_files()
+
+    def inspect_existing(
+        self,
+        job_id: str,
+        *,
+        kind: str,
+        reference: Mapping[str, Any] | ArtifactRecord | str,
+    ) -> ArtifactRecord:
+        """Build verified metadata for an already stored job artifact."""
+
+        path = self.resolve(job_id, reference)
+        media_type, _ = mimetypes.guess_type(path.name)
+        return self._record(
+            job_id,
+            kind,
+            path,
+            media_type=media_type or "application/octet-stream",
+        )
+
+    def load_json(self, job_id: str, reference: Mapping[str, Any] | ArtifactRecord | str) -> dict[str, Any]:
         """Load a JSON artifact referenced by lightweight SQLite metadata."""
 
         path = self.resolve(job_id, reference)
@@ -169,7 +233,7 @@ class ArtifactStore:
     def resolve(
         self,
         job_id: str,
-        reference: Mapping[str, Any] | str,
+        reference: Mapping[str, Any] | ArtifactRecord | str,
         *,
         must_exist: bool = True,
     ) -> Path:
@@ -221,13 +285,20 @@ class ArtifactStore:
         segments = reference_or_result.get("segments")
         return len(segments) if isinstance(segments, list) else 0
 
-    def _target_path(self, job_id: str, *, kind: str, filename: str) -> Path:
+    def _target_path(
+        self,
+        job_id: str,
+        *,
+        kind: str,
+        filename: str,
+        run_id: str | None = None,
+    ) -> Path:
         self._validate_kind(kind)
         safe_name = Path(filename).name
         if not safe_name or safe_name in {".", ".."}:
             raise ArtifactSecurityError("Artifact filename is invalid.")
 
-        directory = self.job_directory(job_id)
+        directory = self.run_directory(job_id, run_id) if run_id is not None else self.job_directory(job_id)
         target = (directory / safe_name).resolve(strict=False)
         self._ensure_within(target, directory)
         return target
@@ -310,9 +381,13 @@ class ArtifactStore:
         return len(segments) if isinstance(segments, list) else 0
 
     @staticmethod
-    def _relative_path_from_reference(reference: Mapping[str, Any] | str) -> str:
+    def _relative_path_from_reference(
+        reference: Mapping[str, Any] | ArtifactRecord | str,
+    ) -> str:
         if isinstance(reference, str):
             return reference.strip()
+        if isinstance(reference, ArtifactRecord):
+            return reference.relative_path.strip()
 
         value = reference.get("relative_path")
         if not isinstance(value, str):

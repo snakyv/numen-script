@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from app.core.config import AppConfig
 from app.storage.artifact_store import ArtifactStore
+from app.storage.database import database_maintenance_lock
 from app.storage.job_gc import cancel_task, pending_deletion_gc_loop
 from app.storage.repository import SQLiteJobRepository
 from app.web.routes import register_web_routes
@@ -30,10 +31,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         app.state.artifact_store = artifact_store
 
         try:
-            migrated = await asyncio.to_thread(
-                repository.migrate_legacy_inline_results,
-                artifact_store,
-            )
+
+            def migrate_legacy_results() -> int:
+                with database_maintenance_lock(resolved_config.job_db_path):
+                    return repository.migrate_legacy_inline_results(artifact_store)
+
+            migrated = await asyncio.to_thread(migrate_legacy_results)
             if migrated:
                 logger.info("Migrated legacy inline transcript results: %d", migrated)
         except Exception:

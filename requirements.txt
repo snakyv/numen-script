@@ -14,3 +14,4 @@ numpy>=1.26.0
 pyannote.audio>=4.0.0
 SQLAlchemy>=2.0.0
 whisperx==3.8.6
+alembic>=1.14.0,<2.0.0

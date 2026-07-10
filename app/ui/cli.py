@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from app.api.server import run_server
-from app.core.config import AppConfig, ENGINE_NAMES, PROFILE_NAMES, iter_profile_descriptions
+from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig, iter_profile_descriptions
 from app.core.pipeline import LocalTranscriber
 from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
 from app.media.file_utils import iter_media_files, validate_input_file
@@ -12,7 +12,6 @@ from app.media.probe import inspect_media
 from app.storage.retention import cleanup_old_outputs, cleanup_old_temp_files
 from app.ui.logger import setup_logger
 from app.worker.local_worker import run_local_worker
-
 
 DEFAULT_BENCHMARK_PROFILES = ("draft", "balanced", "max_quality")
 
@@ -184,7 +183,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_options(server)
 
     worker = sub.add_parser("worker", help="Запустить локальный SQLite worker для queued jobs")
-    worker.add_argument("--worker-id", default="local-worker")
+    worker.add_argument(
+        "--worker-id",
+        default=None,
+        help="Stable worker name. If omitted, a unique process-scoped ID is generated.",
+    )
     worker.add_argument("--poll-interval", type=float, default=2.0)
     worker.add_argument("--stale-timeout-seconds", type=int, default=6 * 60 * 60)
     worker.add_argument("--once", action="store_true")

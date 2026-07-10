@@ -8,7 +8,7 @@
  * a small entrance animation, and the active event receives a live skeleton.
  */
 class EventTimeline {
-  static ACTIVE_JOB_STATUSES = new Set(["queued", "running", "processing"]);
+  static ACTIVE_JOB_STATUSES = new Set(["queued", "running", "cancelling", "processing"]);
   static COMPLETED_JOB_STATUSES = new Set(["done", "completed"]);
   static CANCELLED_JOB_STATUSES = new Set(["cancelled"]);
   static FAILED_JOB_STATUSES = new Set(["failed"]);
@@ -818,7 +818,7 @@ class EventTimeline {
 class JobPoller {
   static COMPLETED_STATUSES = new Set(["done", "completed"]);
   static FINAL_STATUSES = new Set(["done", "completed", "failed", "cancelled"]);
-  static ACTIVE_STATUSES = new Set(["queued", "running", "processing"]);
+  static ACTIVE_STATUSES = new Set(["queued", "running", "cancelling", "processing"]);
 
   constructor({ intervalMs = 1800, retryIntervalMs = 5000, finalFlushMs = 900 } = {}) {
     this.intervalMs = intervalMs;
@@ -1121,7 +1121,7 @@ class JobActions {
 
   update(status) {
     const normalized = String(status || "unknown").trim().toLowerCase();
-    const canCancel = JobPoller.ACTIVE_STATUSES.has(normalized);
+    const canCancel = normalized === "queued" || normalized === "running" || normalized === "processing";
     const canRetry = normalized === "failed" || normalized === "cancelled";
 
     this.setVisible(this.cancelButton, canCancel);
@@ -1186,12 +1186,22 @@ class JobActions {
         this.poller.updateJobView(payload.job);
         this.poller.lastStatus = status;
         await this.poller.refreshTimeline().catch(() => null);
-        await this.poller.handleFinalState(status, payload.job).catch(() => null);
+
+        if (JobPoller.FINAL_STATUSES.has(status)) {
+          await this.poller.handleFinalState(status, payload.job).catch(() => null);
+        } else {
+          this.poller.finalized = false;
+          this.poller.schedule(400);
+        }
       } else {
         this.update(status);
       }
 
-      window.Numen?.toast?.info("Job cancelled.", "Cancelled");
+      if (status === "cancelling") {
+        window.Numen?.toast?.info("Cancellation requested. Waiting for the worker to stop safely.", "Cancelling");
+      } else {
+        window.Numen?.toast?.info("Job cancelled.", "Cancelled");
+      }
     } catch (error) {
       window.Numen?.toast?.error(error.message || "Job could not be cancelled.", "Cancel failed");
       throw error;
@@ -1217,7 +1227,7 @@ class JobActions {
         throw new Error("Retry endpoint did not return a job URL.");
       }
 
-      window.Numen?.toast?.success("Job duplicated and queued.", "Retry created");
+      window.Numen?.toast?.success("A new processing attempt was queued.", "Retry queued");
       window.setTimeout(() => {
         window.location.assign(payload.job_url);
       }, 180);

@@ -1,40 +1,23 @@
 from __future__ import annotations
 
+import builtins
+import hashlib
+import mimetypes
+import uuid
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, Literal
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, event, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
-from sqlalchemy.types import JSON
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.storage.artifact_store import ArtifactStore
-
-JobStatus = Literal[
-    "queued",
-    "running",
-    "processing",
-    "done",
-    "completed",
-    "failed",
-    "cancelled",
-    "pending_deletion",
-]
-
-
-def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
-    """Apply mandatory SQLite safety and concurrency pragmas per connection."""
-
-    cursor = dbapi_connection.cursor()
-    try:
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-    finally:
-        cursor.close()
+from app.storage.artifact_store import ArtifactRecord, ArtifactStore, ArtifactStoreError
+from app.storage.database import create_sqlite_engine, upgrade_database
+from app.storage.job_lifecycle import JobStatus, normalize_job_status, require_transition
+from app.storage.models import ArtifactRow, JobEventRow, JobMetricRow, JobRow, JobRunRow
 
 
 def utc_datetime() -> datetime:
@@ -44,7 +27,7 @@ def utc_datetime() -> datetime:
 
 
 def utc_now() -> str:
-    """Return an ISO-8601 UTC timestamp for UI-facing payloads."""
+    """Return an ISO-8601 UTC timestamp for API and UI payloads."""
 
     return utc_datetime().isoformat(timespec="seconds")
 
@@ -52,36 +35,84 @@ def utc_now() -> str:
 def _parse_datetime(value: str | datetime | None) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
     if not value:
         return utc_datetime()
-
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         return utc_datetime()
-
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
-def _format_datetime(value: datetime | None) -> str:
+def _format_datetime(value: datetime | None) -> str | None:
     if value is None:
-        return utc_now()
-
+        return None
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
-
     return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+_MAX_EVENT_MESSAGE_CHARS = 16_384
+_MAX_ERROR_MESSAGE_CHARS = 16_384
+
+
+def _bounded_text(value: object, *, limit: int) -> str:
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 14)] + "...[truncated]"
+
+
+def _new_identifier() -> str:
+    return uuid.uuid4().hex
+
+
+def _artifact_identifier(job_id: str, run_id: str, kind: str) -> str:
+    raw = f"{job_id}:{run_id}:{kind}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+@dataclass(frozen=True, slots=True)
+class StoredArtifact:
+    """Artifact metadata exposed by the repository without filesystem access."""
+
+    id: str
+    job_id: str
+    run_id: str
+    kind: str
+    relative_path: str
+    media_type: str
+    size_bytes: int | None
+    sha256: str | None
+    schema_version: int
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class JobRun:
+    """One immutable execution attempt belonging to a user-visible job."""
+
+    id: str
+    job_id: str
+    attempt_number: int
+    status: str
+    worker_id: str | None
+    created_at: str
+    claimed_at: str | None
+    started_at: str | None
+    finished_at: str | None
+    heartbeat_at: str | None
+    lease_expires_at: str | None
+    progress_stage: str
+    progress_percent: int | None
+    progress_message: str
+    error_code: str | None
+    error_message: str | None
 
 
 @dataclass(slots=True)
 class WebJob:
-    """UI/API DTO for a transcription job.
-
-    The web templates and current API already operate on this shape. Keeping it
-    as a dataclass lets us swap persistence backends without leaking SQLAlchemy
-    ORM objects into the rest of the application.
-    """
+    """Persistence-neutral job view consumed by the current web and worker layers."""
 
     id: str
     status: str
@@ -98,6 +129,13 @@ class WebJob:
     result: dict[str, Any] | None = None
     files: dict[str, str] = field(default_factory=dict)
     settings: dict[str, Any] = field(default_factory=dict)
+    active_run_id: str | None = None
+    attempt_number: int = 1
+    worker_id: str | None = None
+    heartbeat_at: str | None = None
+    lease_expires_at: str | None = None
+    artifacts: builtins.list[StoredArtifact] = field(default_factory=list)
+    active_run: JobRun | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -107,6 +145,7 @@ class WebJob:
 class JobEvent:
     id: int | None
     job_id: str
+    run_id: str | None
     stage: str
     message: str
     timestamp: str
@@ -116,125 +155,52 @@ class JobEvent:
 class JobMetrics:
     id: int | None
     job_id: str
+    run_id: str | None = None
     execution_time: float | None = None
     chunks_processed: int | None = None
     created_at: str = field(default_factory=utc_now)
 
 
-class Base(DeclarativeBase):
-    pass
-
-
-class JobRow(Base):
-    __tablename__ = "jobs"
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
-
-    # Required production state fields.
-    file_path: Mapped[str] = mapped_column(Text, nullable=False)
-    params: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
-
-    # UI/API compatibility fields.
-    original_filename: Mapped[str] = mapped_column(Text, nullable=False)
-    profile: Mapped[str] = mapped_column(String(64), default="balanced", nullable=False)
-    language: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
-    device: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
-    engine: Mapped[str] = mapped_column(String(32), default="profile", nullable=False)
-    progress_message: Mapped[str] = mapped_column(Text, default="Queued", nullable=False)
-    error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    files: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, nullable=False)
-    settings: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
-
-    events: Mapped[list[JobEventRow]] = relationship(
-        back_populates="job",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
-    )
-    metrics: Mapped[list[JobMetricRow]] = relationship(
-        back_populates="job",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
-    )
-
-
-class JobEventRow(Base):
-    __tablename__ = "job_events"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
-    stage: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
-    message: Mapped[str] = mapped_column(Text, nullable=False)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
-
-    job: Mapped[JobRow] = relationship(back_populates="events")
-
-
-class JobMetricRow(Base):
-    __tablename__ = "job_metrics"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
-    execution_time: Mapped[float | None] = mapped_column(nullable=True)
-    chunks_processed: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
-
-    job: Mapped[JobRow] = relationship(back_populates="metrics")
-
-
 class JobRepository(ABC):
-    """Persistence boundary for web/API transcription jobs.
-
-    Implementations must keep this interface stable so the web layer can move
-    from SQLite to PostgreSQL without changing route handlers or templates.
-    """
+    """Persistence boundary for durable local transcription jobs."""
 
     @abstractmethod
-    def create(self, job: WebJob) -> WebJob:
-        raise NotImplementedError
+    def create(self, job: WebJob) -> WebJob: ...
 
     @abstractmethod
-    def upsert(self, job: WebJob) -> WebJob:
-        raise NotImplementedError
+    def upsert(self, job: WebJob) -> WebJob: ...
 
     @abstractmethod
-    def get(self, job_id: str) -> WebJob | None:
-        raise NotImplementedError
+    def get(self, job_id: str) -> WebJob | None: ...
 
     @abstractmethod
-    def update(self, job_id: str, **fields: Any) -> WebJob | None:
-        raise NotImplementedError
+    def update(self, job_id: str, **fields: Any) -> WebJob | None: ...
 
     @abstractmethod
-    def list(self, limit: int = 100) -> list[WebJob]:
-        raise NotImplementedError
+    def list(self, limit: int = 100) -> builtins.list[WebJob]: ...
 
     @abstractmethod
-    def delete(self, job_id: str) -> bool:
-        raise NotImplementedError
+    def delete(self, job_id: str) -> bool: ...
 
     @abstractmethod
-    def list_pending_deletion(self, *, older_than_seconds: float = 0.0, limit: int = 50) -> list[WebJob]:
-        raise NotImplementedError
+    def list_pending_deletion(
+        self,
+        *,
+        older_than_seconds: float = 0.0,
+        limit: int = 50,
+    ) -> builtins.list[WebJob]: ...
 
     @abstractmethod
-    def purge_job_row(self, job_id: str) -> bool:
-        raise NotImplementedError
+    def purge_job_row(self, job_id: str) -> bool: ...
 
     @abstractmethod
-    def cancel_job(self, job_id: str) -> WebJob | None:
-        raise NotImplementedError
+    def cancel_job(self, job_id: str) -> WebJob | None: ...
 
     @abstractmethod
-    def retry_job(self, job_id: str, new_job_id: str) -> WebJob | None:
-        raise NotImplementedError
+    def retry_job(self, job_id: str, new_job_id: str | None = None) -> WebJob | None: ...
 
     @abstractmethod
-    def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
-        raise NotImplementedError
+    def add_event(self, job_id: str, stage: str, message: str) -> JobEvent: ...
 
     @abstractmethod
     def add_metrics(
@@ -243,47 +209,113 @@ class JobRepository(ABC):
         *,
         execution_time: float | None = None,
         chunks_processed: int | None = None,
-    ) -> JobMetrics:
-        raise NotImplementedError
+    ) -> JobMetrics: ...
 
     @abstractmethod
-    def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
-        raise NotImplementedError
+    def list_events(self, job_id: str, limit: int = 100) -> builtins.list[JobEvent]: ...
 
     @abstractmethod
-    def claim_next_queued(self, *, worker_id: str = "local") -> WebJob | None:
-        raise NotImplementedError
+    def list_runs(self, job_id: str) -> builtins.list[JobRun]: ...
 
     @abstractmethod
-    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
-        raise NotImplementedError
+    def list_artifacts(self, job_id: str, run_id: str | None = None) -> builtins.list[StoredArtifact]: ...
+
+    @abstractmethod
+    def get_artifact(self, job_id: str, artifact_id: str) -> StoredArtifact | None: ...
+
+    @abstractmethod
+    def claim_next_queued(
+        self,
+        *,
+        worker_id: str = "local",
+        lease_seconds: int = 120,
+    ) -> WebJob | None: ...
+
+    @abstractmethod
+    def heartbeat_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: int,
+    ) -> bool: ...
+
+    @abstractmethod
+    def update_progress(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        stage: str,
+        message: str,
+        progress_percent: int | None = None,
+        lease_seconds: int = 120,
+    ) -> bool: ...
+
+    @abstractmethod
+    def complete_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        result_record: ArtifactRecord,
+        export_records: dict[str, ArtifactRecord],
+        segment_count: int,
+        profile: str,
+        language: str,
+        device: str,
+        engine: str,
+        settings: dict[str, Any],
+        execution_time: float | None,
+        chunks_processed: int | None,
+    ) -> WebJob: ...
+
+    @abstractmethod
+    def fail_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        error_code: str,
+        error_message: str,
+    ) -> WebJob | None: ...
+
+    @abstractmethod
+    def finalize_cancellation(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+    ) -> WebJob | None: ...
+
+    @abstractmethod
+    def register_artifact(
+        self,
+        job_id: str,
+        *,
+        record: ArtifactRecord,
+        run_id: str | None = None,
+    ) -> StoredArtifact: ...
+
+    @abstractmethod
+    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int: ...
 
 
 class SQLiteJobRepository(JobRepository):
-    """SQLite-backed job repository using SQLAlchemy 2.0.
-
-    SQLite is intentionally used as the local production-safety baseline: it is
-    transactional, resilient to process restarts, and close enough to a relational
-    PostgreSQL model to preserve a clean migration path.
-    """
+    """Alembic-managed SQLite repository with durable attempt leasing."""
 
     def __init__(self, db_path: Path | str, *, echo: bool = False) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-
-        self.engine: Engine = create_engine(
-            f"sqlite:///{self.db_path.as_posix()}",
-            echo=echo,
-            future=True,
-            connect_args={"check_same_thread": False, "timeout": 5.0},
-        )
-        event.listen(self.engine, "connect", _configure_sqlite_connection)
+        self.db_path = Path(db_path).expanduser()
+        self.engine: Engine = create_sqlite_engine(self.db_path, echo=echo)
+        upgrade_database(self.engine, db_path=self.db_path)
         self.session_factory = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
-        Base.metadata.create_all(self.engine)
 
     def close(self) -> None:
-        """Dispose pooled SQLite connections owned by this repository."""
-
         self.engine.dispose()
 
     def migrate_legacy_inline_results(
@@ -292,123 +324,216 @@ class SQLiteJobRepository(JobRepository):
         *,
         batch_size: int = 25,
     ) -> int:
-        """Move legacy inline transcript JSON into ArtifactStore in small batches."""
+        """Materialize old inline results and register all safe legacy references."""
 
         migrated = 0
         safe_batch_size = max(1, int(batch_size))
+        with self.session_factory.begin() as session:
+            rows = session.scalars(
+                select(JobRow)
+                .where(JobRow.legacy_result.is_not(None))
+                .order_by(JobRow.created_at.asc())
+                .limit(safe_batch_size * 1000)
+            ).all()
 
-        while True:
-            with self.session_factory.begin() as session:
-                rows = session.scalars(
-                    select(JobRow)
-                    .where(
-                        JobRow.result.is_not(None),
-                        func.json_extract(JobRow.result, "$.relative_path").is_(None),
+            for row in rows:
+                if not row.active_run_id:
+                    continue
+                existing_result = session.scalars(
+                    select(ArtifactRow).where(
+                        ArtifactRow.run_id == row.active_run_id,
+                        ArtifactRow.kind == "result",
                     )
-                    .order_by(JobRow.created_at.asc())
-                    .limit(safe_batch_size)
-                ).all()
+                ).first()
+                payload = dict(row.legacy_result or {})
 
-                if not rows:
-                    break
-
-                for row in rows:
-                    payload = dict(row.result or {})
-                    record = artifact_store.save_json(
+                if existing_result is None:
+                    if ArtifactStore.is_reference(payload):
+                        record = self._record_from_metadata("result", payload)
+                    else:
+                        record = artifact_store.save_json(
+                            row.id,
+                            kind="result",
+                            payload=payload,
+                            filename="result.json",
+                            run_id=row.active_run_id,
+                        )
+                    artifact = self._upsert_artifact_row(
+                        session,
                         row.id,
-                        kind="result",
-                        payload=payload,
-                        filename="result.json",
+                        row.active_run_id,
+                        record,
                     )
+                    row.final_result_artifact_id = artifact.id
+                    row.segment_count = ArtifactStore.segment_count(payload)
                     metadata = record.to_dict()
-                    metadata["segment_count"] = ArtifactStore.segment_count(payload)
-                    files = dict(row.files or {})
-                    files["json"] = record.relative_path
-                    row.result = metadata
-                    row.files = files
-                    row.updated_at = utc_datetime()
+                    metadata["segment_count"] = row.segment_count
+                    row.legacy_result = metadata
                     migrated += 1
+
+                files = dict(row.legacy_files or {})
+                for kind, reference in list(files.items()):
+                    if kind == "json":
+                        continue
+                    if not self._is_safe_job_reference(row.id, reference):
+                        continue
+                    existing = session.scalars(
+                        select(ArtifactRow).where(
+                            ArtifactRow.run_id == row.active_run_id,
+                            ArtifactRow.kind == kind,
+                        )
+                    ).first()
+                    if existing is not None:
+                        continue
+                    try:
+                        record = artifact_store.inspect_existing(
+                            row.id,
+                            kind=kind,
+                            reference=reference,
+                        )
+                    except ArtifactStoreError:
+                        continue
+                    self._upsert_artifact_row(session, row.id, row.active_run_id, record)
 
         return migrated
 
     def create(self, job: WebJob) -> WebJob:
+        status = normalize_job_status(job.status)
+        now = _parse_datetime(job.created_at)
         with self.session_factory.begin() as session:
-            existing = session.get(JobRow, job.id)
-            if existing is not None:
+            if session.get(JobRow, job.id) is not None:
                 raise ValueError(f"Job already exists: {job.id}")
 
-            row = self._row_from_job(job)
-            session.add(row)
+            run_id = job.active_run_id or _new_identifier()
+            attempt_number = max(1, int(job.attempt_number or 1))
+            row = JobRow(
+                id=job.id,
+                status=status.value,
+                created_at=now,
+                updated_at=_parse_datetime(job.updated_at),
+                file_path=job.uploaded_path,
+                params=self._params_from_job(job),
+                original_filename=job.original_filename,
+                profile=job.profile,
+                language=job.language,
+                device=job.device,
+                engine=job.engine,
+                progress_message=job.progress_message,
+                error=job.error,
+                settings=job.settings or {},
+                legacy_result=job.result,
+                legacy_files=job.files or {},
+                active_run_id=run_id,
+                final_result_artifact_id=None,
+                segment_count=ArtifactStore.segment_count(job.result),
+            )
+            run = JobRunRow(
+                id=run_id,
+                job_id=job.id,
+                attempt_number=attempt_number,
+                status=status.value,
+                worker_id=job.worker_id,
+                created_at=now,
+                claimed_at=now if status != JobStatus.QUEUED else None,
+                started_at=now if status != JobStatus.QUEUED else None,
+                finished_at=(
+                    _parse_datetime(job.updated_at)
+                    if status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+                    else None
+                ),
+                heartbeat_at=_parse_datetime(job.heartbeat_at) if job.heartbeat_at else None,
+                lease_expires_at=(_parse_datetime(job.lease_expires_at) if job.lease_expires_at else None),
+                progress_stage=status.value,
+                progress_percent=None,
+                progress_message=job.progress_message,
+                error_code=None,
+                error_message=job.error,
+            )
+            session.add_all([row, run])
             session.flush()
-            self._add_event_row(session, job.id, "created", job.progress_message or "Queued")
-
-        return job
+            self._sync_legacy_artifacts(session, row)
+            self._add_event_row(session, row, "created", job.progress_message or "Queued")
+            session.flush()
+            return self._job_from_row(session, row)
 
     def upsert(self, job: WebJob) -> WebJob:
-        with self.session_factory.begin() as session:
-            existing = session.get(JobRow, job.id)
-            job.updated_at = utc_now()
-
-            if existing is None:
-                session.add(self._row_from_job(job))
-            else:
-                self._apply_job_to_row(existing, job)
-
-            self._add_event_row(session, job.id, "upsert", job.progress_message or job.status)
-
-        return job
+        existing = self.get(job.id)
+        if existing is None:
+            return self.create(job)
+        updated = self.update(
+            job.id,
+            original_filename=job.original_filename,
+            uploaded_path=job.uploaded_path,
+            profile=job.profile,
+            language=job.language,
+            device=job.device,
+            engine=job.engine,
+            progress_message=job.progress_message,
+            error=job.error,
+            result=job.result,
+            files=job.files,
+            settings=job.settings,
+        )
+        if updated is None:
+            raise RuntimeError(f"Job disappeared during upsert: {job.id}")
+        return updated
 
     def get(self, job_id: str) -> WebJob | None:
         with self.session_factory() as session:
             row = session.get(JobRow, job_id)
-            return self._job_from_row(row) if row is not None else None
+            return self._job_from_row(session, row) if row is not None else None
 
     def update(self, job_id: str, **fields: Any) -> WebJob | None:
+        """Compatibility update for metadata and lightweight Stage 1 mirrors."""
+
         with self.session_factory.begin() as session:
             row = session.get(JobRow, job_id)
-
             if row is None:
                 return None
 
-            allowed = {
-                "status",
+            active_run = self._active_run_row(session, row)
+            if "status" in fields:
+                target = require_transition(row.status, str(fields["status"]))
+                row.status = target.value
+                if active_run is not None:
+                    require_transition(active_run.status, target)
+                    active_run.status = target.value
+                    active_run.progress_stage = target.value
+                    if target in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}:
+                        active_run.finished_at = utc_datetime()
+                        active_run.lease_expires_at = None
+
+            scalar_fields = {
                 "original_filename",
-                "uploaded_path",
                 "profile",
                 "language",
                 "device",
                 "engine",
                 "progress_message",
                 "error",
-                "result",
-                "files",
                 "settings",
             }
+            for key in scalar_fields:
+                if key in fields:
+                    setattr(row, key, fields[key])
+            if "uploaded_path" in fields:
+                row.file_path = str(fields["uploaded_path"])
+            if "result" in fields:
+                row.legacy_result = fields["result"]
+                row.segment_count = ArtifactStore.segment_count(fields["result"])
+            if "files" in fields:
+                row.legacy_files = dict(fields["files"] or {})
 
-            for key, value in fields.items():
-                if key == "uploaded_path":
-                    row.file_path = str(value)
-                elif key in allowed and hasattr(row, key):
-                    setattr(row, key, value)
-
+            row.params = self._params_from_row(row)
             row.updated_at = utc_datetime()
-
-            stage = str(fields.get("status") or fields.get("stage") or "update")
-            message = str(fields.get("progress_message") or fields.get("error") or stage)
-            self._add_event_row(session, job_id, stage, message)
+            if active_run is not None and "progress_message" in fields:
+                active_run.progress_message = str(fields["progress_message"])
+            self._sync_legacy_artifacts(session, row)
             session.flush()
-            return self._job_from_row(row)
+            return self._job_from_row(session, row)
 
-    def list(self, limit: int = 100) -> list[WebJob]:
-        """Return a lightweight collection projection without loading result JSON."""
-
+    def list(self, limit: int = 100) -> builtins.list[WebJob]:
         safe_limit = max(1, int(limit))
-        segment_count = func.coalesce(
-            func.json_extract(JobRow.result, "$.segment_count"),
-            0,
-        ).label("segment_count")
-        has_result = JobRow.result.is_not(None).label("has_result")
-
         with self.session_factory() as session:
             rows = session.execute(
                 select(
@@ -424,160 +549,187 @@ class SQLiteJobRepository(JobRepository):
                     JobRow.engine,
                     JobRow.progress_message,
                     JobRow.error,
-                    segment_count,
-                    has_result,
+                    JobRow.active_run_id,
+                    JobRow.final_result_artifact_id,
+                    JobRow.segment_count,
+                    JobRunRow.attempt_number,
+                    JobRunRow.worker_id,
+                    JobRunRow.heartbeat_at,
+                    JobRunRow.lease_expires_at,
                 )
+                .outerjoin(JobRunRow, JobRunRow.id == JobRow.active_run_id)
                 .order_by(JobRow.created_at.desc())
                 .limit(safe_limit)
             ).all()
 
         return [
             WebJob(
-                id=row.id,
-                status=row.status,
-                original_filename=row.original_filename,
-                uploaded_path=row.file_path,
-                created_at=_format_datetime(row.created_at),
-                updated_at=_format_datetime(row.updated_at),
-                profile=row.profile,
-                language=row.language,
-                device=row.device,
-                engine=row.engine,
-                progress_message=row.progress_message,
-                error=row.error,
-                result={"segment_count": int(row.segment_count or 0)} if row.has_result else None,
+                id=item.id,
+                status=item.status,
+                original_filename=item.original_filename,
+                uploaded_path=item.file_path,
+                created_at=_format_datetime(item.created_at) or utc_now(),
+                updated_at=_format_datetime(item.updated_at) or utc_now(),
+                profile=item.profile,
+                language=item.language,
+                device=item.device,
+                engine=item.engine,
+                progress_message=item.progress_message,
+                error=item.error,
+                result=(
+                    {"segment_count": int(item.segment_count or 0)} if item.final_result_artifact_id else None
+                ),
+                active_run_id=item.active_run_id,
+                attempt_number=int(item.attempt_number or 1),
+                worker_id=item.worker_id,
+                heartbeat_at=_format_datetime(item.heartbeat_at),
+                lease_expires_at=_format_datetime(item.lease_expires_at),
             )
-            for row in rows
+            for item in rows
         ]
 
     def delete(self, job_id: str) -> bool:
-        """Mark a job for asynchronous physical deletion.
-
-        API delete is intentionally two-phase: route handlers should not remove
-        files while a worker may still hold file descriptors. The background GC
-        worker later removes filesystem artifacts and calls purge_job_row().
-        """
-
         with self.session_factory.begin() as session:
             row = session.get(JobRow, job_id)
             if row is None:
                 return False
-
-            settings = dict(row.settings or {})
-            deletion = dict(settings.get("deletion") or {})
-            deletion.setdefault("previous_status", row.status)
-            deletion["requested_at"] = _format_datetime(utc_datetime())
-            settings["deletion"] = deletion
-
-            row.status = "pending_deletion"
+            current = normalize_job_status(row.status)
+            if current in {JobStatus.RUNNING, JobStatus.CANCELLING}:
+                return False
+            require_transition(current, JobStatus.PENDING_DELETION)
+            row.status = JobStatus.PENDING_DELETION.value
             row.progress_message = "Pending deletion"
-            row.error = None
-            row.settings = settings
             row.updated_at = utc_datetime()
-            self._add_event_row(session, job_id, "pending_deletion", "Job marked for background deletion")
-            session.flush()
+            self._add_event_row(session, row, "pending_deletion", "Job marked for background deletion")
             return True
 
-    def list_pending_deletion(self, *, older_than_seconds: float = 0.0, limit: int = 50) -> list[WebJob]:
-        cutoff = utc_datetime().timestamp() - max(0.0, float(older_than_seconds))
+    def list_pending_deletion(
+        self,
+        *,
+        older_than_seconds: float = 0.0,
+        limit: int = 50,
+    ) -> builtins.list[WebJob]:
+        cutoff = utc_datetime() - timedelta(seconds=max(0.0, older_than_seconds))
         with self.session_factory() as session:
             rows = session.scalars(
                 select(JobRow)
-                .where(JobRow.status == "pending_deletion")
+                .where(
+                    JobRow.status == JobStatus.PENDING_DELETION.value,
+                    JobRow.updated_at <= cutoff,
+                )
                 .order_by(JobRow.updated_at.asc())
                 .limit(max(1, int(limit)))
             ).all()
-            return [self._job_from_row(row) for row in rows if row.updated_at.timestamp() <= cutoff]
+            return [self._job_from_row(session, row) for row in rows]
 
     def purge_job_row(self, job_id: str) -> bool:
-        """Physically remove a job row after filesystem GC succeeded."""
-
         with self.session_factory.begin() as session:
             result = session.execute(delete(JobRow).where(JobRow.id == job_id))
             return bool(result.rowcount)
 
     def cancel_job(self, job_id: str) -> WebJob | None:
-        """Cancel a queued/running job without deleting its history.
-
-        Hard cancellation is immediate for queued jobs because the worker has not
-        claimed them yet. For processing/running jobs this records a durable
-        cancellation request by moving the row to ``cancelled``; the current
-        local worker checks this state at safe boundaries and avoids overwriting
-        the user's decision with a later completed/failed result.
-        """
-
         with self.session_factory.begin() as session:
             row = session.get(JobRow, job_id)
-
             if row is None:
                 return None
+            run = self._active_run_row(session, row)
+            current = normalize_job_status(row.status)
 
-            if row.status in {"done", "completed", "failed", "cancelled"}:
-                return self._job_from_row(row)
+            if current == JobStatus.QUEUED:
+                require_transition(current, JobStatus.CANCELLED)
+                row.status = JobStatus.CANCELLED.value
+                row.progress_message = "Cancelled by user"
+                row.error = None
+                if run is not None:
+                    run.status = JobStatus.CANCELLED.value
+                    run.progress_stage = JobStatus.CANCELLED.value
+                    run.progress_message = row.progress_message
+                    run.finished_at = utc_datetime()
+            elif current == JobStatus.RUNNING:
+                require_transition(current, JobStatus.CANCELLING)
+                row.status = JobStatus.CANCELLING.value
+                row.progress_message = "Cancellation requested"
+                if run is not None:
+                    run.status = JobStatus.CANCELLING.value
+                    run.progress_stage = JobStatus.CANCELLING.value
+                    run.progress_message = row.progress_message
+            elif current in {JobStatus.CANCELLING, JobStatus.CANCELLED, JobStatus.FAILED}:
+                return self._job_from_row(session, row)
+            else:
+                return self._job_from_row(session, row)
 
-            row.status = "cancelled"
-            row.progress_message = "Cancelled by user"
-            row.error = None
             row.updated_at = utc_datetime()
-            self._add_event_row(session, job_id, "cancelled", "Job cancelled by user")
+            self._add_event_row(session, row, row.status, row.progress_message)
             session.flush()
-            return self._job_from_row(row)
+            return self._job_from_row(session, row)
 
-    def retry_job(self, job_id: str, new_job_id: str) -> WebJob | None:
-        """Create a fresh queued job from a failed/cancelled source job.
+    def retry_job(self, job_id: str, new_job_id: str | None = None) -> WebJob | None:
+        """Queue a new run under the same job while preserving prior attempts."""
 
-        The original row and its events remain immutable for auditing. The new
-        row reuses the uploaded media path and saved worker settings, but starts
-        with empty result/files/error state and a new primary key.
-        """
-
+        del new_job_id
         with self.session_factory.begin() as session:
-            source = session.get(JobRow, job_id)
-
-            if source is None or source.status not in {"failed", "cancelled"}:
+            row = session.get(JobRow, job_id)
+            if row is None:
                 return None
+            current = normalize_job_status(row.status)
+            if current not in {JobStatus.FAILED, JobStatus.CANCELLED}:
+                return None
+            require_transition(current, JobStatus.QUEUED)
 
-            if session.get(JobRow, new_job_id) is not None:
-                raise ValueError(f"Job already exists: {new_job_id}")
-
-            now = utc_datetime()
-            settings = dict(source.settings or {})
-            retry_history = list(settings.get("retry_history") or [])
-            retry_history.append({"source_job_id": source.id, "created_at": _format_datetime(now)})
-            settings["retry_of"] = source.id
-            settings["retry_history"] = retry_history
-
-            row = JobRow(
-                id=new_job_id,
-                status="queued",
-                created_at=now,
-                updated_at=now,
-                file_path=source.file_path,
-                params=dict(source.params or {}),
-                original_filename=source.original_filename,
-                profile=source.profile,
-                language=source.language,
-                device=source.device,
-                engine=source.engine,
-                progress_message=f"Queued retry from job {source.id}",
-                error=None,
-                result=None,
-                files={},
-                settings=settings,
+            attempt = (
+                int(
+                    session.scalar(
+                        select(func.coalesce(func.max(JobRunRow.attempt_number), 0)).where(
+                            JobRunRow.job_id == job_id
+                        )
+                    )
+                    or 0
+                )
+                + 1
             )
-            row.params = self._params_from_job(self._job_from_row(row))
-            session.add(row)
+            run_id = _new_identifier()
+            now = utc_datetime()
+            run = JobRunRow(
+                id=run_id,
+                job_id=job_id,
+                attempt_number=attempt,
+                status=JobStatus.QUEUED.value,
+                worker_id=None,
+                created_at=now,
+                claimed_at=None,
+                started_at=None,
+                finished_at=None,
+                heartbeat_at=None,
+                lease_expires_at=None,
+                progress_stage=JobStatus.QUEUED.value,
+                progress_percent=None,
+                progress_message=f"Queued attempt {attempt}",
+                error_code=None,
+                error_message=None,
+            )
+            session.add(run)
             session.flush()
-            self._add_event_row(session, new_job_id, "created", f"Retry queued from job {source.id}")
-            self._add_event_row(session, source.id, "retry", f"Retry created as job {new_job_id}")
+            row.status = JobStatus.QUEUED.value
+            row.active_run_id = run_id
+            row.final_result_artifact_id = None
+            row.segment_count = 0
+            row.progress_message = run.progress_message
+            row.error = None
+            row.legacy_result = None
+            row.legacy_files = {}
+            row.updated_at = now
+            self._add_event_row(session, row, "retry", f"Queued attempt {attempt}", run_id=run_id)
             session.flush()
-            return self._job_from_row(row)
+            return self._job_from_row(session, row)
 
     def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
         with self.session_factory.begin() as session:
-            row = self._add_event_row(session, job_id, stage, message)
+            row = session.get(JobRow, job_id)
+            if row is None:
+                raise ValueError(f"Job does not exist: {job_id}")
+            event = self._add_event_row(session, row, stage, message)
             session.flush()
-            return self._event_from_row(row)
+            return self._event_from_row(event)
 
     def add_metrics(
         self,
@@ -587,140 +739,573 @@ class SQLiteJobRepository(JobRepository):
         chunks_processed: int | None = None,
     ) -> JobMetrics:
         with self.session_factory.begin() as session:
-            row = JobMetricRow(
-                job_id=job_id,
+            row = session.get(JobRow, job_id)
+            if row is None:
+                raise ValueError(f"Job does not exist: {job_id}")
+            metrics = self._add_metrics_row(
+                session,
+                row,
                 execution_time=execution_time,
                 chunks_processed=chunks_processed,
-                created_at=utc_datetime(),
             )
-            session.add(row)
             session.flush()
-            return self._metrics_from_row(row)
+            return self._metrics_from_row(metrics)
 
-    def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
+    def list_events(self, job_id: str, limit: int = 100) -> builtins.list[JobEvent]:
         with self.session_factory() as session:
             rows = session.scalars(
                 select(JobEventRow)
                 .where(JobEventRow.job_id == job_id)
-                .order_by(JobEventRow.timestamp.desc())
+                .order_by(JobEventRow.timestamp.desc(), JobEventRow.id.desc())
                 .limit(max(1, int(limit)))
             ).all()
             return [self._event_from_row(row) for row in rows]
 
-    def get_next_queued(self) -> WebJob | None:
-        """Return the oldest queued job.
+    def list_runs(self, job_id: str) -> builtins.list[JobRun]:
+        with self.session_factory() as session:
+            rows = session.scalars(
+                select(JobRunRow).where(JobRunRow.job_id == job_id).order_by(JobRunRow.attempt_number.desc())
+            ).all()
+            return [self._run_from_row(row) for row in rows]
 
-        This is not used by Sprint 1/2 routes yet, but keeps the repository ready
-        for Phase 3's local worker loop without changing the persistence API.
-        """
+    def list_artifacts(self, job_id: str, run_id: str | None = None) -> builtins.list[StoredArtifact]:
+        with self.session_factory() as session:
+            resolved_run_id = run_id
+            if resolved_run_id is None:
+                job = session.get(JobRow, job_id)
+                if job is None:
+                    return []
+                resolved_run_id = job.active_run_id
+            if resolved_run_id is None:
+                return []
+            rows = session.scalars(
+                select(ArtifactRow)
+                .where(
+                    ArtifactRow.job_id == job_id,
+                    ArtifactRow.run_id == resolved_run_id,
+                )
+                .order_by(ArtifactRow.kind.asc())
+            ).all()
+            return [self._artifact_from_row(row) for row in rows]
 
+    def get_artifact(self, job_id: str, artifact_id: str) -> StoredArtifact | None:
         with self.session_factory() as session:
             row = session.scalars(
-                select(JobRow).where(JobRow.status == "queued").order_by(JobRow.created_at.asc()).limit(1)
+                select(ArtifactRow).where(
+                    ArtifactRow.id == artifact_id,
+                    ArtifactRow.job_id == job_id,
+                )
             ).first()
-            return self._job_from_row(row) if row is not None else None
+            return self._artifact_from_row(row) if row is not None else None
 
-    def claim_next_queued(self, *, worker_id: str = "local") -> WebJob | None:
-        """Atomically mark the oldest queued job as processing.
+    def claim_next_queued(
+        self,
+        *,
+        worker_id: str = "local",
+        lease_seconds: int = 120,
+    ) -> WebJob | None:
+        """Atomically claim exactly one active queued run using UPDATE...RETURNING."""
 
-        SQLite does not provide the same row-locking semantics as PostgreSQL, but
-        the transaction is sufficient for the single-process local worker planned
-        in Phase 3. PostgreSQL can later implement SELECT ... FOR UPDATE SKIP LOCKED.
-        """
-
-        with self.session_factory.begin() as session:
-            row = session.scalars(
-                select(JobRow).where(JobRow.status == "queued").order_by(JobRow.created_at.asc()).limit(1)
-            ).first()
-
-            if row is None:
-                return None
-
-            row.status = "processing"
-            row.progress_message = f"Claimed by {worker_id}"
-            row.updated_at = utc_datetime()
-            self._add_event_row(session, row.id, "processing", row.progress_message)
-            session.flush()
-            return self._job_from_row(row)
-
-    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
-        """Fail running jobs that were abandoned by a crashed local process."""
-
-        cutoff = utc_datetime().timestamp() - max(0, older_than_seconds)
-        failed = 0
-
-        with self.session_factory.begin() as session:
-            rows = session.scalars(select(JobRow).where(JobRow.status.in_(["running", "processing"]))).all()
-
-            for row in rows:
-                if row.updated_at.timestamp() >= cutoff:
-                    continue
-                row.status = "failed"
-                row.error = "Job was abandoned by a previous process."
-                row.progress_message = "Failed: abandoned job"
-                row.updated_at = utc_datetime()
-                self._add_event_row(session, row.id, "failed", row.error)
-                failed += 1
-
-        return failed
-
-    def _row_from_job(self, job: WebJob) -> JobRow:
-        return JobRow(
-            id=job.id,
-            status=job.status,
-            created_at=_parse_datetime(job.created_at),
-            updated_at=_parse_datetime(job.updated_at),
-            file_path=job.uploaded_path,
-            params=self._params_from_job(job),
-            original_filename=job.original_filename,
-            profile=job.profile,
-            language=job.language,
-            device=job.device,
-            engine=job.engine,
-            progress_message=job.progress_message,
-            error=job.error,
-            result=job.result,
-            files=job.files or {},
-            settings=job.settings or {},
+        now = utc_datetime()
+        lease_expires_at = now + timedelta(seconds=max(30, int(lease_seconds)))
+        candidate = (
+            select(JobRunRow.id)
+            .join(JobRow, JobRow.id == JobRunRow.job_id)
+            .where(
+                JobRunRow.status == JobStatus.QUEUED.value,
+                JobRow.status == JobStatus.QUEUED.value,
+                JobRow.active_run_id == JobRunRow.id,
+            )
+            .order_by(JobRow.created_at.asc(), JobRunRow.attempt_number.asc())
+            .limit(1)
+            .scalar_subquery()
         )
 
-    def _apply_job_to_row(self, row: JobRow, job: WebJob) -> None:
-        row.status = job.status
-        row.created_at = _parse_datetime(job.created_at)
-        row.updated_at = _parse_datetime(job.updated_at)
-        row.file_path = job.uploaded_path
-        row.params = self._params_from_job(job)
-        row.original_filename = job.original_filename
-        row.profile = job.profile
-        row.language = job.language
-        row.device = job.device
-        row.engine = job.engine
-        row.progress_message = job.progress_message
-        row.error = job.error
-        row.result = job.result
-        row.files = job.files or {}
-        row.settings = job.settings or {}
+        with self.session_factory.begin() as session:
+            claimed = session.execute(
+                update(JobRunRow)
+                .where(
+                    JobRunRow.id == candidate,
+                    JobRunRow.status == JobStatus.QUEUED.value,
+                )
+                .values(
+                    status=JobStatus.RUNNING.value,
+                    worker_id=worker_id,
+                    claimed_at=now,
+                    started_at=now,
+                    heartbeat_at=now,
+                    lease_expires_at=lease_expires_at,
+                    progress_stage="claimed",
+                    progress_message=f"Claimed by {worker_id}",
+                    error_code=None,
+                    error_message=None,
+                )
+                .returning(JobRunRow.id, JobRunRow.job_id)
+            ).first()
+            if claimed is None:
+                return None
 
-    def _job_from_row(self, row: JobRow) -> WebJob:
+            row = session.get(JobRow, claimed.job_id)
+            if row is None or row.active_run_id != claimed.id:
+                raise RuntimeError("Claimed run has no matching active job")
+            require_transition(row.status, JobStatus.RUNNING)
+            row.status = JobStatus.RUNNING.value
+            row.progress_message = f"Claimed by {worker_id}"
+            row.error = None
+            row.updated_at = now
+            self._add_event_row(session, row, "claimed", row.progress_message, run_id=claimed.id)
+            session.flush()
+            return self._job_from_row(session, row)
+
+    def heartbeat_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: int,
+    ) -> bool:
+        now = utc_datetime()
+        with self.session_factory.begin() as session:
+            result = session.execute(
+                update(JobRunRow)
+                .where(
+                    JobRunRow.id == run_id,
+                    JobRunRow.job_id == job_id,
+                    JobRunRow.worker_id == worker_id,
+                    JobRunRow.status.in_([JobStatus.RUNNING.value, JobStatus.CANCELLING.value]),
+                )
+                .values(
+                    heartbeat_at=now,
+                    lease_expires_at=now + timedelta(seconds=max(30, int(lease_seconds))),
+                )
+            )
+            return bool(result.rowcount)
+
+    def update_progress(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        stage: str,
+        message: str,
+        progress_percent: int | None = None,
+        lease_seconds: int = 120,
+    ) -> bool:
+        now = utc_datetime()
+        with self.session_factory.begin() as session:
+            run = session.get(JobRunRow, run_id)
+            row = session.get(JobRow, job_id)
+            if (
+                row is None
+                or run is None
+                or run.job_id != job_id
+                or row.active_run_id != run_id
+                or run.worker_id != worker_id
+                or normalize_job_status(run.status) not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+            ):
+                return False
+
+            run.progress_stage = str(stage)[:128] or "progress"
+            run.progress_message = str(message)
+            run.progress_percent = (
+                min(100, max(0, int(progress_percent))) if progress_percent is not None else None
+            )
+            run.heartbeat_at = now
+            run.lease_expires_at = now + timedelta(seconds=max(30, int(lease_seconds)))
+            row.progress_message = str(message)
+            row.updated_at = now
+            self._add_event_row(session, row, stage, message, run_id=run_id)
+            return True
+
+    def complete_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        result_record: ArtifactRecord,
+        export_records: dict[str, ArtifactRecord],
+        segment_count: int,
+        profile: str,
+        language: str,
+        device: str,
+        engine: str,
+        settings: dict[str, Any],
+        execution_time: float | None,
+        chunks_processed: int | None,
+    ) -> WebJob:
+        with self.session_factory.begin() as session:
+            row, run = self._owned_active_run(session, job_id, run_id, worker_id)
+            require_transition(run.status, JobStatus.COMPLETED)
+            require_transition(row.status, JobStatus.COMPLETED)
+
+            result_artifact = self._upsert_artifact_row(session, job_id, run_id, result_record)
+            for record in export_records.values():
+                self._upsert_artifact_row(session, job_id, run_id, record)
+
+            now = utc_datetime()
+            run.status = JobStatus.COMPLETED.value
+            run.progress_stage = JobStatus.COMPLETED.value
+            run.progress_percent = 100
+            run.progress_message = "Completed"
+            run.finished_at = now
+            run.heartbeat_at = now
+            run.lease_expires_at = None
+            run.error_code = None
+            run.error_message = None
+
+            row.status = JobStatus.COMPLETED.value
+            row.updated_at = now
+            row.progress_message = "Completed"
+            row.error = None
+            row.final_result_artifact_id = result_artifact.id
+            row.segment_count = max(0, int(segment_count))
+            row.profile = profile
+            row.language = language
+            row.device = device
+            row.engine = engine
+            row.settings = settings or {}
+            result_metadata = result_record.to_dict()
+            result_metadata["segment_count"] = row.segment_count
+            row.legacy_result = result_metadata
+            row.legacy_files = {"json": result_record.relative_path} | {
+                kind: record.relative_path for kind, record in export_records.items()
+            }
+            row.params = self._params_from_row(row)
+
+            self._add_metrics_row(
+                session,
+                row,
+                execution_time=execution_time,
+                chunks_processed=chunks_processed,
+                run_id=run_id,
+            )
+            self._add_event_row(session, row, "completed", "Completed", run_id=run_id)
+            session.flush()
+            return self._job_from_row(session, row)
+
+    def fail_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        error_code: str,
+        error_message: str,
+    ) -> WebJob | None:
+        with self.session_factory.begin() as session:
+            try:
+                row, run = self._owned_active_run(session, job_id, run_id, worker_id)
+            except RuntimeError:
+                return None
+            require_transition(run.status, JobStatus.FAILED)
+            require_transition(row.status, JobStatus.FAILED)
+            now = utc_datetime()
+            run.status = JobStatus.FAILED.value
+            run.progress_stage = JobStatus.FAILED.value
+            run.progress_message = "Failed"
+            run.error_code = str(error_code)[:128]
+            bounded_error = _bounded_text(error_message, limit=_MAX_ERROR_MESSAGE_CHARS)
+            run.error_message = bounded_error
+            run.finished_at = now
+            run.heartbeat_at = now
+            run.lease_expires_at = None
+            row.status = JobStatus.FAILED.value
+            row.progress_message = "Failed"
+            row.error = bounded_error
+            row.updated_at = now
+            self._add_event_row(session, row, "failed", str(error_message), run_id=run_id)
+            session.flush()
+            return self._job_from_row(session, row)
+
+    def finalize_cancellation(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+    ) -> WebJob | None:
+        with self.session_factory.begin() as session:
+            row = session.get(JobRow, job_id)
+            run = session.get(JobRunRow, run_id)
+            if row is None or run is None or run.job_id != job_id:
+                return None
+            if run.worker_id != worker_id:
+                return None
+            if normalize_job_status(row.status) == JobStatus.CANCELLED:
+                return self._job_from_row(session, row)
+            require_transition(run.status, JobStatus.CANCELLED)
+            require_transition(row.status, JobStatus.CANCELLED)
+            now = utc_datetime()
+            run.status = JobStatus.CANCELLED.value
+            run.progress_stage = JobStatus.CANCELLED.value
+            run.progress_message = "Cancelled by user"
+            run.finished_at = now
+            run.heartbeat_at = now
+            run.lease_expires_at = None
+            row.status = JobStatus.CANCELLED.value
+            row.progress_message = "Cancelled by user"
+            row.error = None
+            row.updated_at = now
+            self._add_event_row(session, row, "cancelled", row.progress_message, run_id=run_id)
+            session.flush()
+            return self._job_from_row(session, row)
+
+    def register_artifact(
+        self,
+        job_id: str,
+        *,
+        record: ArtifactRecord,
+        run_id: str | None = None,
+    ) -> StoredArtifact:
+        with self.session_factory.begin() as session:
+            row = session.get(JobRow, job_id)
+            if row is None:
+                raise ValueError(f"Job does not exist: {job_id}")
+            resolved_run_id = run_id or row.active_run_id
+            if resolved_run_id is None:
+                raise ValueError(f"Job has no active run: {job_id}")
+            artifact = self._upsert_artifact_row(session, job_id, resolved_run_id, record)
+            files = dict(row.legacy_files or {})
+            if record.kind == "result":
+                row.final_result_artifact_id = artifact.id
+                files["json"] = record.relative_path
+            else:
+                files[record.kind] = record.relative_path
+            row.legacy_files = files
+            row.updated_at = utc_datetime()
+            session.flush()
+            return self._artifact_from_row(artifact)
+
+    def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
+        now = utc_datetime()
+        cutoff = now - timedelta(seconds=max(0, int(older_than_seconds)))
+        failed = 0
+        with self.session_factory.begin() as session:
+            runs = session.scalars(
+                select(JobRunRow)
+                .join(JobRow, JobRow.active_run_id == JobRunRow.id)
+                .where(
+                    JobRunRow.status.in_([JobStatus.RUNNING.value, JobStatus.CANCELLING.value]),
+                    or_(
+                        JobRunRow.lease_expires_at < now,
+                        (
+                            JobRunRow.lease_expires_at.is_(None)
+                            & func.coalesce(
+                                JobRunRow.heartbeat_at, JobRunRow.started_at, JobRunRow.created_at
+                            )
+                            < cutoff
+                        ),
+                    ),
+                )
+            ).all()
+            for run in runs:
+                row = session.get(JobRow, run.job_id)
+                if row is None or row.active_run_id != run.id:
+                    continue
+                target = (
+                    JobStatus.CANCELLED
+                    if normalize_job_status(run.status) == JobStatus.CANCELLING
+                    else JobStatus.FAILED
+                )
+                run.status = target.value
+                run.progress_stage = target.value
+                run.progress_message = (
+                    "Cancelled after worker interruption"
+                    if target == JobStatus.CANCELLED
+                    else "Failed: worker lease expired"
+                )
+                run.error_code = "worker_lease_expired" if target == JobStatus.FAILED else None
+                run.error_message = (
+                    "The worker stopped heartbeating before the lease expired."
+                    if target == JobStatus.FAILED
+                    else None
+                )
+                run.finished_at = now
+                run.lease_expires_at = None
+                row.status = target.value
+                row.progress_message = run.progress_message
+                row.error = run.error_message
+                row.updated_at = now
+                self._add_event_row(session, row, target.value, run.progress_message, run_id=run.id)
+                failed += 1
+        return failed
+
+    def _owned_active_run(
+        self,
+        session: Session,
+        job_id: str,
+        run_id: str,
+        worker_id: str,
+    ) -> tuple[JobRow, JobRunRow]:
+        row = session.get(JobRow, job_id)
+        run = session.get(JobRunRow, run_id)
+        if (
+            row is None
+            or run is None
+            or run.job_id != job_id
+            or row.active_run_id != run_id
+            or run.worker_id != worker_id
+        ):
+            raise RuntimeError("Worker does not own the active run")
+        return row, run
+
+    def _active_run_row(self, session: Session, row: JobRow) -> JobRunRow | None:
+        return session.get(JobRunRow, row.active_run_id) if row.active_run_id else None
+
+    def _job_from_row(self, session: Session, row: JobRow) -> WebJob:
+        run = self._active_run_row(session, row)
+        artifacts = []
+        if row.active_run_id:
+            artifacts = session.scalars(
+                select(ArtifactRow)
+                .where(ArtifactRow.run_id == row.active_run_id)
+                .order_by(ArtifactRow.kind.asc())
+            ).all()
+
+        result_row = next(
+            (
+                artifact
+                for artifact in artifacts
+                if artifact.id == row.final_result_artifact_id or artifact.kind == "result"
+            ),
+            None,
+        )
+        result = self._result_metadata(result_row, row.segment_count) if result_row else None
+        if result is None and row.legacy_result:
+            result = dict(row.legacy_result)
+
+        files = dict(row.legacy_files or {})
+        files.update(
+            {artifact.kind: artifact.relative_path for artifact in artifacts if artifact.kind != "result"}
+        )
+        if result_row is not None:
+            files["json"] = result_row.relative_path
+
+        active_run = self._run_from_row(run) if run is not None else None
         return WebJob(
             id=row.id,
             status=row.status,
             original_filename=row.original_filename,
             uploaded_path=row.file_path,
-            created_at=_format_datetime(row.created_at),
-            updated_at=_format_datetime(row.updated_at),
+            created_at=_format_datetime(row.created_at) or utc_now(),
+            updated_at=_format_datetime(row.updated_at) or utc_now(),
             profile=row.profile,
             language=row.language,
             device=row.device,
             engine=row.engine,
             progress_message=row.progress_message,
             error=row.error,
-            result=dict(row.result) if row.result else None,
-            files=dict(row.files or {}),
+            result=result,
+            files=files,
             settings=dict(row.settings or {}),
+            active_run_id=row.active_run_id,
+            attempt_number=run.attempt_number if run is not None else 1,
+            worker_id=run.worker_id if run is not None else None,
+            heartbeat_at=_format_datetime(run.heartbeat_at) if run is not None else None,
+            lease_expires_at=_format_datetime(run.lease_expires_at) if run is not None else None,
+            artifacts=[self._artifact_from_row(artifact) for artifact in artifacts],
+            active_run=active_run,
         )
 
-    def _params_from_job(self, job: WebJob) -> dict[str, Any]:
+    def _sync_legacy_artifacts(self, session: Session, row: JobRow) -> None:
+        if not row.active_run_id:
+            return
+        if ArtifactStore.is_reference(row.legacy_result or {}):
+            record = self._record_from_metadata("result", dict(row.legacy_result or {}))
+            artifact = self._upsert_artifact_row(session, row.id, row.active_run_id, record)
+            row.final_result_artifact_id = artifact.id
+        for kind, reference in dict(row.legacy_files or {}).items():
+            if kind == "json" or not self._is_safe_job_reference(row.id, reference):
+                continue
+            media_type = mimetypes.guess_type(reference)[0] or "application/octet-stream"
+            record = ArtifactRecord(
+                kind=kind,
+                relative_path=reference,
+                size_bytes=0,
+                sha256="",
+                media_type=media_type,
+            )
+            self._upsert_artifact_row(session, row.id, row.active_run_id, record)
+
+    def _upsert_artifact_row(
+        self,
+        session: Session,
+        job_id: str,
+        run_id: str,
+        record: ArtifactRecord,
+    ) -> ArtifactRow:
+        existing = session.scalars(
+            select(ArtifactRow).where(
+                ArtifactRow.run_id == run_id,
+                ArtifactRow.kind == record.kind,
+            )
+        ).first()
+        if existing is None:
+            existing = ArtifactRow(
+                id=_artifact_identifier(job_id, run_id, record.kind),
+                job_id=job_id,
+                run_id=run_id,
+                kind=record.kind,
+                relative_path=record.relative_path,
+                media_type=record.media_type,
+                size_bytes=record.size_bytes,
+                sha256=record.sha256,
+                schema_version=record.schema_version,
+                created_at=utc_datetime(),
+            )
+            session.add(existing)
+        else:
+            existing.relative_path = record.relative_path
+            existing.media_type = record.media_type
+            existing.size_bytes = record.size_bytes
+            existing.sha256 = record.sha256
+            existing.schema_version = record.schema_version
+        session.flush()
+        return existing
+
+    def _add_event_row(
+        self,
+        session: Session,
+        row: JobRow,
+        stage: str,
+        message: str,
+        *,
+        run_id: str | None = None,
+    ) -> JobEventRow:
+        event = JobEventRow(
+            job_id=row.id,
+            run_id=run_id if run_id is not None else row.active_run_id,
+            stage=str(stage)[:128] or "event",
+            message=_bounded_text(message, limit=_MAX_EVENT_MESSAGE_CHARS),
+            timestamp=utc_datetime(),
+        )
+        session.add(event)
+        return event
+
+    def _add_metrics_row(
+        self,
+        session: Session,
+        row: JobRow,
+        *,
+        execution_time: float | None,
+        chunks_processed: int | None,
+        run_id: str | None = None,
+    ) -> JobMetricRow:
+        metrics = JobMetricRow(
+            job_id=row.id,
+            run_id=run_id if run_id is not None else row.active_run_id,
+            execution_time=execution_time,
+            chunks_processed=chunks_processed,
+            created_at=utc_datetime(),
+        )
+        session.add(metrics)
+        return metrics
+
+    @staticmethod
+    def _params_from_job(job: WebJob) -> dict[str, Any]:
         return {
             "profile": job.profile,
             "language": job.language,
@@ -730,53 +1315,178 @@ class SQLiteJobRepository(JobRepository):
             "original_filename": job.original_filename,
         }
 
-    def _add_event_row(self, session: Session, job_id: str, stage: str, message: str) -> JobEventRow:
-        row = JobEventRow(
-            job_id=job_id,
-            stage=str(stage)[:128] or "event",
-            message=str(message),
-            timestamp=utc_datetime(),
-        )
-        session.add(row)
-        return row
+    @staticmethod
+    def _params_from_row(row: JobRow) -> dict[str, Any]:
+        return {
+            "profile": row.profile,
+            "language": row.language,
+            "device": row.device,
+            "engine": row.engine,
+            "settings": row.settings or {},
+            "original_filename": row.original_filename,
+        }
 
-    def _event_from_row(self, row: JobEventRow) -> JobEvent:
+    @staticmethod
+    def _record_from_metadata(kind: str, metadata: dict[str, Any]) -> ArtifactRecord:
+        return ArtifactRecord(
+            kind=kind,
+            relative_path=str(metadata["relative_path"]),
+            size_bytes=max(0, int(metadata.get("size_bytes") or 0)),
+            sha256=str(metadata.get("sha256") or ""),
+            media_type=str(metadata.get("media_type") or "application/octet-stream"),
+            schema_version=max(1, int(metadata.get("schema_version") or 1)),
+        )
+
+    @staticmethod
+    def _is_safe_job_reference(job_id: str, reference: object) -> bool:
+        if not isinstance(reference, str):
+            return False
+        pure = PurePosixPath(reference.replace("\\", "/"))
+        return (
+            bool(pure.parts) and not pure.is_absolute() and ".." not in pure.parts and pure.parts[0] == job_id
+        )
+
+    @staticmethod
+    def _result_metadata(row: ArtifactRow, segment_count: int) -> dict[str, Any]:
+        return {
+            "kind": "result",
+            "relative_path": row.relative_path,
+            "size_bytes": row.size_bytes or 0,
+            "sha256": row.sha256 or "",
+            "media_type": row.media_type,
+            "schema_version": row.schema_version,
+            "segment_count": max(0, int(segment_count)),
+        }
+
+    @staticmethod
+    def _run_from_row(row: JobRunRow) -> JobRun:
+        return JobRun(
+            id=row.id,
+            job_id=row.job_id,
+            attempt_number=row.attempt_number,
+            status=row.status,
+            worker_id=row.worker_id,
+            created_at=_format_datetime(row.created_at) or utc_now(),
+            claimed_at=_format_datetime(row.claimed_at),
+            started_at=_format_datetime(row.started_at),
+            finished_at=_format_datetime(row.finished_at),
+            heartbeat_at=_format_datetime(row.heartbeat_at),
+            lease_expires_at=_format_datetime(row.lease_expires_at),
+            progress_stage=row.progress_stage,
+            progress_percent=row.progress_percent,
+            progress_message=row.progress_message,
+            error_code=row.error_code,
+            error_message=row.error_message,
+        )
+
+    @staticmethod
+    def _artifact_from_row(row: ArtifactRow) -> StoredArtifact:
+        return StoredArtifact(
+            id=row.id,
+            job_id=row.job_id,
+            run_id=row.run_id,
+            kind=row.kind,
+            relative_path=row.relative_path,
+            media_type=row.media_type,
+            size_bytes=row.size_bytes,
+            sha256=row.sha256,
+            schema_version=row.schema_version,
+            created_at=_format_datetime(row.created_at) or utc_now(),
+        )
+
+    @staticmethod
+    def _event_from_row(row: JobEventRow) -> JobEvent:
         return JobEvent(
             id=row.id,
             job_id=row.job_id,
+            run_id=row.run_id,
             stage=row.stage,
             message=row.message,
-            timestamp=_format_datetime(row.timestamp),
+            timestamp=_format_datetime(row.timestamp) or utc_now(),
         )
 
-    def _metrics_from_row(self, row: JobMetricRow) -> JobMetrics:
+    @staticmethod
+    def _metrics_from_row(row: JobMetricRow) -> JobMetrics:
         return JobMetrics(
             id=row.id,
             job_id=row.job_id,
+            run_id=row.run_id,
             execution_time=row.execution_time,
             chunks_processed=row.chunks_processed,
-            created_at=_format_datetime(row.created_at),
+            created_at=_format_datetime(row.created_at) or utc_now(),
         )
 
 
 class InMemoryJobRepository(JobRepository):
-    """Small test double for repository-level tests and fast local unit tests."""
+    """Deterministic test double implementing the durable lifecycle contract."""
 
     def __init__(self) -> None:
         self._jobs: dict[str, WebJob] = {}
-        self._events: list[JobEvent] = []
-        self._metrics: list[JobMetrics] = []
+        self._runs: dict[str, builtins.list[JobRun]] = {}
+        self._artifacts: dict[tuple[str, str], builtins.list[StoredArtifact]] = {}
+        self._events: builtins.list[JobEvent] = []
+        self._metrics: builtins.list[JobMetrics] = []
 
     def create(self, job: WebJob) -> WebJob:
         if job.id in self._jobs:
             raise ValueError(f"Job already exists: {job.id}")
+
+        status = normalize_job_status(job.status)
+        run_id = job.active_run_id or _new_identifier()
+        now = job.created_at or utc_now()
+        started = now if status != JobStatus.QUEUED else None
+        finished = (
+            job.updated_at if status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED} else None
+        )
+        run = JobRun(
+            id=run_id,
+            job_id=job.id,
+            attempt_number=max(1, int(job.attempt_number or 1)),
+            status=status.value,
+            worker_id=job.worker_id,
+            created_at=now,
+            claimed_at=started,
+            started_at=started,
+            finished_at=finished,
+            heartbeat_at=job.heartbeat_at,
+            lease_expires_at=job.lease_expires_at,
+            progress_stage=status.value,
+            progress_percent=100 if status == JobStatus.COMPLETED else None,
+            progress_message=job.progress_message,
+            error_code=None,
+            error_message=job.error,
+        )
+        job.status = status.value
+        job.active_run_id = run_id
+        job.attempt_number = run.attempt_number
+        job.active_run = run
+        job.artifacts = []
         self._jobs[job.id] = job
+        self._runs[job.id] = [run]
+        self._artifacts[(job.id, run_id)] = []
+        self.add_event(job.id, "created", job.progress_message)
         return job
 
     def upsert(self, job: WebJob) -> WebJob:
-        job.updated_at = utc_now()
-        self._jobs[job.id] = job
-        return job
+        if job.id not in self._jobs:
+            return self.create(job)
+        updated = self.update(
+            job.id,
+            original_filename=job.original_filename,
+            uploaded_path=job.uploaded_path,
+            profile=job.profile,
+            language=job.language,
+            device=job.device,
+            engine=job.engine,
+            progress_message=job.progress_message,
+            error=job.error,
+            result=job.result,
+            files=job.files,
+            settings=job.settings,
+        )
+        if updated is None:
+            raise RuntimeError(f"Job disappeared during upsert: {job.id}")
+        return updated
 
     def get(self, job_id: str) -> WebJob | None:
         return self._jobs.get(job_id)
@@ -785,88 +1495,170 @@ class InMemoryJobRepository(JobRepository):
         job = self._jobs.get(job_id)
         if job is None:
             return None
+
+        if "status" in fields:
+            target = require_transition(job.status, str(fields["status"]))
+            job.status = target.value
+            run = self._active_run(job_id)
+            if run is not None:
+                require_transition(run.status, target)
+                changes: dict[str, Any] = {
+                    "status": target.value,
+                    "progress_stage": target.value,
+                }
+                if target in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}:
+                    changes["finished_at"] = utc_now()
+                    changes["lease_expires_at"] = None
+                self._replace_run(job_id, run.id, **changes)
+
         for key, value in fields.items():
+            if key == "status":
+                continue
             if key == "uploaded_path":
                 job.uploaded_path = str(value)
             elif hasattr(job, key):
                 setattr(job, key, value)
         job.updated_at = utc_now()
+        if "progress_message" in fields and job.active_run_id:
+            self._replace_run(
+                job_id,
+                job.active_run_id,
+                progress_message=str(fields["progress_message"]),
+            )
         return job
 
-    def list(self, limit: int = 100) -> list[WebJob]:
+    def list(self, limit: int = 100) -> builtins.list[WebJob]:
         return sorted(self._jobs.values(), key=lambda item: item.created_at, reverse=True)[:limit]
 
     def delete(self, job_id: str) -> bool:
         job = self._jobs.get(job_id)
-        if job is None:
+        if job is None or normalize_job_status(job.status) in {JobStatus.RUNNING, JobStatus.CANCELLING}:
             return False
-        job.status = "pending_deletion"
+        job.status = require_transition(job.status, JobStatus.PENDING_DELETION).value
         job.progress_message = "Pending deletion"
         job.updated_at = utc_now()
+        self.add_event(job_id, "pending_deletion", "Job marked for background deletion")
         return True
 
-    def list_pending_deletion(self, *, older_than_seconds: float = 0.0, limit: int = 50) -> list[WebJob]:
-        del older_than_seconds
-        pending = [job for job in self._jobs.values() if job.status == "pending_deletion"]
-        return sorted(pending, key=lambda item: item.updated_at)[: max(1, int(limit))]
+    def list_pending_deletion(
+        self,
+        *,
+        older_than_seconds: float = 0.0,
+        limit: int = 50,
+    ) -> builtins.list[WebJob]:
+        cutoff = utc_datetime() - timedelta(seconds=max(0.0, older_than_seconds))
+        return [
+            job
+            for job in self.list(limit=limit)
+            if job.status == JobStatus.PENDING_DELETION.value and _parse_datetime(job.updated_at) <= cutoff
+        ]
 
     def purge_job_row(self, job_id: str) -> bool:
-        removed = self._jobs.pop(job_id, None)
-        if removed is None:
+        if self._jobs.pop(job_id, None) is None:
             return False
-        self._events = [event for event in self._events if event.job_id != job_id]
-        self._metrics = [metric for metric in self._metrics if metric.job_id != job_id]
+        runs = self._runs.pop(job_id, [])
+        for run in runs:
+            self._artifacts.pop((job_id, run.id), None)
+        self._events = [item for item in self._events if item.job_id != job_id]
+        self._metrics = [item for item in self._metrics if item.job_id != job_id]
         return True
 
     def cancel_job(self, job_id: str) -> WebJob | None:
         job = self._jobs.get(job_id)
-
         if job is None:
             return None
+        current = normalize_job_status(job.status)
+        run = self._active_run(job_id)
 
-        if job.status not in {"done", "completed", "failed", "cancelled"}:
-            job.status = "cancelled"
+        if current == JobStatus.QUEUED:
+            require_transition(current, JobStatus.CANCELLED)
+            job.status = JobStatus.CANCELLED.value
             job.progress_message = "Cancelled by user"
-            job.error = None
-            job.updated_at = utc_now()
-            self.add_event(job_id, "cancelled", "Job cancelled by user")
+            if run is not None:
+                self._replace_run(
+                    job_id,
+                    run.id,
+                    status=JobStatus.CANCELLED.value,
+                    progress_stage=JobStatus.CANCELLED.value,
+                    progress_message=job.progress_message,
+                    finished_at=utc_now(),
+                    lease_expires_at=None,
+                )
+        elif current == JobStatus.RUNNING:
+            require_transition(current, JobStatus.CANCELLING)
+            job.status = JobStatus.CANCELLING.value
+            job.progress_message = "Cancellation requested"
+            if run is not None:
+                self._replace_run(
+                    job_id,
+                    run.id,
+                    status=JobStatus.CANCELLING.value,
+                    progress_stage=JobStatus.CANCELLING.value,
+                    progress_message=job.progress_message,
+                )
+        else:
+            return job
 
+        job.updated_at = utc_now()
+        self.add_event(job_id, job.status, job.progress_message)
         return job
 
-    def retry_job(self, job_id: str, new_job_id: str) -> WebJob | None:
-        source = self._jobs.get(job_id)
-
-        if source is None or source.status not in {"failed", "cancelled"}:
+    def retry_job(self, job_id: str, new_job_id: str | None = None) -> WebJob | None:
+        del new_job_id
+        job = self._jobs.get(job_id)
+        if job is None or normalize_job_status(job.status) not in {JobStatus.FAILED, JobStatus.CANCELLED}:
             return None
+        require_transition(job.status, JobStatus.QUEUED)
 
+        attempt = max((run.attempt_number for run in self._runs[job_id]), default=0) + 1
+        run_id = _new_identifier()
         now = utc_now()
-        settings = dict(source.settings or {})
-        retry_history = list(settings.get("retry_history") or [])
-        retry_history.append({"source_job_id": source.id, "created_at": now})
-        settings["retry_of"] = source.id
-        settings["retry_history"] = retry_history
-
-        job = WebJob(
-            id=new_job_id,
-            status="queued",
-            original_filename=source.original_filename,
-            uploaded_path=source.uploaded_path,
+        run = JobRun(
+            id=run_id,
+            job_id=job_id,
+            attempt_number=attempt,
+            status=JobStatus.QUEUED.value,
+            worker_id=None,
             created_at=now,
-            updated_at=now,
-            profile=source.profile,
-            language=source.language,
-            device=source.device,
-            engine=source.engine,
-            progress_message=f"Queued retry from job {source.id}",
-            settings=settings,
+            claimed_at=None,
+            started_at=None,
+            finished_at=None,
+            heartbeat_at=None,
+            lease_expires_at=None,
+            progress_stage=JobStatus.QUEUED.value,
+            progress_percent=None,
+            progress_message=f"Queued attempt {attempt}",
+            error_code=None,
+            error_message=None,
         )
-        self._jobs[new_job_id] = job
-        self.add_event(new_job_id, "created", f"Retry queued from job {source.id}")
-        self.add_event(source.id, "retry", f"Retry created as job {new_job_id}")
+        self._runs[job_id].append(run)
+        self._artifacts[(job_id, run_id)] = []
+        job.status = JobStatus.QUEUED.value
+        job.active_run_id = run_id
+        job.attempt_number = attempt
+        job.worker_id = None
+        job.heartbeat_at = None
+        job.lease_expires_at = None
+        job.active_run = run
+        job.artifacts = []
+        job.result = None
+        job.files = {}
+        job.error = None
+        job.progress_message = run.progress_message
+        job.updated_at = now
+        self.add_event(job_id, "retry", run.progress_message)
         return job
 
     def add_event(self, job_id: str, stage: str, message: str) -> JobEvent:
-        event = JobEvent(len(self._events) + 1, job_id, stage, message, utc_now())
+        job = self._jobs[job_id]
+        event = JobEvent(
+            len(self._events) + 1,
+            job_id,
+            job.active_run_id,
+            str(stage)[:128] or "event",
+            _bounded_text(message, limit=_MAX_EVENT_MESSAGE_CHARS),
+            utc_now(),
+        )
         self._events.append(event)
         return event
 
@@ -877,28 +1669,423 @@ class InMemoryJobRepository(JobRepository):
         execution_time: float | None = None,
         chunks_processed: int | None = None,
     ) -> JobMetrics:
-        metrics = JobMetrics(len(self._metrics) + 1, job_id, execution_time, chunks_processed)
+        job = self._jobs[job_id]
+        metrics = JobMetrics(
+            len(self._metrics) + 1,
+            job_id,
+            job.active_run_id,
+            execution_time,
+            chunks_processed,
+        )
         self._metrics.append(metrics)
         return metrics
 
-    def list_events(self, job_id: str, limit: int = 100) -> list[JobEvent]:
-        return [event for event in self._events if event.job_id == job_id][-limit:]
+    def list_events(self, job_id: str, limit: int = 100) -> builtins.list[JobEvent]:
+        matching = [item for item in self._events if item.job_id == job_id]
+        return list(reversed(matching[-max(1, int(limit)) :]))
 
-    def claim_next_queued(self, *, worker_id: str = "local") -> WebJob | None:
-        queued = sorted(
-            (job for job in self._jobs.values() if job.status == "queued"),
-            key=lambda item: item.created_at,
+    def list_runs(self, job_id: str) -> builtins.list[JobRun]:
+        return sorted(
+            self._runs.get(job_id, []),
+            key=lambda run: run.attempt_number,
+            reverse=True,
         )
 
+    def list_artifacts(self, job_id: str, run_id: str | None = None) -> builtins.list[StoredArtifact]:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return []
+        resolved_run_id = run_id or job.active_run_id
+        if resolved_run_id is None:
+            return []
+        return sorted(
+            self._artifacts.get((job_id, resolved_run_id), []),
+            key=lambda artifact: artifact.kind,
+        )
+
+    def get_artifact(self, job_id: str, artifact_id: str) -> StoredArtifact | None:
+        for (stored_job_id, _run_id), artifacts in self._artifacts.items():
+            if stored_job_id != job_id:
+                continue
+            for artifact in artifacts:
+                if artifact.id == artifact_id:
+                    return artifact
+        return None
+
+    def claim_next_queued(
+        self,
+        *,
+        worker_id: str = "local",
+        lease_seconds: int = 120,
+    ) -> WebJob | None:
+        queued = [job for job in self._jobs.values() if job.status == JobStatus.QUEUED.value]
         if not queued:
             return None
+        job = min(queued, key=lambda item: item.created_at)
+        run = self._active_run(job.id)
+        if run is None or normalize_job_status(run.status) != JobStatus.QUEUED:
+            return None
 
-        job = queued[0]
-        job.status = "processing"
+        now = utc_now()
+        lease_expires_at = (utc_datetime() + timedelta(seconds=max(30, int(lease_seconds)))).isoformat()
+        require_transition(job.status, JobStatus.RUNNING)
+        self._replace_run(
+            job.id,
+            run.id,
+            status=JobStatus.RUNNING.value,
+            worker_id=worker_id,
+            claimed_at=now,
+            started_at=now,
+            heartbeat_at=now,
+            lease_expires_at=lease_expires_at,
+            progress_stage="claimed",
+            progress_message=f"Claimed by {worker_id}",
+            error_code=None,
+            error_message=None,
+        )
+        job.status = JobStatus.RUNNING.value
+        job.worker_id = worker_id
+        job.heartbeat_at = now
+        job.lease_expires_at = lease_expires_at
         job.progress_message = f"Claimed by {worker_id}"
-        job.updated_at = utc_now()
-        self.add_event(job.id, "processing", job.progress_message)
+        job.error = None
+        job.updated_at = now
+        self.add_event(job.id, "claimed", job.progress_message)
         return job
 
+    def heartbeat_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: int,
+    ) -> bool:
+        job = self._jobs.get(job_id)
+        run = self._find_run(job_id, run_id)
+        if (
+            job is None
+            or run is None
+            or job.active_run_id != run_id
+            or run.worker_id != worker_id
+            or normalize_job_status(run.status) not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+        ):
+            return False
+        now = utc_now()
+        lease_expires_at = (utc_datetime() + timedelta(seconds=max(30, int(lease_seconds)))).isoformat()
+        self._replace_run(
+            job_id,
+            run_id,
+            heartbeat_at=now,
+            lease_expires_at=lease_expires_at,
+        )
+        job.heartbeat_at = now
+        job.lease_expires_at = lease_expires_at
+        return True
+
+    def update_progress(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        stage: str,
+        message: str,
+        progress_percent: int | None = None,
+        lease_seconds: int = 120,
+    ) -> bool:
+        if not self.heartbeat_run(
+            job_id,
+            run_id,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+        ):
+            return False
+        job = self._jobs[job_id]
+        percent = min(100, max(0, int(progress_percent))) if progress_percent is not None else None
+        self._replace_run(
+            job_id,
+            run_id,
+            progress_stage=str(stage)[:128] or "progress",
+            progress_percent=percent,
+            progress_message=str(message),
+        )
+        job.progress_message = str(message)
+        job.updated_at = utc_now()
+        self.add_event(job_id, stage, message)
+        return True
+
+    def complete_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        result_record: ArtifactRecord,
+        export_records: dict[str, ArtifactRecord],
+        segment_count: int,
+        profile: str,
+        language: str,
+        device: str,
+        engine: str,
+        settings: dict[str, Any],
+        execution_time: float | None,
+        chunks_processed: int | None,
+    ) -> WebJob:
+        job, run = self._owned_run(job_id, run_id, worker_id)
+        require_transition(job.status, JobStatus.COMPLETED)
+        require_transition(run.status, JobStatus.COMPLETED)
+        self.register_artifact(job_id, record=result_record, run_id=run_id)
+        for record in export_records.values():
+            self.register_artifact(job_id, record=record, run_id=run_id)
+
+        now = utc_now()
+        self._replace_run(
+            job_id,
+            run_id,
+            status=JobStatus.COMPLETED.value,
+            progress_stage=JobStatus.COMPLETED.value,
+            progress_percent=100,
+            progress_message="Completed",
+            finished_at=now,
+            heartbeat_at=now,
+            lease_expires_at=None,
+            error_code=None,
+            error_message=None,
+        )
+        job.status = JobStatus.COMPLETED.value
+        job.progress_message = "Completed"
+        job.error = None
+        job.result = result_record.to_dict() | {"segment_count": max(0, int(segment_count))}
+        job.files = {"json": result_record.relative_path} | {
+            kind: record.relative_path for kind, record in export_records.items()
+        }
+        job.profile = profile
+        job.language = language
+        job.device = device
+        job.engine = engine
+        job.settings = dict(settings or {})
+        job.updated_at = now
+        self.add_metrics(
+            job_id,
+            execution_time=execution_time,
+            chunks_processed=chunks_processed,
+        )
+        self.add_event(job_id, "completed", "Completed")
+        return job
+
+    def fail_run(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        error_code: str,
+        error_message: str,
+    ) -> WebJob | None:
+        try:
+            job, run = self._owned_run(job_id, run_id, worker_id)
+        except RuntimeError:
+            return None
+        require_transition(job.status, JobStatus.FAILED)
+        require_transition(run.status, JobStatus.FAILED)
+        now = utc_now()
+        bounded_error = _bounded_text(
+            error_message,
+            limit=_MAX_ERROR_MESSAGE_CHARS,
+        )
+        self._replace_run(
+            job_id,
+            run_id,
+            status=JobStatus.FAILED.value,
+            progress_stage=JobStatus.FAILED.value,
+            progress_message="Failed",
+            error_code=str(error_code)[:128],
+            error_message=bounded_error,
+            finished_at=now,
+            heartbeat_at=now,
+            lease_expires_at=None,
+        )
+        job.status = JobStatus.FAILED.value
+        job.error = bounded_error
+        job.progress_message = "Failed"
+        job.updated_at = now
+        self.add_event(job_id, "failed", bounded_error)
+        return job
+
+    def finalize_cancellation(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+    ) -> WebJob | None:
+        try:
+            job, run = self._owned_run(job_id, run_id, worker_id)
+        except RuntimeError:
+            return None
+        if normalize_job_status(job.status) == JobStatus.CANCELLED:
+            return job
+        require_transition(job.status, JobStatus.CANCELLED)
+        require_transition(run.status, JobStatus.CANCELLED)
+        now = utc_now()
+        self._replace_run(
+            job_id,
+            run_id,
+            status=JobStatus.CANCELLED.value,
+            progress_stage=JobStatus.CANCELLED.value,
+            progress_message="Cancelled by user",
+            finished_at=now,
+            heartbeat_at=now,
+            lease_expires_at=None,
+        )
+        job.status = JobStatus.CANCELLED.value
+        job.progress_message = "Cancelled by user"
+        job.error = None
+        job.updated_at = now
+        self.add_event(job_id, "cancelled", job.progress_message)
+        return job
+
+    def register_artifact(
+        self,
+        job_id: str,
+        *,
+        record: ArtifactRecord,
+        run_id: str | None = None,
+    ) -> StoredArtifact:
+        job = self._jobs[job_id]
+        resolved_run_id = run_id or job.active_run_id
+        if resolved_run_id is None or self._find_run(job_id, resolved_run_id) is None:
+            raise ValueError(f"Unknown run for job {job_id}: {resolved_run_id}")
+        key = (job_id, resolved_run_id)
+        artifacts = self._artifacts.setdefault(key, [])
+        existing = next((item for item in artifacts if item.kind == record.kind), None)
+        artifact = StoredArtifact(
+            id=_artifact_identifier(job_id, resolved_run_id, record.kind),
+            job_id=job_id,
+            run_id=resolved_run_id,
+            kind=record.kind,
+            relative_path=record.relative_path,
+            media_type=record.media_type,
+            size_bytes=record.size_bytes,
+            sha256=record.sha256,
+            schema_version=record.schema_version,
+            created_at=existing.created_at if existing is not None else utc_now(),
+        )
+        if existing is None:
+            artifacts.append(artifact)
+        else:
+            artifacts[artifacts.index(existing)] = artifact
+
+        if resolved_run_id == job.active_run_id:
+            job.artifacts = sorted(artifacts, key=lambda item: item.kind)
+            if record.kind == "result":
+                job.result = record.to_dict()
+                job.files["json"] = record.relative_path
+            else:
+                job.files[record.kind] = record.relative_path
+        return artifact
+
     def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
-        return 0
+        now = utc_datetime()
+        cutoff = now - timedelta(seconds=max(0, int(older_than_seconds)))
+        recovered = 0
+        for job in list(self._jobs.values()):
+            run = self._active_run(job.id)
+            if run is None or normalize_job_status(run.status) not in {
+                JobStatus.RUNNING,
+                JobStatus.CANCELLING,
+            }:
+                continue
+            lease_expired = bool(run.lease_expires_at and _parse_datetime(run.lease_expires_at) < now)
+            reference_time = run.heartbeat_at or run.started_at or run.created_at
+            heartbeat_stale = not run.lease_expires_at and _parse_datetime(reference_time) < cutoff
+            if not lease_expired and not heartbeat_stale:
+                continue
+
+            target = (
+                JobStatus.CANCELLED
+                if normalize_job_status(run.status) == JobStatus.CANCELLING
+                else JobStatus.FAILED
+            )
+            message = (
+                "Cancelled after worker interruption"
+                if target == JobStatus.CANCELLED
+                else "Failed: worker lease expired"
+            )
+            error_message = (
+                "The worker stopped heartbeating before the lease expired."
+                if target == JobStatus.FAILED
+                else None
+            )
+            self._replace_run(
+                job.id,
+                run.id,
+                status=target.value,
+                progress_stage=target.value,
+                progress_message=message,
+                error_code="worker_lease_expired" if target == JobStatus.FAILED else None,
+                error_message=error_message,
+                finished_at=utc_now(),
+                lease_expires_at=None,
+            )
+            job.status = target.value
+            job.progress_message = message
+            job.error = error_message
+            job.updated_at = utc_now()
+            self.add_event(job.id, target.value, message)
+            recovered += 1
+        return recovered
+
+    def _active_run(self, job_id: str) -> JobRun | None:
+        job = self._jobs.get(job_id)
+        return self._find_run(job_id, job.active_run_id) if job and job.active_run_id else None
+
+    def _find_run(self, job_id: str, run_id: str | None) -> JobRun | None:
+        if run_id is None:
+            return None
+        return next((run for run in self._runs.get(job_id, []) if run.id == run_id), None)
+
+    def _replace_run(self, job_id: str, run_id: str, **changes: Any) -> JobRun:
+        runs = self._runs.get(job_id, [])
+        for index, run in enumerate(runs):
+            if run.id != run_id:
+                continue
+            updated = replace(run, **changes)
+            runs[index] = updated
+            job = self._jobs[job_id]
+            if job.active_run_id == run_id:
+                job.active_run = updated
+                job.attempt_number = updated.attempt_number
+                job.worker_id = updated.worker_id
+                job.heartbeat_at = updated.heartbeat_at
+                job.lease_expires_at = updated.lease_expires_at
+            return updated
+        raise RuntimeError(f"Run does not exist: {job_id}/{run_id}")
+
+    def _owned_run(self, job_id: str, run_id: str, worker_id: str) -> tuple[WebJob, JobRun]:
+        job = self._jobs.get(job_id)
+        run = self._find_run(job_id, run_id)
+        if job is None or run is None or job.active_run_id != run_id or run.worker_id != worker_id:
+            raise RuntimeError("Worker does not own the active run")
+        return job, run
+
+
+# Backward-compatible ORM imports used by existing tests and external scripts.
+__all__ = [
+    "ArtifactRow",
+    "InMemoryJobRepository",
+    "JobEvent",
+    "JobEventRow",
+    "JobMetricRow",
+    "JobMetrics",
+    "JobRepository",
+    "JobRow",
+    "JobRun",
+    "JobRunRow",
+    "SQLiteJobRepository",
+    "StoredArtifact",
+    "WebJob",
+    "utc_datetime",
+    "utc_now",
+]

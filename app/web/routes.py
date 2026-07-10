@@ -17,7 +17,19 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app.api.schemas.jobs import JobDetailResponse, JobListResponse, JobSummaryResponse
+from app.api.schemas.jobs import (
+    ArtifactSummaryResponse,
+    JobActionResponse,
+    JobDeletionResponse,
+    JobDetailResponse,
+    JobEventResponse,
+    JobEventsResponse,
+    JobListResponse,
+    JobRetryResponse,
+    JobRunResponse,
+    JobRunsResponse,
+    JobSummaryResponse,
+)
 from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig
 from app.core.exceptions import MediaError
 from app.media.file_utils import MEDIA_EXTENSIONS
@@ -34,7 +46,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
 STATIC_DIR = PROJECT_ROOT / "static"
 COMPLETED_STATUSES = {"done", "completed"}
-ACTIVE_STATUSES = {"queued", "running", "processing"}
+ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 
 
 WEB_WORKER_CONFIG_FIELDS: tuple[str, ...] = (
@@ -290,6 +302,8 @@ def _job_public_payload(
         "engine": job.engine,
         "progress_message": job.progress_message,
         "error": job.error,
+        "active_run_id": job.active_run_id,
+        "attempt_number": job.attempt_number,
         "result": result_payload,
         "files": _download_urls(job),
         "segment_count": ArtifactStore.segment_count(
@@ -316,6 +330,8 @@ def _job_summary_response(job: WebJob) -> JobSummaryResponse:
         progress_message=payload["progress_message"],
         error=payload["error"],
         segment_count=payload["segment_count"],
+        active_run_id=payload["active_run_id"],
+        attempt_number=payload["attempt_number"],
         is_completed=payload["is_completed"],
         is_active=payload["is_active"],
         media_url=payload["media_url"],
@@ -324,12 +340,48 @@ def _job_summary_response(job: WebJob) -> JobSummaryResponse:
     )
 
 
+def _job_run_response(run: Any) -> JobRunResponse:
+    return JobRunResponse(
+        id=run.id,
+        attempt_number=run.attempt_number,
+        status=run.status,
+        worker_id=run.worker_id,
+        created_at=run.created_at,
+        claimed_at=run.claimed_at,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+        heartbeat_at=run.heartbeat_at,
+        lease_expires_at=run.lease_expires_at,
+        progress_stage=run.progress_stage,
+        progress_percent=run.progress_percent,
+        progress_message=run.progress_message,
+        error_code=run.error_code,
+        error_message=run.error_message,
+    )
+
+
+def _artifact_summary_response(job: WebJob, artifact: Any) -> ArtifactSummaryResponse:
+    return ArtifactSummaryResponse(
+        id=artifact.id,
+        kind=artifact.kind,
+        media_type=artifact.media_type,
+        size_bytes=artifact.size_bytes,
+        sha256=artifact.sha256 or None,
+        schema_version=artifact.schema_version,
+        created_at=artifact.created_at,
+        download_url=f"/api/jobs/{job.id}/artifacts/{artifact.id}",
+    )
+
+
 def _job_detail_response(job: WebJob) -> JobDetailResponse:
     summary = _job_summary_response(job)
     return JobDetailResponse(
         **summary.model_dump(),
         events_url=f"/api/jobs/{job.id}/events",
+        runs_url=f"/api/jobs/{job.id}/runs",
         files=_download_urls(job),
+        active_run=_job_run_response(job.active_run) if job.active_run else None,
+        artifacts=[_artifact_summary_response(job, item) for item in job.artifacts],
     )
 
 
@@ -411,10 +463,8 @@ def _resolve_download_path(
     if not any(_is_inside_directory(legacy_path, root) for root in allowed_roots):
         raise ArtifactSecurityError("Legacy artifact is outside this job's allowed directories.")
 
-    record = artifact_store.import_file(job.id, kind=kind, source=legacy_path)
-    files = dict(job.files or {})
-    files[kind] = record.relative_path
-    store.update(job.id, files=files)
+    record = artifact_store.import_file(job.id, kind=kind, source=legacy_path, run_id=job.active_run_id)
+    store.register_artifact(job.id, record=record)
     return artifact_store.resolve(job.id, record.relative_path)
 
 
@@ -522,6 +572,7 @@ def _event_public_payload(event: Any) -> dict[str, Any]:
     return {
         "id": getattr(event, "id", None),
         "job_id": getattr(event, "job_id", ""),
+        "run_id": getattr(event, "run_id", None),
         "stage": stage,
         "stage_label": _event_label(stage),
         "state": _event_state(stage),
@@ -725,7 +776,7 @@ def register_web_routes(
     @app.post("/upload", response_model=None)
     async def upload_file(
         request: Request,
-        file: UploadFile = File(...),
+        file: UploadFile = File(...),  # noqa: B008
         profile: str = Form("auto"),
         language: str = Form("auto"),
         device: str = Form("auto"),
@@ -982,7 +1033,7 @@ def register_web_routes(
 
         return _job_detail_response(job)
 
-    @app.get("/api/jobs/{job_id}/events", response_model=None)
+    @app.get("/api/jobs/{job_id}/events", response_model=JobEventsResponse)
     def api_job_events(job_id: str, limit: int = 100):
         job = store.get(job_id)
 
@@ -991,14 +1042,25 @@ def register_web_routes(
 
         events = _job_events_payload(store, job_id, limit=limit)
 
-        return {
-            "job_id": job.id,
-            "status": job.status,
-            "count": len(events),
-            "events": events,
-        }
+        return JobEventsResponse(
+            job_id=job.id,
+            status=job.status,
+            count=len(events),
+            events=[JobEventResponse.model_validate(event) for event in events],
+        )
 
-    @app.post("/api/jobs/{job_id}/cancel", response_model=None)
+    @app.get("/api/jobs/{job_id}/runs", response_model=JobRunsResponse)
+    def api_job_runs(job_id: str) -> JobRunsResponse:
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        return JobRunsResponse(
+            job_id=job.id,
+            active_run_id=job.active_run_id,
+            runs=[_job_run_response(run) for run in store.list_runs(job_id)],
+        )
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobActionResponse)
     def api_cancel_job(job_id: str):
         job = store.get(job_id)
 
@@ -1012,12 +1074,12 @@ def register_web_routes(
             )
 
         if job.status in {"failed", "cancelled"}:
-            return {
-                "job_id": job.id,
-                "status": job.status,
-                "job": _job_public_payload(job),
-                "events_url": f"/api/jobs/{job.id}/events",
-            }
+            return JobActionResponse(
+                job_id=job.id,
+                status=job.status,
+                job=_job_summary_response(job),
+                events_url=f"/api/jobs/{job.id}/events",
+            )
 
         canceler = getattr(store, "cancel_job", None)
         if not callable(canceler):
@@ -1031,14 +1093,14 @@ def register_web_routes(
                 status_code=409,
             )
 
-        return {
-            "job_id": updated.id,
-            "status": updated.status,
-            "job": _job_public_payload(updated),
-            "events_url": f"/api/jobs/{updated.id}/events",
-        }
+        return JobActionResponse(
+            job_id=updated.id,
+            status=updated.status,
+            job=_job_summary_response(updated),
+            events_url=f"/api/jobs/{updated.id}/events",
+        )
 
-    @app.post("/api/jobs/{job_id}/retry", response_model=None)
+    @app.post("/api/jobs/{job_id}/retry", response_model=JobRetryResponse)
     def api_retry_job(job_id: str):
         source = store.get(job_id)
 
@@ -1061,24 +1123,30 @@ def register_web_routes(
         if not callable(retryer):
             return JSONResponse({"error": "job repository does not support retry"}, status_code=501)
 
-        new_job_id = uuid.uuid4().hex
-        new_job = retryer(job_id, new_job_id)
+        previous_run_id = source.active_run_id
+        retried_job = retryer(job_id)
 
-        if new_job is None:
+        if retried_job is None:
             return JSONResponse(
                 {"error": "job could not be retried", "status": source.status},
                 status_code=409,
             )
 
-        return {
-            "source_job_id": source.id,
-            "job_id": new_job.id,
-            "status": new_job.status,
-            "job_url": f"/jobs/{new_job.id}",
-            "status_url": f"/api/jobs/{new_job.id}",
-            "events_url": f"/api/jobs/{new_job.id}/events",
-            "job": _job_public_payload(new_job),
-        }
+        if retried_job.active_run_id is None:
+            raise HTTPException(status_code=500, detail="retry created no active run")
+
+        return JobRetryResponse(
+            job_id=retried_job.id,
+            previous_run_id=previous_run_id,
+            run_id=retried_job.active_run_id,
+            attempt_number=retried_job.attempt_number,
+            status=retried_job.status,
+            job_url=f"/jobs/{retried_job.id}",
+            status_url=f"/api/jobs/{retried_job.id}",
+            events_url=f"/api/jobs/{retried_job.id}/events",
+            runs_url=f"/api/jobs/{retried_job.id}/runs",
+            job=_job_summary_response(retried_job),
+        )
 
     @app.patch("/api/jobs/{job_id}", response_model=JobDetailResponse)
     async def api_update_job(job_id: str, request: Request):
@@ -1114,7 +1182,7 @@ def register_web_routes(
 
         return _job_detail_response(updated)
 
-    @app.delete("/api/jobs/{job_id}", response_model=None)
+    @app.delete("/api/jobs/{job_id}", response_model=JobDeletionResponse)
     def api_delete_job(job_id: str):
         job = store.get(job_id)
 
@@ -1124,9 +1192,15 @@ def register_web_routes(
         deleted = store.delete(job_id)
 
         if not deleted:
-            return JSONResponse({"error": "job could not be deleted"}, status_code=500)
+            return JSONResponse(
+                {"error": "active jobs must be cancelled before deletion", "status": job.status},
+                status_code=409,
+            )
 
-        return {"job_id": job_id, "status": "pending_deletion"}
+        return JobDeletionResponse(
+            job_id=job_id,
+            status="pending_deletion",
+        )
 
     @app.get("/api/jobs/{job_id}/result", response_model=None)
     def api_job_result(job_id: str):
@@ -1152,6 +1226,31 @@ def register_web_routes(
 
         return result
 
+    @app.get("/api/jobs/{job_id}/artifacts/{artifact_id}", response_model=None)
+    def api_artifact_download(job_id: str, artifact_id: str):
+        job = store.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "job not found"}, status_code=404)
+
+        artifact = store.get_artifact(job_id, artifact_id)
+        if artifact is None:
+            return JSONResponse({"error": "artifact not found"}, status_code=404)
+
+        try:
+            path = artifact_store.resolve(job_id, artifact.relative_path)
+        except ArtifactNotFoundError:
+            return JSONResponse({"error": "artifact file not found"}, status_code=404)
+        except ArtifactSecurityError:
+            return JSONResponse({"error": "artifact path is not allowed"}, status_code=403)
+        except ArtifactStoreError:
+            return JSONResponse({"error": "artifact could not be read"}, status_code=500)
+
+        return FileResponse(
+            path,
+            media_type=artifact.media_type,
+            filename=_safe_header_filename(path.name),
+        )
+
     @app.get("/api/jobs/{job_id}/download/{kind}", response_model=None)
     def api_download(job_id: str, kind: str):
         return download_file(job_id, kind)
@@ -1161,7 +1260,7 @@ def register_web_routes(
         return media_file(job_id)
 
     @app.post("/api/transcribe", response_model=None)
-    async def api_transcribe(file: UploadFile = File(...)):
+    async def api_transcribe(file: UploadFile = File(...)):  # noqa: B008
         filename = _safe_filename(file.filename or "upload.wav")
         job_id = uuid.uuid4().hex
         job_dir = upload_dir / job_id
@@ -1188,7 +1287,7 @@ def register_web_routes(
         return _accepted_payload(job)
 
     @app.post("/v1/audio/transcriptions", response_model=None)
-    async def openai_compatible(file: UploadFile = File(...)):
+    async def openai_compatible(file: UploadFile = File(...)):  # noqa: B008
         filename = _safe_filename(file.filename or "upload.wav")
         job_id = uuid.uuid4().hex
         job_dir = upload_dir / job_id
