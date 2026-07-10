@@ -19,6 +19,7 @@ from app.core.models import (
     TranscriptSegment,
 )
 from app.media.decoder import slice_audio_array
+from app.planning import ResolvedExecutionPlan
 from app.postprocess.quality_checker import (
     add_quality_flags,
     build_target_language_policy,
@@ -49,17 +50,46 @@ class MicroRescueController:
     GOVERNOR_MIN_RISK_SCORE = 20
     GOVERNOR_HIGH_NO_SPEECH_THRESHOLD = 0.45
 
-    def __init__(self, *, engine, config: AppConfig, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        *,
+        engine,
+        config: AppConfig,
+        logger: logging.Logger,
+        execution_plan: ResolvedExecutionPlan | None = None,
+    ) -> None:
         self.engine = engine
         self.config = config
         self.logger = logger
+        self.execution_plan = execution_plan
 
     def build_budget(self) -> MicroRescueBudget:
+        repair = self.execution_plan.repair if self.execution_plan is not None else None
         return MicroRescueBudget(
-            max_rescues_per_job=max(0, int(getattr(self.config, "realtime_max_micro_rescues_per_job", 2) or 0)),
-            max_total_audio_seconds=max(0.0, float(getattr(self.config, "realtime_max_micro_rescue_seconds_total", 8.0) or 0.0)),
-            max_segment_seconds=max(0.25, float(getattr(self.config, "realtime_max_micro_rescue_segment_seconds", 4.5) or 4.5)),
-            max_wall_seconds=max(0.0, float(getattr(self.config, "realtime_micro_rescue_max_wall_seconds", 15.0) or 0.0)),
+            max_rescues_per_job=max(
+                0,
+                repair.max_slice_repairs
+                if repair is not None
+                else int(getattr(self.config, "realtime_max_micro_rescues_per_job", 2) or 0),
+            ),
+            max_total_audio_seconds=max(
+                0.0,
+                repair.max_extra_decode_seconds
+                if repair is not None
+                else float(getattr(self.config, "realtime_max_micro_rescue_seconds_total", 8.0) or 0.0),
+            ),
+            max_segment_seconds=max(
+                0.25,
+                repair.micro_rescue_max_segment_seconds
+                if repair is not None
+                else float(getattr(self.config, "realtime_max_micro_rescue_segment_seconds", 4.5) or 4.5),
+            ),
+            max_wall_seconds=max(
+                0.0,
+                repair.max_repair_wall_seconds
+                if repair is not None
+                else float(getattr(self.config, "realtime_micro_rescue_max_wall_seconds", 15.0) or 0.0),
+            ),
         )
 
     def run(
@@ -76,7 +106,11 @@ class MicroRescueController:
         started = time.perf_counter()
         policy = build_target_language_policy(file_language, language_probability)
         active_budget = budget or self.build_budget()
-        enabled = bool(getattr(self.config, "realtime_micro_rescue", True))
+        enabled = (
+            self.execution_plan.repair.micro_rescue_enabled
+            if self.execution_plan is not None
+            else bool(getattr(self.config, "realtime_micro_rescue", True))
+        )
 
         report = MicroRescueReport(
             enabled=enabled and audio is not None and policy.enabled,
@@ -120,7 +154,9 @@ class MicroRescueController:
                 report.skipped += 1
                 report.skipped_due_to_budget += 1
                 report.items.append(decision.to_dict())
-                self._mark_remaining_skipped_due_to_budget(candidates[idx + 1 :], by_id, report, "micro_rescue_budget_exhausted")
+                self._mark_remaining_skipped_due_to_budget(
+                    candidates[idx + 1 :], by_id, report, "micro_rescue_budget_exhausted"
+                )
                 break
 
             if not active_budget.check_wall_time(0.0):
@@ -129,7 +165,9 @@ class MicroRescueController:
                 report.skipped += 1
                 report.skipped_due_to_budget += 1
                 report.items.append(decision.to_dict())
-                self._mark_remaining_skipped_due_to_budget(candidates[idx + 1 :], by_id, report, "micro_rescue_wall_time_budget_exhausted")
+                self._mark_remaining_skipped_due_to_budget(
+                    candidates[idx + 1 :], by_id, report, "micro_rescue_wall_time_budget_exhausted"
+                )
                 break
 
             attempt_started = time.perf_counter()
@@ -235,7 +273,9 @@ class MicroRescueController:
                 report.items.append(decision.to_dict())
 
         if not extreme:
-            self.logger.info("Micro-rescue skipped: RTF governor active and no extreme candidates were found.")
+            self.logger.info(
+                "Micro-rescue skipped: RTF governor active and no extreme candidates were found."
+            )
             return []
 
         extreme.sort(key=lambda item: (item.risk_score, -item.duration), reverse=True)
@@ -302,11 +342,19 @@ class MicroRescueController:
         candidate: MicroRescueCandidate,
         policy: TargetLanguagePolicy,
     ) -> MicroRescueDecision:
-        rescue_start = max(
-            0.0,
-            segment.start - float(getattr(self.config, "realtime_micro_rescue_padding_before_seconds", 0.25) or 0.25),
+        repair = self.execution_plan.repair if self.execution_plan is not None else None
+        padding_before = (
+            repair.micro_rescue_padding_before_seconds
+            if repair is not None
+            else float(getattr(self.config, "realtime_micro_rescue_padding_before_seconds", 0.25) or 0.25)
         )
-        rescue_end = segment.end + float(getattr(self.config, "realtime_micro_rescue_padding_after_seconds", 0.35) or 0.35)
+        padding_after = (
+            repair.micro_rescue_padding_after_seconds
+            if repair is not None
+            else float(getattr(self.config, "realtime_micro_rescue_padding_after_seconds", 0.35) or 0.35)
+        )
+        rescue_start = max(0.0, segment.start - padding_before)
+        rescue_end = segment.end + padding_after
         rescue_duration = max(0.25, rescue_end - rescue_start)
         inference_started = time.perf_counter()
 
@@ -333,9 +381,23 @@ class MicroRescueController:
                 drop_overlap_before=0.0,
                 decode_options=ASRDecodeOptions(
                     strategy_name="micro_rescue_language_locked",
-                    temperature=float(getattr(self.config, "realtime_micro_rescue_temperature", 0.0) or 0.0),
-                    beam_size=max(1, int(getattr(self.config, "realtime_micro_rescue_beam_size", 2) or 2)),
-                    best_of=max(1, int(getattr(self.config, "realtime_micro_rescue_best_of", 1) or 1)),
+                    temperature=(
+                        repair.micro_rescue_temperature
+                        if repair is not None
+                        else float(getattr(self.config, "realtime_micro_rescue_temperature", 0.0) or 0.0)
+                    ),
+                    beam_size=max(
+                        1,
+                        repair.micro_rescue_beam_size
+                        if repair is not None
+                        else int(getattr(self.config, "realtime_micro_rescue_beam_size", 2) or 2),
+                    ),
+                    best_of=max(
+                        1,
+                        repair.micro_rescue_best_of
+                        if repair is not None
+                        else int(getattr(self.config, "realtime_micro_rescue_best_of", 1) or 1),
+                    ),
                     patience=1.0,
                     condition_on_previous_text=False,
                     initial_prompt=None,
@@ -343,7 +405,9 @@ class MicroRescueController:
                     language=policy.file_language,
                 ),
             )
-            decision.inference_seconds = float(stats.get("inference_seconds", 0.0) or (time.perf_counter() - inference_started))
+            decision.inference_seconds = float(
+                stats.get("inference_seconds", 0.0) or (time.perf_counter() - inference_started)
+            )
             decision.rescue_language = rescue_language
             decision.rescue_language_probability = rescue_probability
 
@@ -384,7 +448,15 @@ class MicroRescueController:
             decision.rescue_avg_logprob = rescue_avg
             decision.rescue_no_speech_prob = rescue_no_speech
 
-            if self._accept_rescue(segment, rescue_text, rescue_avg, rescue_no_speech, rescue_language, policy, rescue_decision.score):
+            if self._accept_rescue(
+                segment,
+                rescue_text,
+                rescue_avg,
+                rescue_no_speech,
+                rescue_language,
+                policy,
+                rescue_decision.score,
+            ):
                 decision.status = "improved"
                 decision.reason = "language_locked_rescue_improved_quality"
             else:
@@ -415,40 +487,78 @@ class MicroRescueController:
         if policy.expected_scripts and rescue_script and rescue_script not in set(policy.expected_scripts):
             return False
 
-        if policy.file_language and rescue_language and rescue_language.lower() not in {policy.file_language.lower(), "auto"}:
+        if (
+            policy.file_language
+            and rescue_language
+            and rescue_language.lower() not in {policy.file_language.lower(), "auto"}
+        ):
             return False
 
         original_avg = original.avg_logprob
         original_no_speech = original.no_speech_prob
-        avg_better = rescue_avg_logprob is not None and (original_avg is None or rescue_avg_logprob >= original_avg + 0.05)
-        silence_better = rescue_no_speech_prob is not None and (original_no_speech is None or rescue_no_speech_prob <= original_no_speech - 0.03)
+        avg_better = rescue_avg_logprob is not None and (
+            original_avg is None or rescue_avg_logprob >= original_avg + 0.05
+        )
+        silence_better = rescue_no_speech_prob is not None and (
+            original_no_speech is None or rescue_no_speech_prob <= original_no_speech - 0.03
+        )
 
         original_risk = segment_risk_score(original)
         score_improvement = rescue_score - max(0, 100 - original_risk)
-        min_score_improvement = max(0, int(getattr(self.config, "realtime_micro_rescue_min_score_improvement", 8) or 8))
+        min_score_improvement = max(
+            0,
+            self.execution_plan.repair.micro_rescue_min_score_improvement
+            if self.execution_plan is not None
+            else int(getattr(self.config, "realtime_micro_rescue_min_score_improvement", 8) or 8),
+        )
 
-        return avg_better and silence_better and (score_improvement >= min_score_improvement or original_risk >= 9)
+        return (
+            avg_better
+            and silence_better
+            and (score_improvement >= min_score_improvement or original_risk >= 9)
+        )
 
     @staticmethod
-    def _is_probable_silence_hallucination(segment: TranscriptSegment, candidate: MicroRescueCandidate) -> bool:
+    def _is_probable_silence_hallucination(
+        segment: TranscriptSegment, candidate: MicroRescueCandidate
+    ) -> bool:
         flags = set(segment.quality_flags)
         if "silence_drop_candidate" in flags or "possible_no_speech_hallucination" in flags:
             return True
-        if segment.no_speech_prob is not None and segment.no_speech_prob >= 0.62 and segment.avg_logprob is not None and segment.avg_logprob < -0.9:
+        if (
+            segment.no_speech_prob is not None
+            and segment.no_speech_prob >= 0.62
+            and segment.avg_logprob is not None
+            and segment.avg_logprob < -0.9
+        ):
             return True
         return candidate.risk_score >= 14 and (segment.no_speech_prob or 0.0) >= 0.55
 
     @staticmethod
-    def _replace_text_preserving_time(segment: TranscriptSegment, decision: MicroRescueDecision) -> TranscriptSegment:
+    def _replace_text_preserving_time(
+        segment: TranscriptSegment, decision: MicroRescueDecision
+    ) -> TranscriptSegment:
         replacement = replace(
             segment,
             text=decision.rescue_text or segment.text,
-            avg_logprob=decision.rescue_avg_logprob if decision.rescue_avg_logprob is not None else segment.avg_logprob,
-            no_speech_prob=decision.rescue_no_speech_prob if decision.rescue_no_speech_prob is not None else segment.no_speech_prob,
+            avg_logprob=decision.rescue_avg_logprob
+            if decision.rescue_avg_logprob is not None
+            else segment.avg_logprob,
+            no_speech_prob=decision.rescue_no_speech_prob
+            if decision.rescue_no_speech_prob is not None
+            else segment.no_speech_prob,
             words=[],
         )
         replacement.quality_flags = sorted(
-            (set(segment.quality_flags) - {"language_drift_risk", "orchestrator_review", "micro_rescue_candidate", "micro_rescue_rejected"})
+            (
+                set(segment.quality_flags)
+                - {
+                    "language_drift_risk",
+                    "orchestrator_review",
+                    "micro_rescue_candidate",
+                    "micro_rescue_rejected",
+                }
+            )
             | {"micro_rescue_improved"}
         )
         return replacement

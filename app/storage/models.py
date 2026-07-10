@@ -113,6 +113,11 @@ class JobRunRow(Base):
     progress_message: Mapped[str] = mapped_column(Text, default="Queued", nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plan_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    planner_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    plan_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    input_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_plan_artifact_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
 
     job: Mapped[JobRow] = relationship(back_populates="runs")
     artifacts: Mapped[list[ArtifactRow]] = relationship(

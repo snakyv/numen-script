@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 
 def now_utc_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -16,24 +16,45 @@ def read_json(path: Path) -> dict[str, Any]:
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = path.with_suffix(f"{path.suffix}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 class ManifestStore:
-    VERSION = 3
+    VERSION = 5
 
     def __init__(self, manifest_path: Path) -> None:
         self.manifest_path = manifest_path
 
-    def create(self, *, input_file: Path, total_duration: float, runtime: dict, chunks: list[dict]) -> dict[str, Any]:
+    def create(
+        self,
+        *,
+        input_file: Path,
+        total_duration: float,
+        runtime: dict[str, Any],
+        chunks: list[dict[str, Any]],
+        execution_plan: dict[str, Any],
+        prepared_audio_fingerprint: str,
+        model_identity: str,
+        execution_id: str | None,
+    ) -> dict[str, Any]:
         created = now_utc_iso()
         payload = {
             "version": self.VERSION,
             "status": "running",
             "created_at_utc": created,
             "updated_at_utc": created,
+            "execution_id": execution_id,
             "input_file": str(input_file),
             "input_name": input_file.name,
+            "input_fingerprint": execution_plan["input_fingerprint"],
+            "prepared_audio_fingerprint": prepared_audio_fingerprint,
+            "model_identity": model_identity,
+            "plan_version": execution_plan["plan_version"],
+            "planner_version": execution_plan["planner_version"],
+            "plan_hash": execution_plan["plan_hash"],
+            "execution_plan": execution_plan,
             "total_duration": total_duration,
             "runtime": runtime,
             "chunks": chunks,
@@ -51,7 +72,6 @@ class ManifestStore:
     def save(self, manifest: dict[str, Any]) -> None:
         manifest["updated_at_utc"] = now_utc_iso()
         write_json(self.manifest_path, manifest)
-
 
     @property
     def benchmark_report_path(self) -> Path:

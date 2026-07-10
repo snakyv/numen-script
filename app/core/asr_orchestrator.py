@@ -4,8 +4,8 @@ import logging
 import re
 import time
 from collections import deque
-from pathlib import Path
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from app.core.config import AppConfig
 from app.core.language_policy import SlidingLanguageWindow
@@ -23,6 +23,7 @@ from app.core.models import (
     RuntimeSpeedState,
     TranscriptSegment,
 )
+from app.planning import ResolvedExecutionPlan
 from app.postprocess.quality_checker import evaluate_chunk_quality, segment_risk_score
 from app.postprocess.text_normalizer import normalize_text
 
@@ -52,6 +53,7 @@ class ASROrchestrator:
         logger: logging.Logger,
         base_initial_prompt: str | None = None,
         event_callback: Callable[[str, str], None] | None = None,
+        execution_plan: ResolvedExecutionPlan | None = None,
         max_context_chars: int = 900,
         max_context_segments: int = 8,
     ) -> None:
@@ -61,25 +63,70 @@ class ASROrchestrator:
         self.logger = logger
         self.base_initial_prompt = normalize_text(base_initial_prompt or "") or None
         self.event_callback = event_callback
+        self.execution_plan = execution_plan
         self.max_context_chars = max_context_chars
         self.clean_context: deque[str] = deque(maxlen=max_context_segments)
         self.previous_clean_language: str | None = None
+        decoding = execution_plan.decoding if execution_plan is not None else None
+        repair = execution_plan.repair if execution_plan is not None else None
         self.language_window = SlidingLanguageWindow(
-            enabled=bool(getattr(config, "dynamic_language_policy", True)),
-            max_size=max(1, int(getattr(config, "language_window_size", 5) or 5)),
-            min_probability=float(getattr(config, "language_window_min_probability", 0.72) or 0.72),
+            enabled=(
+                decoding.dynamic_language_policy
+                if decoding is not None
+                else bool(getattr(config, "dynamic_language_policy", True))
+            ),
+            max_size=max(
+                1,
+                decoding.language_window_size
+                if decoding is not None
+                else int(getattr(config, "language_window_size", 5) or 5),
+            ),
+            min_probability=(
+                decoding.language_window_min_probability
+                if decoding is not None
+                else float(getattr(config, "language_window_min_probability", 0.72) or 0.72)
+            ),
         )
 
         self.cascade_enabled = self._is_realtime_cascade_enabled()
-        self.throttle_after_chunks = max(1, int(getattr(config, "realtime_throttle_after_chunks", 2) or 2))
-        self.governor_multiplier = max(0.1, float(getattr(config, "realtime_rtf_governor_multiplier", 1.75) or 1.75))
+        self.throttle_after_chunks = max(
+            1,
+            repair.throttle_after_chunks
+            if repair is not None
+            else int(getattr(config, "realtime_throttle_after_chunks", 2) or 2),
+        )
+        self.governor_multiplier = max(
+            0.1,
+            repair.rtf_governor_multiplier
+            if repair is not None
+            else float(getattr(config, "realtime_rtf_governor_multiplier", 1.75) or 1.75),
+        )
         self.speed_state = RuntimeSpeedState(
-            target_rtf=max(0.05, float(getattr(config, "realtime_target_rtf", 0.85) or 0.85))
+            target_rtf=max(
+                0.05,
+                repair.target_rtf
+                if repair is not None
+                else float(getattr(config, "realtime_target_rtf", 0.85) or 0.85),
+            )
         )
         self.retry_budget = RetryBudget(
-            max_chunk_retries=max(0, int(getattr(config, "realtime_max_orchestrator_retries_per_chunk", 1) or 0)),
-            max_job_retries=max(0, int(getattr(config, "realtime_max_orchestrator_retries_per_job", 2) or 0)),
-            retry_only_danger=bool(getattr(config, "realtime_retry_only_danger", True)),
+            max_chunk_retries=max(
+                0,
+                repair.max_chunk_retries_per_chunk
+                if repair is not None
+                else int(getattr(config, "realtime_max_orchestrator_retries_per_chunk", 1) or 0),
+            ),
+            max_job_retries=max(
+                0,
+                repair.max_chunk_retries_per_job
+                if repair is not None
+                else int(getattr(config, "realtime_max_orchestrator_retries_per_job", 2) or 0),
+            ),
+            retry_only_danger=(
+                repair.retry_only_danger
+                if repair is not None
+                else bool(getattr(config, "realtime_retry_only_danger", True))
+            ),
         )
         if not self.cascade_enabled:
             # Non-realtime profiles keep the previous quality-oriented behavior.
@@ -88,7 +135,6 @@ class ASROrchestrator:
                 max_job_retries=999,
                 retry_only_danger=False,
             )
-
 
     def current_language_policy(self) -> dict[str, Any]:
         """Return the current dynamic language-policy snapshot for downstream stages."""
@@ -171,7 +217,9 @@ class ASROrchestrator:
                     )
                     best_attempt = min(attempts, key=self._attempt_rank)
                 else:
-                    primary_attempt.decision.retry_blocked_reason = self._retry_block_reason(primary_attempt.decision)
+                    primary_attempt.decision.retry_blocked_reason = self._retry_block_reason(
+                        primary_attempt.decision
+                    )
                     final_attempt = primary_attempt
             case _:
                 final_attempt = primary_attempt
@@ -185,7 +233,10 @@ class ASROrchestrator:
         self._apply_final_flags(final_segments, final_decision, len(attempts))
 
         if dropped_as_silence:
-            self._emit("silence_drop", f"Dropped probable silence hallucination in chunk {chunk_index + 1}/{total_chunks}.")
+            self._emit(
+                "silence_drop",
+                f"Dropped probable silence hallucination in chunk {chunk_index + 1}/{total_chunks}.",
+            )
         elif final_decision.is_clean:
             self._accept_clean_context(final_segments, final_attempt.detected_language)
         else:
@@ -296,7 +347,11 @@ class ASROrchestrator:
             attempts.append(attempt)
             if self._attempt_rank(attempt) < self._attempt_rank(final_attempt):
                 final_attempt = attempt
-            if str(attempt.decision.status) in {QualityDecisionStatus.PASS.value, QualityDecisionStatus.REVIEW_ONLY.value, QualityDecisionStatus.SILENCE_DROP.value}:
+            if str(attempt.decision.status) in {
+                QualityDecisionStatus.PASS.value,
+                QualityDecisionStatus.REVIEW_ONLY.value,
+                QualityDecisionStatus.SILENCE_DROP.value,
+            }:
                 break
         return final_attempt
 
@@ -356,8 +411,18 @@ class ASROrchestrator:
             return ASRDecodeOptions(
                 strategy_name="primary_realtime_fast",
                 temperature=0.0,
-                beam_size=max(1, int(getattr(self.config, "realtime_primary_beam_size", 1) or 1)),
-                best_of=max(1, int(getattr(self.config, "realtime_primary_best_of", 1) or 1)),
+                beam_size=max(
+                    1,
+                    self.execution_plan.repair.primary_beam_size
+                    if self.execution_plan is not None
+                    else int(getattr(self.config, "realtime_primary_beam_size", 1) or 1),
+                ),
+                best_of=max(
+                    1,
+                    self.execution_plan.repair.primary_best_of
+                    if self.execution_plan is not None
+                    else int(getattr(self.config, "realtime_primary_best_of", 1) or 1),
+                ),
                 patience=1.0,
                 condition_on_previous_text=False,
                 initial_prompt=self._build_prompt(include_context=False),
@@ -376,7 +441,16 @@ class ASROrchestrator:
 
     def _build_escalation_strategies(self, decision: QualityDecision) -> list[ASRDecodeOptions]:
         retry_beam = self._quality_retry_beam()
-        retry_best_of = max(1, int(getattr(self.config, "realtime_escalation_best_of", 1) or 1)) if self.cascade_enabled else max(1, retry_beam)
+        retry_best_of = (
+            max(
+                1,
+                self.execution_plan.repair.escalation_best_of
+                if self.execution_plan is not None
+                else int(getattr(self.config, "realtime_escalation_best_of", 1) or 1),
+            )
+            if self.cascade_enabled
+            else max(1, retry_beam)
+        )
         strategies = [
             ASRDecodeOptions(
                 strategy_name="quality_escalation_precise",
@@ -426,16 +500,33 @@ class ASROrchestrator:
 
     def _quality_retry_beam(self) -> int:
         if self.cascade_enabled:
-            return max(1, int(getattr(self.config, "realtime_escalation_beam_size", 4) or 4))
-        configured = self.config.confidence_retry_beam_size
+            return max(
+                1,
+                self.execution_plan.repair.escalation_beam_size
+                if self.execution_plan is not None
+                else int(getattr(self.config, "realtime_escalation_beam_size", 4) or 4),
+            )
+        configured = (
+            self.execution_plan.repair.confidence_retry_beam_size
+            if self.execution_plan is not None
+            else self.config.confidence_retry_beam_size
+        )
         if configured is not None:
             return max(1, int(configured))
         return max(1, int(self.runtime.beam_size) + 1)
 
     def _is_realtime_cascade_enabled(self) -> bool:
-        return bool(getattr(self.config, "realtime_quality_cascade", True)) and (
-            self.runtime.profile_name == "realtime_quality" or self.config.profile == "realtime_quality"
+        enabled = (
+            self.execution_plan.repair.quality_cascade_enabled
+            if self.execution_plan is not None
+            else bool(getattr(self.config, "realtime_quality_cascade", True))
         )
+        selected_profile = (
+            self.execution_plan.model.selected_profile
+            if self.execution_plan is not None
+            else self.runtime.profile_name
+        )
+        return enabled and selected_profile == "realtime_quality"
 
     @staticmethod
     def _is_danger_decision(decision: QualityDecision) -> bool:
@@ -449,7 +540,9 @@ class ASROrchestrator:
 
     def _update_speed_state(self, chunk_duration: float, wall_seconds: float) -> None:
         processed_chunks = int(getattr(self, "_processed_chunks", 0)) + 1
-        processed_audio = float(getattr(self, "_processed_audio_seconds", 0.0)) + max(0.05, float(chunk_duration))
+        processed_audio = float(getattr(self, "_processed_audio_seconds", 0.0)) + max(
+            0.05, float(chunk_duration)
+        )
         elapsed = float(getattr(self, "_decode_wall_seconds", 0.0)) + max(0.0, float(wall_seconds))
         self._processed_chunks = processed_chunks
         self._processed_audio_seconds = processed_audio
@@ -468,7 +561,9 @@ class ASROrchestrator:
                     f"Realtime RTF governor activated: {self.speed_state.activation_reason}; retry escalation disabled.",
                 )
         else:
-            self.speed_state.update(processed_audio_seconds=processed_audio, elapsed_seconds=elapsed, multiplier=999999.0)
+            self.speed_state.update(
+                processed_audio_seconds=processed_audio, elapsed_seconds=elapsed, multiplier=999999.0
+            )
 
     def _build_prompt(self, *, include_context: bool) -> str | None:
         parts: list[str] = []
@@ -501,7 +596,9 @@ class ASROrchestrator:
         return (status_penalty, -attempt.decision.score, segment_risk, attempt.attempt_index)
 
     @staticmethod
-    def _apply_gate_flags(segments: list[TranscriptSegment], decision: QualityDecision, strategy_name: str) -> None:
+    def _apply_gate_flags(
+        segments: list[TranscriptSegment], decision: QualityDecision, strategy_name: str
+    ) -> None:
         gate_flags = set(decision.flags)
         if strategy_name not in {"primary_contextual", "primary_realtime_fast"}:
             gate_flags.add("orchestrator_retry_used")
@@ -520,7 +617,9 @@ class ASROrchestrator:
             segment.quality_flags = sorted(set(segment.quality_flags + list(gate_flags)))
 
     @staticmethod
-    def _apply_final_flags(segments: list[TranscriptSegment], decision: QualityDecision, attempt_count: int) -> None:
+    def _apply_final_flags(
+        segments: list[TranscriptSegment], decision: QualityDecision, attempt_count: int
+    ) -> None:
         if not segments:
             return
         final_flags: set[str] = set()
@@ -575,4 +674,6 @@ class ASROrchestrator:
         try:
             self.event_callback(stage, message)
         except Exception:
-            self.logger.debug("ASR orchestrator event callback failed: %s | %s", stage, message, exc_info=True)
+            self.logger.debug(
+                "ASR orchestrator event callback failed: %s | %s", stage, message, exc_info=True
+            )

@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from app.planning.facts import AudioFacts, HardwareFacts
+from app.planning.hashing import hash_mapping
+from app.planning.intent import TranscriptionIntent
+from app.planning.plans import (
+    DecodingPlan,
+    EnrichmentPlan,
+    ModelPlan,
+    PersistencePlan,
+    PreparationPlan,
+    RepairPlan,
+    ResolvedExecutionPlan,
+    SegmentationPlan,
+)
+
+
+class ExecutionPlanIntegrityError(ValueError):
+    """Raised when serialized plan content does not match its stored hash."""
+
+
+def execution_plan_to_dict(plan: ResolvedExecutionPlan) -> dict[str, Any]:
+    return plan.to_dict()
+
+
+def execution_plan_from_dict(
+    payload: Mapping[str, Any], *, verify_hash: bool = True
+) -> ResolvedExecutionPlan:
+    hardware_payload = dict(payload["hardware_facts"])
+    hardware_payload["supported_compute_types"] = tuple(
+        (str(item[0]), tuple(str(value) for value in item[1]))
+        for item in hardware_payload.get("supported_compute_types", ())
+    )
+    hardware_payload["available_models"] = tuple(hardware_payload.get("available_models", ()))
+
+    audio_payload = dict(payload["audio_facts"])
+    audio_payload["probe_warnings"] = tuple(audio_payload.get("probe_warnings", ()))
+
+    persistence_payload = dict(payload["persistence"])
+    persistence_payload["export_formats"] = tuple(persistence_payload.get("export_formats", ()))
+
+    plan = ResolvedExecutionPlan(
+        plan_version=str(payload["plan_version"]),
+        planner_version=str(payload["planner_version"]),
+        input_fingerprint=str(payload["input_fingerprint"]),
+        audio_facts=AudioFacts(**audio_payload),
+        hardware_facts=HardwareFacts(**hardware_payload),
+        intent=TranscriptionIntent(**dict(payload["intent"])),
+        model=ModelPlan(**dict(payload["model"])),
+        preparation=PreparationPlan(**dict(payload["preparation"])),
+        segmentation=SegmentationPlan(**dict(payload["segmentation"])),
+        decoding=DecodingPlan(**dict(payload["decoding"])),
+        repair=RepairPlan(**dict(payload["repair"])),
+        enrichment=EnrichmentPlan(**dict(payload["enrichment"])),
+        persistence=PersistencePlan(**persistence_payload),
+        decision_reasons=tuple(str(item) for item in payload.get("decision_reasons", ())),
+        warnings=tuple(str(item) for item in payload.get("warnings", ())),
+        plan_hash=str(payload.get("plan_hash", "")),
+    )
+    if verify_hash:
+        expected = hash_mapping(plan.with_hash("").without_hash())
+        if not plan.plan_hash or plan.plan_hash != expected:
+            raise ExecutionPlanIntegrityError(
+                f"Execution plan hash mismatch: stored={plan.plan_hash or '<missing>'}, expected={expected}"
+            )
+    return plan

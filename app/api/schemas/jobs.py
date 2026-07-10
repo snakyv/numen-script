@@ -29,6 +29,11 @@ class JobRunResponse(StrictResponseModel):
     progress_message: str
     error_code: str | None = None
     error_message: str | None = None
+    plan_version: str | None = None
+    planner_version: str | None = None
+    plan_hash: str | None = None
+    input_fingerprint: str | None = None
+    execution_plan_artifact_id: str | None = None
 
 
 class ArtifactSummaryResponse(StrictResponseModel):

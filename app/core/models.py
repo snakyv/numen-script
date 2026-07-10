@@ -403,9 +403,7 @@ class RetryBudget:
             return False
         if governor_active:
             return False
-        if self.retry_only_danger and not danger:
-            return False
-        return True
+        return not (self.retry_only_danger and not danger)
 
     def consume(self, count: int = 1) -> None:
         self.used_job_retries = min(self.max_job_retries, self.used_job_retries + max(0, int(count)))
@@ -758,6 +756,7 @@ class HardwareResources:
     cuda_available: bool
     cuda_device_count: int
     cpu_count: int
+    available_ram_bytes: int | None = None
     supported_compute_types: dict[str, list[str]] = field(default_factory=dict)
     cuda_name: str | None = None
     cuda_vram_total_mb: int | None = None

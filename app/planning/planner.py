@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from app.core.config import AppConfig, TranscriptionStrategy
+from app.core.models import AudioQualityReport, HardwareResources, RuntimeSettings
+from app.core.profile_selector import AdaptiveProfileSelector
+from app.core.runtime import resolve_runtime_settings
+from app.planning.facts import AudioFacts, HardwareFacts
+from app.planning.hashing import fingerprint_file, hash_mapping
+from app.planning.intent import TranscriptionIntent
+from app.planning.plans import (
+    PLAN_VERSION,
+    PLANNER_VERSION,
+    DecodingPlan,
+    EnrichmentPlan,
+    ModelPlan,
+    PersistencePlan,
+    PreparationPlan,
+    RepairPlan,
+    ResolvedExecutionPlan,
+    SegmentationPlan,
+)
+from app.planning.validation import validate_execution_plan
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningResult:
+    plan: ResolvedExecutionPlan
+    effective_config: AppConfig
+    runtime: RuntimeSettings
+    adaptive_strategy: TranscriptionStrategy | None
+    hardware_resources: HardwareResources
+
+
+class ExecutionPlanner:
+    """Resolve all pre-execution decisions into one immutable plan.
+
+    The planner intentionally reuses the current AdaptiveProfileSelector and
+    runtime resolver. This preserves Stage 2 behavior while creating a single,
+    serializable source of truth for later VAD and repair-policy cleanup.
+    """
+
+    def __init__(self, selector: AdaptiveProfileSelector | None = None) -> None:
+        self.selector = selector or AdaptiveProfileSelector()
+
+    def resolve(
+        self,
+        *,
+        input_path: Path,
+        config: AppConfig,
+        audio_quality: AudioQualityReport,
+        hardware_resources: HardwareResources,
+        initial_prompt: str | None,
+    ) -> PlanningResult:
+        requested_profile = config.profile
+        strategy: TranscriptionStrategy | None = None
+        effective_config = config
+        reasons: tuple[str, ...]
+
+        if config.profile == "auto":
+            strategy = self.selector.select(
+                config=config,
+                audio_quality=audio_quality,
+                hardware=hardware_resources,
+            )
+            effective_config = strategy.apply_to(config)
+            reasons = strategy.reasons
+        else:
+            reasons = (f"Explicit profile '{config.profile}' selected by the caller.",)
+
+        runtime = resolve_runtime_settings(
+            effective_config,
+            resources=hardware_resources,
+        )
+        runtime = replace(runtime, initial_prompt=initial_prompt)
+        audio_facts = AudioFacts.from_quality_report(input_path, audio_quality)
+        hardware_facts = HardwareFacts.from_resources(hardware_resources)
+        intent = TranscriptionIntent.from_config(config)
+
+        external_vad_enabled = bool(runtime.vad_filter)
+        internal_vad_enabled = bool(runtime.vad_filter)
+        owner = (
+            "compatibility_dual_vad"
+            if external_vad_enabled and internal_vad_enabled
+            else "external_vad"
+            if external_vad_enabled
+            else "internal_asr_vad"
+            if internal_vad_enabled
+            else "fixed_time"
+        )
+
+        candidate = ResolvedExecutionPlan(
+            plan_version=PLAN_VERSION,
+            planner_version=PLANNER_VERSION,
+            input_fingerprint=fingerprint_file(input_path),
+            audio_facts=audio_facts,
+            hardware_facts=hardware_facts,
+            intent=intent,
+            model=ModelPlan(
+                requested_profile=requested_profile,
+                selected_profile=runtime.profile_name,
+                model_name=runtime.model_size,
+                device=runtime.device,
+                compute_type=runtime.compute_type,
+                engine=runtime.engine,
+                batch_size=runtime.batch_size,
+                cpu_threads=effective_config.cpu_threads,
+                num_workers=effective_config.num_workers,
+            ),
+            preparation=PreparationPlan(
+                decode_required=True,
+                smart_audio_prep=effective_config.smart_audio_prep,
+                normalize_audio=effective_config.normalize_audio,
+                noise_reduction=effective_config.audio_enhance,
+                neural_noise_reduction=effective_config.neural_audio_enhance,
+                remove_silence=effective_config.remove_silence,
+                target_sample_rate=effective_config.sample_rate,
+                target_channels=1,
+                forensics_backend=effective_config.audio_forensics_backend,
+                create_browser_preview=effective_config.create_browser_preview,
+            ),
+            segmentation=SegmentationPlan(
+                owner=owner,
+                external_vad_enabled=external_vad_enabled,
+                internal_asr_vad_enabled=internal_vad_enabled,
+                target_chunk_seconds=runtime.chunk_length_seconds,
+                max_chunk_seconds=runtime.vad_max_speech_duration_s,
+                overlap_seconds=runtime.chunk_overlap_seconds,
+                speech_padding_seconds=runtime.vad_speech_pad_ms / 1000.0,
+                vad_threshold=runtime.vad_threshold,
+                min_speech_duration_ms=runtime.vad_min_speech_duration_ms,
+                min_silence_duration_ms=runtime.vad_min_silence_duration_ms,
+                compact_chunking_enabled=effective_config.realtime_compact_chunking,
+                compact_merge_gap_seconds=effective_config.realtime_compact_merge_gap_seconds,
+                compact_max_chunk_seconds=effective_config.realtime_compact_max_chunk_seconds,
+                compact_min_chunk_seconds=effective_config.realtime_compact_min_chunk_seconds,
+                in_memory_chunks_enabled=effective_config.realtime_in_memory_chunks,
+            ),
+            decoding=DecodingPlan(
+                language=runtime.language,
+                beam_size=runtime.beam_size,
+                best_of=runtime.best_of,
+                patience=runtime.patience,
+                temperature=runtime.temperature,
+                condition_on_previous_text=runtime.condition_on_previous_text,
+                word_timestamps=runtime.word_timestamps,
+                initial_prompt_policy="vocabulary_and_user_prompt" if initial_prompt else "none",
+                initial_prompt=initial_prompt,
+                dynamic_language_policy=effective_config.dynamic_language_policy,
+                language_window_size=effective_config.language_window_size,
+                language_window_min_probability=effective_config.language_window_min_probability,
+            ),
+            repair=RepairPlan(
+                confidence_retry_enabled=effective_config.confidence_retry,
+                confidence_retry_max_segments=effective_config.confidence_retry_max_segments,
+                confidence_retry_padding_seconds=effective_config.confidence_retry_padding_seconds,
+                confidence_retry_min_improvement=effective_config.confidence_retry_min_improvement,
+                confidence_retry_beam_size=effective_config.confidence_retry_beam_size,
+                realtime_confidence_retry_budget=effective_config.realtime_confidence_retry_budget,
+                quality_cascade_enabled=effective_config.realtime_quality_cascade,
+                target_rtf=effective_config.realtime_target_rtf,
+                throttle_after_chunks=effective_config.realtime_throttle_after_chunks,
+                rtf_governor_multiplier=effective_config.realtime_rtf_governor_multiplier,
+                primary_beam_size=effective_config.realtime_primary_beam_size,
+                primary_best_of=effective_config.realtime_primary_best_of,
+                escalation_beam_size=effective_config.realtime_escalation_beam_size,
+                escalation_best_of=effective_config.realtime_escalation_best_of,
+                max_chunk_retries_per_chunk=effective_config.realtime_max_orchestrator_retries_per_chunk,
+                max_chunk_retries_per_job=effective_config.realtime_max_orchestrator_retries_per_job,
+                retry_only_danger=effective_config.realtime_retry_only_danger,
+                micro_rescue_enabled=effective_config.realtime_micro_rescue,
+                max_slice_repairs=effective_config.realtime_max_micro_rescues_per_job,
+                max_extra_decode_seconds=effective_config.realtime_max_micro_rescue_seconds_total,
+                micro_rescue_max_segment_seconds=effective_config.realtime_max_micro_rescue_segment_seconds,
+                max_repair_wall_seconds=effective_config.realtime_micro_rescue_max_wall_seconds,
+                micro_rescue_padding_before_seconds=effective_config.realtime_micro_rescue_padding_before_seconds,
+                micro_rescue_padding_after_seconds=effective_config.realtime_micro_rescue_padding_after_seconds,
+                micro_rescue_beam_size=effective_config.realtime_micro_rescue_beam_size,
+                micro_rescue_best_of=effective_config.realtime_micro_rescue_best_of,
+                micro_rescue_temperature=effective_config.realtime_micro_rescue_temperature,
+                micro_rescue_min_score_improvement=effective_config.realtime_micro_rescue_min_score_improvement,
+            ),
+            enrichment=EnrichmentPlan(
+                whisperx_alignment=effective_config.align_words,
+                diarization=effective_config.diarize,
+                speaker_assignment=effective_config.diarize,
+                min_speakers=effective_config.min_speakers,
+                max_speakers=effective_config.max_speakers,
+                summary=effective_config.summary,
+                chapters=effective_config.chapters,
+                action_items=effective_config.action_items,
+                keywords=effective_config.keywords,
+            ),
+            persistence=PersistencePlan(
+                resume_enabled=effective_config.resume,
+                checkpoint_interval_chunks=1,
+                export_formats=_export_formats(effective_config),
+                save_plan_artifact=True,
+                save_metrics=True,
+            ),
+            decision_reasons=tuple(reasons),
+            warnings=(),
+        )
+        validation = validate_execution_plan(candidate)
+        candidate = replace(candidate, warnings=validation.warnings)
+        plan_hash = hash_mapping(candidate.with_hash("").without_hash())
+        plan = candidate.with_hash(plan_hash)
+        # Validate the final form as a defensive invariant after hash assignment.
+        validate_execution_plan(plan)
+        return PlanningResult(
+            plan=plan,
+            effective_config=effective_config,
+            runtime=runtime,
+            adaptive_strategy=strategy,
+            hardware_resources=hardware_resources,
+        )
+
+
+def _export_formats(config: AppConfig) -> tuple[str, ...]:
+    mapping = (
+        ("txt", config.export_txt),
+        ("txt_timestamps", config.export_txt_timestamps),
+        ("srt", config.export_srt),
+        ("vtt", config.export_vtt),
+        ("ass", config.export_ass),
+        ("csv", config.export_csv),
+        ("json", config.export_json),
+        ("markdown", config.export_markdown),
+        ("html", config.export_html),
+        ("lrc", config.export_lrc),
+        ("docx", config.export_docx),
+    )
+    return tuple(name for name, enabled in mapping if enabled)

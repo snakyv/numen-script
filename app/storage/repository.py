@@ -108,6 +108,11 @@ class JobRun:
     progress_message: str
     error_code: str | None
     error_message: str | None
+    plan_version: str | None = None
+    planner_version: str | None = None
+    plan_hash: str | None = None
+    input_fingerprint: str | None = None
+    execution_plan_artifact_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -300,6 +305,20 @@ class JobRepository(ABC):
         *,
         record: ArtifactRecord,
         run_id: str | None = None,
+    ) -> StoredArtifact: ...
+
+    @abstractmethod
+    def attach_execution_plan(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        record: ArtifactRecord,
+        plan_version: str,
+        planner_version: str,
+        plan_hash: str,
+        input_fingerprint: str,
     ) -> StoredArtifact: ...
 
     @abstractmethod
@@ -1079,6 +1098,44 @@ class SQLiteJobRepository(JobRepository):
             session.flush()
             return self._artifact_from_row(artifact)
 
+    def attach_execution_plan(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        record: ArtifactRecord,
+        plan_version: str,
+        planner_version: str,
+        plan_hash: str,
+        input_fingerprint: str,
+    ) -> StoredArtifact:
+        """Persist and bind one immutable execution plan to an owned run."""
+
+        with self.session_factory.begin() as session:
+            row, run = self._owned_active_run(session, job_id, run_id, worker_id)
+            if normalize_job_status(run.status) != JobStatus.RUNNING:
+                raise RuntimeError("Execution plans can only be attached to a running owned run")
+            if run.plan_hash is not None and run.plan_hash != plan_hash:
+                raise RuntimeError("A different execution plan is already attached to this run")
+
+            artifact = self._upsert_artifact_row(session, job_id, run_id, record)
+            run.plan_version = str(plan_version)[:32]
+            run.planner_version = str(planner_version)[:64]
+            run.plan_hash = str(plan_hash)[:64]
+            run.input_fingerprint = str(input_fingerprint)[:64]
+            run.execution_plan_artifact_id = artifact.id
+            row.updated_at = utc_datetime()
+            self._add_event_row(
+                session,
+                row,
+                "execution_plan",
+                f"Execution plan resolved: {run.plan_hash}",
+                run_id=run_id,
+            )
+            session.flush()
+            return self._artifact_from_row(artifact)
+
     def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
         now = utc_datetime()
         cutoff = now - timedelta(seconds=max(0, int(older_than_seconds)))
@@ -1377,6 +1434,11 @@ class SQLiteJobRepository(JobRepository):
             progress_message=row.progress_message,
             error_code=row.error_code,
             error_message=row.error_message,
+            plan_version=row.plan_version,
+            planner_version=row.planner_version,
+            plan_hash=row.plan_hash,
+            input_fingerprint=row.input_fingerprint,
+            execution_plan_artifact_id=row.execution_plan_artifact_id,
         )
 
     @staticmethod
@@ -1984,6 +2046,37 @@ class InMemoryJobRepository(JobRepository):
                 job.files["json"] = record.relative_path
             else:
                 job.files[record.kind] = record.relative_path
+        return artifact
+
+    def attach_execution_plan(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        record: ArtifactRecord,
+        plan_version: str,
+        planner_version: str,
+        plan_hash: str,
+        input_fingerprint: str,
+    ) -> StoredArtifact:
+        job, run = self._owned_run(job_id, run_id, worker_id)
+        if normalize_job_status(run.status) != JobStatus.RUNNING:
+            raise RuntimeError("Execution plans can only be attached to a running owned run")
+        if run.plan_hash is not None and run.plan_hash != plan_hash:
+            raise RuntimeError("A different execution plan is already attached to this run")
+        artifact = self.register_artifact(job_id, record=record, run_id=run_id)
+        self._replace_run(
+            job_id,
+            run_id,
+            plan_version=str(plan_version)[:32],
+            planner_version=str(planner_version)[:64],
+            plan_hash=str(plan_hash)[:64],
+            input_fingerprint=str(input_fingerprint)[:64],
+            execution_plan_artifact_id=artifact.id,
+        )
+        job.updated_at = utc_now()
+        self.add_event(job_id, "execution_plan", f"Execution plan resolved: {plan_hash}")
         return artifact
 
     def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:

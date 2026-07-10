@@ -2,23 +2,32 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from app.alignment.whisperx_aligner import WhisperXAligner, WhisperXAlignmentReport
 from app.asr.model_manager import build_asr_engine
-from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.asr_orchestrator import ASROrchestrator
-from app.core.micro_rescue import MicroRescueController
+from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.exceptions import OptionalFeatureError
-from app.core.models import AudioPreparationReport, MicroRescueBudget, PipelineStageTimings, PipelineTelemetry, RuntimeSettings, TranscriptResult, TranscriptSegment
-from app.core.profile_selector import AdaptiveProfileSelector
+from app.core.micro_rescue import MicroRescueController
+from app.core.models import (
+    ASRDecodeOptions,
+    AudioPreparationReport,
+    MicroRescueBudget,
+    PipelineStageTimings,
+    PipelineTelemetry,
+    RuntimeSettings,
+    TranscriptResult,
+    TranscriptSegment,
+)
 from app.core.resource_manager import heavy_allocation_guard, release_torch_memory
 from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
 from app.export.exporters import export_all, export_txt, export_txt_with_timestamps
-from app.media.chunker import build_chunk_plan, build_smart_chunk_plan
+from app.media.chunker import build_smart_chunk_plan
 from app.media.decoder import (
     decode_audio_to_float32,
     extract_audio_chunk,
@@ -30,6 +39,8 @@ from app.media.decoder import (
 from app.media.file_utils import build_output_paths, detect_media_kind, ensure_directory, sanitize_filename
 from app.media.preprocessor import prepare_audio_for_transcription
 from app.media.probe import analyze_audio_quality, check_ffmpeg, get_media_duration_seconds
+from app.planning import ExecutionDeviation, ExecutionPlanner, ResolvedExecutionPlan, execution_plan_to_dict
+from app.planning.hashing import fingerprint_file
 from app.postprocess.corrections import CorrectionDictionary, build_initial_prompt, load_vocabulary
 from app.postprocess.quality_checker import (
     add_quality_flags,
@@ -52,20 +63,23 @@ class LocalTranscriber:
         config: AppConfig,
         logger: logging.Logger,
         event_callback: Callable[[str, str], None] | None = None,
+        plan_callback: Callable[[ResolvedExecutionPlan], None] | None = None,
+        execution_id: str | None = None,
     ) -> None:
         self.config = config
         self.config.validate()
         self.logger = logger
         self.event_callback = event_callback
+        self.plan_callback = plan_callback
+        self.execution_id = execution_id
         self.requested_profile = config.profile
         vocabulary = load_vocabulary(config.vocabulary_files)
         self.initial_prompt = build_initial_prompt(config.initial_prompt, vocabulary)
         self.corrections = CorrectionDictionary.from_json(config.correction_dict)
         self.runtime: RuntimeSettings | None = None
         self.engine = None
-
-        if self.config.profile != "auto":
-            self._configure_runtime_and_engine(self.config)
+        self.execution_plan: ResolvedExecutionPlan | None = None
+        self.execution_deviations: list[ExecutionDeviation] = []
 
     def _emit_event(self, stage: str, message: str) -> None:
         """Send a lightweight pipeline event to the worker/repository boundary.
@@ -83,57 +97,107 @@ class LocalTranscriber:
         except Exception:
             self.logger.debug("Pipeline event callback failed: %s | %s", stage, message, exc_info=True)
 
-    def _configure_runtime_and_engine(self, config: AppConfig) -> None:
-        """Resolve runtime settings and lazily load the ASR engine."""
+    def _configure_runtime_and_engine(
+        self,
+        config: AppConfig,
+        *,
+        runtime: RuntimeSettings | None = None,
+    ) -> None:
+        """Load the ASR engine from an already resolved immutable plan."""
 
         self.config = config
         self.config.validate()
-        self._emit_event("runtime", "Resolving runtime settings and hardware profile.")
-        self.runtime = resolve_runtime_settings(self.config, self.logger)
-        self.runtime.initial_prompt = self.initial_prompt
-        self._emit_event("model", f"Loading Faster-Whisper engine: model={self.runtime.model_size}, device={self.runtime.device}, compute={self.runtime.compute_type}.")
+        self.runtime = runtime or resolve_runtime_settings(self.config, self.logger)
+        self._emit_event(
+            "model",
+            f"Loading Faster-Whisper engine: model={self.runtime.model_size}, "
+            f"device={self.runtime.device}, compute={self.runtime.compute_type}.",
+        )
         self.engine = build_asr_engine(self.runtime, self.config, self.logger)
+        if self.runtime.engine == "batched" and getattr(self.engine, "pipeline", None) is None:
+            self._record_deviation(
+                stage="model",
+                reason="BatchedInferencePipeline is unavailable; Faster-Whisper uses the standard model path.",
+                original_value="batched",
+                effective_value="standard",
+            )
         self._emit_event("model", "ASR engine is ready.")
 
     def _ensure_runtime_ready(self) -> None:
-        if self.runtime is None or self.engine is None:
-            if self.config.profile == "auto":
-                raise RuntimeError("Adaptive profile was not resolved before ASR engine initialization.")
-            self._configure_runtime_and_engine(self.config)
+        if self.runtime is None or self.engine is None or self.execution_plan is None:
+            raise RuntimeError("Execution plan was not resolved before ASR engine initialization.")
 
-    def _select_adaptive_strategy_if_needed(
+    def _resolve_execution_plan(
         self,
         *,
         input_file: Path,
-        audio_quality,
+        audio_quality: Any,
     ) -> TranscriptionStrategy | None:
-        """Resolve profile=auto after the first audio probe and before model loading."""
+        """Resolve, validate, persist, and activate one immutable execution plan."""
 
-        if self.config.profile != "auto":
-            self._ensure_runtime_ready()
-            return None
-
+        self._emit_event("runtime", "Capturing worker hardware and resolving execution plan.")
         hardware = detect_runtime_resources(self.logger)
-        selector = AdaptiveProfileSelector()
-        strategy = selector.select(
+        planning = ExecutionPlanner().resolve(
+            input_path=input_file,
             config=self.config,
             audio_quality=audio_quality,
-            hardware=hardware,
+            hardware_resources=hardware,
+            initial_prompt=self.initial_prompt,
         )
+        self.execution_plan = planning.plan
+        self.config = planning.effective_config
+        self.runtime = planning.runtime
 
-        self._emit_event("runtime", f"Adaptive profile selected: {strategy.requested_profile} → {strategy.selected_profile}.")
-        self.logger.info(
-            "Adaptive profile selected: requested=%s selected=%s input=%s",
-            strategy.requested_profile,
-            strategy.selected_profile,
-            input_file.name if self.config.privacy_mode else input_file,
+        strategy = planning.adaptive_strategy
+        if strategy is not None:
+            self._emit_event(
+                "runtime",
+                f"Adaptive profile selected: {strategy.requested_profile} → {strategy.selected_profile}.",
+            )
+            self.logger.info(
+                "Adaptive profile selected: requested=%s selected=%s input=%s",
+                strategy.requested_profile,
+                strategy.selected_profile,
+                input_file.name if self.config.privacy_mode else input_file,
+            )
+        for reason in self.execution_plan.decision_reasons:
+            self.logger.info("Execution-plan decision: %s", reason)
+        for warning in self.execution_plan.warnings:
+            self.logger.warning("Execution-plan warning: %s", warning)
+
+        if self.plan_callback is not None:
+            self.plan_callback(self.execution_plan)
+
+        self._emit_event(
+            "execution_plan",
+            f"Execution plan resolved: version={self.execution_plan.plan_version}, "
+            f"hash={self.execution_plan.plan_hash[:12]}.",
         )
-        for reason in strategy.reasons:
-            self.logger.info("Adaptive decision: %s", reason)
-
-        effective_config = strategy.apply_to(self.config)
-        self._configure_runtime_and_engine(effective_config)
+        self._configure_runtime_and_engine(self.config, runtime=self.runtime)
         return strategy
+
+    def _record_deviation(
+        self,
+        *,
+        stage: str,
+        reason: str,
+        original_value: str,
+        effective_value: str,
+    ) -> None:
+        deviation = ExecutionDeviation(
+            stage=stage,
+            reason=reason,
+            original_value=original_value,
+            effective_value=effective_value,
+        )
+        self.execution_deviations.append(deviation)
+        self.logger.warning(
+            "Execution deviation: stage=%s original=%s effective=%s reason=%s",
+            stage,
+            original_value,
+            effective_value,
+            reason,
+        )
 
     @staticmethod
     def _deduplicate_segments(segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
@@ -201,7 +265,11 @@ class LocalTranscriber:
             "chunking_mode": (
                 "vad_compact"
                 if any(getattr(chunk, "source", "time") == "vad_compact" for chunk in chunk_plan)
-                else ("vad" if any(getattr(chunk, "source", "time") == "vad" for chunk in chunk_plan) else "time")
+                else (
+                    "vad"
+                    if any(getattr(chunk, "source", "time") == "vad" for chunk in chunk_plan)
+                    else "time"
+                )
             ),
             "chunk_count": len(chunk_plan),
             "max_chunk_duration_seconds": round(max(durations), 3) if durations else 0.0,
@@ -311,6 +379,25 @@ class LocalTranscriber:
         if self.config.adaptive_strategy is not None:
             payload["adaptive_strategy"] = self.config.adaptive_strategy.to_dict()
 
+        if self.execution_plan is not None:
+            payload["execution_plan"] = {
+                "plan_version": self.execution_plan.plan_version,
+                "planner_version": self.execution_plan.planner_version,
+                "plan_hash": self.execution_plan.plan_hash,
+                "input_fingerprint": self.execution_plan.input_fingerprint,
+                "selected_profile": self.execution_plan.model.selected_profile,
+                "warnings": list(self.execution_plan.warnings),
+            }
+            payload["execution_deviations"] = [
+                {
+                    "stage": item.stage,
+                    "reason": item.reason,
+                    "original_value": item.original_value,
+                    "effective_value": item.effective_value,
+                }
+                for item in self.execution_deviations
+            ]
+
         return payload
 
     def _build_partial_result(
@@ -349,17 +436,24 @@ class LocalTranscriber:
             prepared_audio_path=None if audio_preparation is None else audio_preparation.prepared_audio_path,
             browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
             summary=None,
-            adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
+            adaptive_strategy=None
+            if self.config.adaptive_strategy is None
+            else self.config.adaptive_strategy.to_dict(),
         )
 
-    def _prepare_audio(self, input_file: Path, paths, audio_quality=None) -> tuple[Path, AudioPreparationReport | None]:
+    def _prepare_audio(
+        self, input_file: Path, paths, audio_quality=None
+    ) -> tuple[Path, AudioPreparationReport | None]:
         media_dir = ensure_directory(paths.base_dir / "media")
+        if self.execution_plan is None:
+            raise RuntimeError("Execution plan is required before audio preparation.")
+        preparation = self.execution_plan.preparation
 
-        if not self.config.smart_audio_prep:
+        if not preparation.smart_audio_prep:
             report = prepare_audio_for_transcription(
                 input_file,
                 media_dir,
-                sample_rate=self.config.sample_rate,
+                sample_rate=preparation.target_sample_rate,
                 enabled=False,
                 create_browser_preview=False,
                 source_quality=audio_quality,
@@ -369,14 +463,14 @@ class LocalTranscriber:
         report = prepare_audio_for_transcription(
             input_file,
             media_dir,
-            sample_rate=self.config.sample_rate,
+            sample_rate=preparation.target_sample_rate,
             enabled=True,
-            audio_enhance=self.config.audio_enhance,
-            normalize_audio=True if not self.config.audio_enhance else self.config.normalize_audio,
-            remove_silence=self.config.remove_silence,
-            neural_audio_enhance=self.config.neural_audio_enhance,
-            audio_forensics_backend=self.config.audio_forensics_backend,
-            create_browser_preview=self.config.create_browser_preview,
+            audio_enhance=preparation.noise_reduction,
+            normalize_audio=True if not preparation.noise_reduction else preparation.normalize_audio,
+            remove_silence=preparation.remove_silence,
+            neural_audio_enhance=preparation.neural_noise_reduction,
+            audio_forensics_backend=preparation.forensics_backend,
+            create_browser_preview=preparation.create_browser_preview,
             source_quality=audio_quality,
         )
 
@@ -390,10 +484,15 @@ class LocalTranscriber:
 
         return input_file, report
 
-    def _retry_candidate_segments(self, segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
+    def _retry_candidate_segments(
+        self,
+        segments: list[TranscriptSegment],
+        *,
+        max_segments: int,
+    ) -> list[TranscriptSegment]:
         candidates = [segment for segment in segments if is_retry_candidate(segment)]
         candidates.sort(key=segment_risk_score, reverse=True)
-        return candidates[: self.config.confidence_retry_max_segments]
+        return candidates[: max(0, max_segments)]
 
     def _replace_segment_with_retry(
         self,
@@ -403,14 +502,20 @@ class LocalTranscriber:
         segment: TranscriptSegment,
         index: int,
     ) -> tuple[bool, list[TranscriptSegment], dict[str, Any]]:
-        padding = self.config.confidence_retry_padding_seconds
+        if self.execution_plan is None:
+            raise RuntimeError("Execution plan is required before confidence retry.")
+        repair = self.execution_plan.repair
+        padding = repair.confidence_retry_padding_seconds
         retry_start = max(0.0, segment.start - padding)
         retry_end = segment.end + padding
         retry_duration = max(0.5, retry_end - retry_start)
         retry_file = temp_root / "retry" / f"retry_{index:04d}_segment_{segment.id:04d}.wav"
 
         original_score = segment_risk_score(segment)
-        original_beam = self.runtime.beam_size
+        retry_beam = max(
+            self.execution_plan.decoding.beam_size,
+            repair.confidence_retry_beam_size or self.execution_plan.decoding.beam_size,
+        )
 
         report = {
             "segment_id": segment.id,
@@ -428,19 +533,27 @@ class LocalTranscriber:
                 retry_file,
                 retry_start,
                 retry_duration,
-                self.config.sample_rate,
+                self.execution_plan.preparation.target_sample_rate,
                 audio_enhance=False,
                 normalize_audio=False,
                 remove_silence=False,
             )
 
-            if self.config.confidence_retry_beam_size is not None:
-                self.runtime.beam_size = max(self.runtime.beam_size, self.config.confidence_retry_beam_size)
-
             retry_segments, _language, _probability, _stats = self.engine.transcribe_chunk(
                 retry_file,
                 chunk_start_seconds=retry_start,
                 drop_overlap_before=0.0,
+                decode_options=ASRDecodeOptions(
+                    strategy_name="legacy_confidence_retry",
+                    temperature=self.execution_plan.decoding.temperature,
+                    beam_size=retry_beam,
+                    best_of=self.execution_plan.decoding.best_of,
+                    patience=self.execution_plan.decoding.patience,
+                    condition_on_previous_text=False,
+                    initial_prompt=self.execution_plan.decoding.initial_prompt,
+                    vad_filter=self.execution_plan.segmentation.internal_asr_vad_enabled,
+                    language=self.execution_plan.decoding.language,
+                ),
             )
 
             retry_segments = normalize_segments_text(retry_segments)
@@ -462,7 +575,7 @@ class LocalTranscriber:
             replacement_score = sum(segment_risk_score(candidate) for candidate in retry_segments)
             report["replacement_score"] = replacement_score
 
-            min_improvement = self.config.confidence_retry_min_improvement
+            min_improvement = repair.confidence_retry_min_improvement
             if replacement_score + min_improvement < original_score:
                 report["replaced"] = True
                 report["reason"] = "retry_improved_quality"
@@ -480,7 +593,6 @@ class LocalTranscriber:
             report["reason"] = f"retry_failed: {exc}"
             return False, [segment], report
         finally:
-            self.runtime.beam_size = original_beam
             remove_file_silent(retry_file)
 
     def _apply_confidence_retry(
@@ -489,11 +601,19 @@ class LocalTranscriber:
         source_audio: Path,
         temp_root: Path,
         segments: list[TranscriptSegment],
+        max_segments: int | None = None,
     ) -> tuple[list[TranscriptSegment], dict[str, Any]]:
         original_risk_score_total = sum(segment_risk_score(segment) for segment in segments)
 
+        if self.execution_plan is None:
+            raise RuntimeError("Execution plan is required before confidence retry.")
+        repair = self.execution_plan.repair
+        effective_max_segments = (
+            repair.confidence_retry_max_segments if max_segments is None else max(0, int(max_segments))
+        )
+
         report: dict[str, Any] = {
-            "enabled": self.config.confidence_retry,
+            "enabled": repair.confidence_retry_enabled,
             "attempted": 0,
             "replaced": 0,
             "skipped": 0,
@@ -503,10 +623,10 @@ class LocalTranscriber:
             "items": [],
         }
 
-        if not self.config.confidence_retry or self.config.confidence_retry_max_segments == 0:
+        if not repair.confidence_retry_enabled or effective_max_segments == 0:
             return segments, report
 
-        candidates = self._retry_candidate_segments(segments)
+        candidates = self._retry_candidate_segments(segments, max_segments=effective_max_segments)
         candidate_ids = {id(segment) for segment in candidates}
 
         if not candidates:
@@ -564,13 +684,30 @@ class LocalTranscriber:
         audio_quality = analyze_audio_quality(input_file, original_duration)
         stage_timings.probe_seconds = time.perf_counter() - probe_started
 
-        adaptive_strategy = self._select_adaptive_strategy_if_needed(input_file=input_file, audio_quality=audio_quality)
+        self._resolve_execution_plan(input_file=input_file, audio_quality=audio_quality)
         self._ensure_runtime_ready()
 
         audio_prep_started = time.perf_counter()
         self._emit_event("audio", "Preparing smart audio source and browser preview if needed.")
         source_audio, audio_preparation = self._prepare_audio(input_file, paths, audio_quality)
+        if (
+            audio_preparation is not None
+            and audio_preparation.forensics_fallback_used
+            and audio_preparation.forensics_backend_used
+        ):
+            self._record_deviation(
+                stage="audio_preparation",
+                reason=audio_preparation.forensics_decision_reason or "Audio preparation fallback was used.",
+                original_value=self.execution_plan.preparation.forensics_backend,
+                effective_value=audio_preparation.forensics_backend_used,
+            )
         transcription_duration = get_media_duration_seconds(source_audio)
+        prepared_audio_fingerprint = (
+            self.execution_plan.input_fingerprint
+            if source_audio.resolve() == input_file.resolve()
+            else fingerprint_file(source_audio)
+        )
+        model_identity = self.execution_plan.model.identity
         stage_timings.audio_prep_seconds = time.perf_counter() - audio_prep_started
 
         vad_started = time.perf_counter()
@@ -578,35 +715,43 @@ class LocalTranscriber:
         speech_plan = detect_speech_window_plan(
             source_audio,
             self.runtime,
-            self.config.sample_rate,
+            self.execution_plan.preparation.target_sample_rate,
             total_duration_seconds=transcription_duration,
         )
         stage_timings.vad_seconds = time.perf_counter() - vad_started
 
         chunking_started = time.perf_counter()
-        is_realtime_profile = self.runtime.profile_name == "realtime_quality"
-        chunking_mode = "vad_compact" if is_realtime_profile and self.config.realtime_compact_chunking else "vad"
+        is_realtime_profile = self.execution_plan.model.selected_profile == "realtime_quality"
+        segmentation = self.execution_plan.segmentation
+        chunking_mode = (
+            "vad_compact" if is_realtime_profile and segmentation.compact_chunking_enabled else "vad"
+        )
         max_speech_window_seconds = (
-            min(float(self.config.realtime_compact_max_chunk_seconds), float(self.runtime.chunk_length_seconds))
+            min(float(segmentation.compact_max_chunk_seconds), float(segmentation.target_chunk_seconds))
             if chunking_mode == "vad_compact"
-            else min(30.0, float(self.runtime.vad_max_speech_duration_s or 30.0))
+            else min(30.0, float(segmentation.max_chunk_seconds or 30.0))
         )
         self._emit_event("chunking", f"Splitting audio into smart VAD-aware chunks ({chunking_mode}).")
         chunk_plan = build_smart_chunk_plan(
             transcription_duration,
-            self.runtime.chunk_length_seconds,
-            self.runtime.chunk_overlap_seconds,
+            segmentation.target_chunk_seconds,
+            segmentation.overlap_seconds,
             speech_plan=speech_plan,
             max_speech_window_seconds=max_speech_window_seconds,
-            min_chunk_seconds=float(self.config.realtime_compact_min_chunk_seconds) if chunking_mode == "vad_compact" else 0.75,
-            merge_gap_seconds=max(0.4, self.runtime.vad_min_silence_duration_ms / 1000.0),
+            min_chunk_seconds=float(segmentation.compact_min_chunk_seconds)
+            if chunking_mode == "vad_compact"
+            else 0.75,
+            merge_gap_seconds=max(0.4, segmentation.min_silence_duration_ms / 1000.0),
             chunking_mode=chunking_mode,
-            compact_merge_gap_seconds=self.config.realtime_compact_merge_gap_seconds,
-            compact_max_chunk_seconds=self.config.realtime_compact_max_chunk_seconds,
+            compact_merge_gap_seconds=segmentation.compact_merge_gap_seconds,
+            compact_max_chunk_seconds=segmentation.compact_max_chunk_seconds,
         )
         stage_timings.chunking_seconds = time.perf_counter() - chunking_started
         segmentation_report = self._build_segmentation_report(speech_plan, chunk_plan)
-        self._emit_event("chunking", f"Chunk plan ready: {len(chunk_plan)} chunk(s), mode={segmentation_report.get('chunking_mode', 'unknown')}.")
+        self._emit_event(
+            "chunking",
+            f"Chunk plan ready: {len(chunk_plan)} chunk(s), mode={segmentation_report.get('chunking_mode', 'unknown')}.",
+        )
 
         safe_input_display = input_file.name if self.config.privacy_mode else str(input_file)
         self.logger.info("Input: %s", safe_input_display)
@@ -629,15 +774,51 @@ class LocalTranscriber:
         asr_inference_seconds_total = 0.0
         chunk_telemetry: list[dict[str, Any]] = []
 
-        if self.config.resume and paths.manifest_path.exists():
-            manifest = store.load()
+        resume_manifest: dict[str, Any] | None = None
+        if self.execution_plan.persistence.resume_enabled and paths.manifest_path.exists():
+            candidate_manifest = store.load()
+            previous_execution_id = candidate_manifest.get("execution_id")
+            if self.execution_id is not None and previous_execution_id != self.execution_id:
+                self.logger.info(
+                    "Resume state belongs to another run (%s); starting fresh run %s.",
+                    previous_execution_id,
+                    self.execution_id,
+                )
+                self._emit_event("preparing", "Previous checkpoints belong to another run; starting fresh.")
+            else:
+                if int(candidate_manifest.get("version", 0) or 0) != ManifestStore.VERSION:
+                    raise RuntimeError("Resume refused: manifest schema version is unsupported.")
+                if candidate_manifest.get("plan_version") != self.execution_plan.plan_version:
+                    raise RuntimeError("Resume refused: manifest execution-plan version differs.")
+                if candidate_manifest.get("plan_hash") != self.execution_plan.plan_hash:
+                    raise RuntimeError(
+                        "Resume refused: manifest execution plan differs from the current resolved plan."
+                    )
+                if candidate_manifest.get("input_fingerprint") != self.execution_plan.input_fingerprint:
+                    raise RuntimeError("Resume refused: input media fingerprint differs from the manifest.")
+                if candidate_manifest.get("prepared_audio_fingerprint") != prepared_audio_fingerprint:
+                    raise RuntimeError("Resume refused: prepared audio differs from the manifest.")
+                if candidate_manifest.get("model_identity") != model_identity:
+                    raise RuntimeError("Resume refused: model identity differs from the manifest.")
+                resume_manifest = candidate_manifest
+
+        if resume_manifest is not None:
+            manifest = resume_manifest
             for entry in manifest.get("chunks", []):
                 if entry.get("status") != "done":
                     break
                 cp = checkpoint_path(paths.checkpoints_dir, int(entry["index"]))
                 if not cp.exists():
                     break
-                payload = load_checkpoint(cp)
+                payload = load_checkpoint(
+                    cp,
+                    expected_plan_version=self.execution_plan.plan_version,
+                    expected_plan_hash=self.execution_plan.plan_hash,
+                    expected_input_fingerprint=self.execution_plan.input_fingerprint,
+                    expected_prepared_audio_fingerprint=prepared_audio_fingerprint,
+                    expected_model_identity=model_identity,
+                    expected_execution_id=self.execution_id,
+                )
                 for data in payload.get("segments", []):
                     all_segments.append(_segment_from_dict(data))
                 speech_windows_total += int(payload.get("speech_windows_count", 0) or 0)
@@ -662,8 +843,14 @@ class LocalTranscriber:
                     **self.runtime.to_dict(),
                     "audio_preparation": None if audio_preparation is None else audio_preparation.to_dict(),
                     "transcription_input_file": str(source_audio),
-                    "adaptive_strategy": None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
+                    "adaptive_strategy": None
+                    if self.config.adaptive_strategy is None
+                    else self.config.adaptive_strategy.to_dict(),
                 },
+                execution_plan=execution_plan_to_dict(self.execution_plan),
+                prepared_audio_fingerprint=prepared_audio_fingerprint,
+                model_identity=model_identity,
+                execution_id=self.execution_id,
                 chunks=[
                     {
                         "index": c.index,
@@ -696,35 +883,41 @@ class LocalTranscriber:
             logger=self.logger,
             base_initial_prompt=self.initial_prompt,
             event_callback=self._emit_event,
+            execution_plan=self.execution_plan,
         )
 
         decoded_audio = None
         in_memory_chunks_enabled = (
-            self.config.realtime_in_memory_chunks
-            and self.runtime.profile_name == "realtime_quality"
+            self.execution_plan.segmentation.in_memory_chunks_enabled
+            and self.execution_plan.model.selected_profile == "realtime_quality"
             and total_chunks > 0
         )
         if in_memory_chunks_enabled:
             try:
                 audio_decode_started = time.perf_counter()
                 self._emit_event("audio", "Decoding transcription audio once for in-memory chunk slicing.")
-                decoded_audio = decode_audio_to_float32(source_audio, self.config.sample_rate)
+                decoded_audio = decode_audio_to_float32(
+                    source_audio, self.execution_plan.preparation.target_sample_rate
+                )
                 stage_timings.audio_decode_seconds = time.perf_counter() - audio_decode_started
                 self.logger.info(
                     "Realtime in-memory chunks enabled: samples=%d sample_rate=%d",
                     int(decoded_audio.shape[0]),
-                    self.config.sample_rate,
+                    self.execution_plan.preparation.target_sample_rate,
                 )
             except Exception as exc:
                 decoded_audio = None
-                self._emit_event("audio", f"In-memory chunk slicing unavailable, falling back to FFmpeg chunks: {exc}")
-                self.logger.warning("In-memory chunk slicing unavailable, using FFmpeg chunk extraction: %s", exc)
+                self._emit_event(
+                    "audio", f"In-memory chunk slicing unavailable, falling back to FFmpeg chunks: {exc}"
+                )
+                self.logger.warning(
+                    "In-memory chunk slicing unavailable, using FFmpeg chunk extraction: %s", exc
+                )
 
         try:
             for idx in range(start_idx, total_chunks):
                 chunk = chunk_plan[idx]
                 chunk_file = temp_root / f"chunk_{chunk.index:04d}.wav"
-                chunk_label = f"Chunk {idx + 1}/{len(chunk_plan)}"
                 self.logger.info(
                     "Chunk %d/%d start=%s duration=%s",
                     idx + 1,
@@ -743,7 +936,7 @@ class LocalTranscriber:
                             decoded_audio,
                             start_seconds=chunk.start,
                             duration_seconds=chunk.duration,
-                            sample_rate=self.config.sample_rate,
+                            sample_rate=self.execution_plan.preparation.target_sample_rate,
                         )
                     else:
                         extract_audio_chunk(
@@ -751,7 +944,7 @@ class LocalTranscriber:
                             chunk_file,
                             chunk.start,
                             chunk.duration,
-                            self.config.sample_rate,
+                            self.execution_plan.preparation.target_sample_rate,
                             audio_enhance=False,
                             normalize_audio=False,
                             remove_silence=False,
@@ -799,16 +992,24 @@ class LocalTranscriber:
                         language_probability=language_probability,
                         speech_windows_count=speech_count,
                         speech_duration=speech_duration,
+                        plan_version=self.execution_plan.plan_version,
+                        plan_hash=self.execution_plan.plan_hash,
+                        input_fingerprint=self.execution_plan.input_fingerprint,
+                        prepared_audio_fingerprint=prepared_audio_fingerprint,
+                        model_identity=model_identity,
+                        execution_id=self.execution_id,
                     )
                     entry = manifest["chunks"][idx]
-                    entry.update({
-                        "status": "done",
-                        "segment_count": len(segments),
-                        "speech_windows_count": speech_count,
-                        "speech_duration": round(speech_duration, 3),
-                        "error": None,
-                        "stats": stats,
-                    })
+                    entry.update(
+                        {
+                            "status": "done",
+                            "segment_count": len(segments),
+                            "speech_windows_count": speech_count,
+                            "speech_duration": round(speech_duration, 3),
+                            "error": None,
+                            "stats": stats,
+                        }
+                    )
                     store.save(manifest)
 
                     partial = self._build_partial_result(
@@ -823,7 +1024,9 @@ class LocalTranscriber:
                     )
                     export_txt(partial, paths.partial_txt_path)
                     export_txt_with_timestamps(partial, paths.partial_txt_timestamps_path)
-                    self._emit_event("chunk_done", f"Chunk done: {idx + 1}/{total_chunks}; segments={len(segments)}")
+                    self._emit_event(
+                        "chunk_done", f"Chunk done: {idx + 1}/{total_chunks}; segments={len(segments)}"
+                    )
                 except Exception as exc:
                     manifest["chunks"][idx]["status"] = "failed"
                     manifest["chunks"][idx]["error"] = str(exc)
@@ -846,9 +1049,15 @@ class LocalTranscriber:
 
             micro_rescue_report: dict[str, Any] | None = None
             micro_rescue_started = time.perf_counter()
-            if self.runtime.profile_name == "realtime_quality" and self.config.realtime_micro_rescue:
+            repair = self.execution_plan.repair
+            if (
+                self.execution_plan.model.selected_profile == "realtime_quality"
+                and repair.micro_rescue_enabled
+            ):
                 if decoded_audio is None:
-                    self._emit_event("micro_rescue", "Micro-rescue skipped: in-memory audio is not available.")
+                    self._emit_event(
+                        "micro_rescue", "Micro-rescue skipped: in-memory audio is not available."
+                    )
                     micro_rescue_report = {
                         "enabled": False,
                         "disabled_by": "in_memory_audio_unavailable",
@@ -860,17 +1069,22 @@ class LocalTranscriber:
                     }
                 else:
                     self._emit_event("micro_rescue", "Running selective language-drift micro-rescue.")
-                    controller = MicroRescueController(engine=self.engine, config=self.config, logger=self.logger)
+                    controller = MicroRescueController(
+                        engine=self.engine,
+                        config=self.config,
+                        logger=self.logger,
+                        execution_plan=self.execution_plan,
+                    )
                     budget = MicroRescueBudget(
-                        max_rescues_per_job=self.config.realtime_max_micro_rescues_per_job,
-                        max_total_audio_seconds=self.config.realtime_max_micro_rescue_seconds_total,
-                        max_segment_seconds=self.config.realtime_max_micro_rescue_segment_seconds,
-                        max_wall_seconds=self.config.realtime_micro_rescue_max_wall_seconds,
+                        max_rescues_per_job=repair.max_slice_repairs,
+                        max_total_audio_seconds=repair.max_extra_decode_seconds,
+                        max_segment_seconds=repair.micro_rescue_max_segment_seconds,
+                        max_wall_seconds=repair.max_repair_wall_seconds,
                     )
                     language_policy_snapshot = asr_orchestrator.current_language_policy()
                     merged_segments, micro_report = controller.run(
                         audio=decoded_audio,
-                        sample_rate=self.config.sample_rate,
+                        sample_rate=self.execution_plan.preparation.target_sample_rate,
                         segments=merged_segments,
                         file_language=(
                             language_policy_snapshot.get("expected_language")
@@ -883,7 +1097,9 @@ class LocalTranscriber:
                     )
                     micro_report.target_language_policy["dynamic_language_policy"] = language_policy_snapshot
                     micro_rescue_report = micro_report.to_dict()
-                    asr_inference_seconds_total += float(micro_rescue_report.get("inference_seconds", 0.0) or 0.0)
+                    asr_inference_seconds_total += float(
+                        micro_rescue_report.get("inference_seconds", 0.0) or 0.0
+                    )
                     self._emit_event(
                         "micro_rescue",
                         f"Micro-rescue done: attempted={micro_rescue_report.get('attempted', 0)}, replaced={micro_rescue_report.get('replaced', 0)}, dropped={micro_rescue_report.get('dropped', 0)}.",
@@ -899,8 +1115,15 @@ class LocalTranscriber:
             stage_timings.micro_rescue_seconds = time.perf_counter() - micro_rescue_started
 
             confidence_retry_started = time.perf_counter()
-            realtime_confidence_budget = self.config.realtime_confidence_retry_budget if self.runtime.profile_name == "realtime_quality" else self.config.confidence_retry_max_segments
-            if self.runtime.profile_name == "realtime_quality" and realtime_confidence_budget <= 0:
+            realtime_confidence_budget = (
+                repair.realtime_confidence_retry_budget
+                if self.execution_plan.model.selected_profile == "realtime_quality"
+                else repair.confidence_retry_max_segments
+            )
+            if (
+                self.execution_plan.model.selected_profile == "realtime_quality"
+                and realtime_confidence_budget <= 0
+            ):
                 retry_report = {
                     "enabled": False,
                     "disabled_by": "realtime_quality_strict_retry_budget",
@@ -912,20 +1135,24 @@ class LocalTranscriber:
                     "retry_improvement": 0,
                     "items": [],
                 }
-                self._emit_event("retry", "Legacy confidence retry disabled for realtime_quality; orchestrator retry budget already applied.")
+                self._emit_event(
+                    "retry",
+                    "Legacy confidence retry disabled for realtime_quality; orchestrator retry budget already applied.",
+                )
             else:
-                original_limit = self.config.confidence_retry_max_segments
-                if self.runtime.profile_name == "realtime_quality":
-                    self.config.confidence_retry_max_segments = min(original_limit, max(0, realtime_confidence_budget))
-                self._emit_event("retry", "Checking low-confidence segments for optional confidence retry.")
-                try:
-                    merged_segments, retry_report = self._apply_confidence_retry(
-                        source_audio=source_audio,
-                        temp_root=temp_root,
-                        segments=merged_segments,
+                confidence_retry_limit = repair.confidence_retry_max_segments
+                if self.execution_plan.model.selected_profile == "realtime_quality":
+                    confidence_retry_limit = min(
+                        confidence_retry_limit,
+                        max(0, realtime_confidence_budget),
                     )
-                finally:
-                    self.config.confidence_retry_max_segments = original_limit
+                self._emit_event("retry", "Checking low-confidence segments for optional confidence retry.")
+                merged_segments, retry_report = self._apply_confidence_retry(
+                    source_audio=source_audio,
+                    temp_root=temp_root,
+                    segments=merged_segments,
+                    max_segments=confidence_retry_limit,
+                )
                 postprocess_started = time.perf_counter()
                 merged_segments = self._postprocess_segments(
                     merged_segments,
@@ -937,7 +1164,7 @@ class LocalTranscriber:
             stage_timings.confidence_retry_seconds = time.perf_counter() - confidence_retry_started
 
             diarization_report: dict[str, Any] | None = None
-            if self.config.diarize:
+            if self.execution_plan.enrichment.diarization:
                 diarization_started = time.perf_counter()
                 self._emit_event("diarization", "Starting speaker diarization with pyannote.")
                 try:
@@ -945,8 +1172,8 @@ class LocalTranscriber:
                         diarizer = PyannoteDiarizer(self.config.hf_token, logger=self.logger)
                         turns = diarizer.diarize(
                             source_audio,
-                            min_speakers=self.config.min_speakers,
-                            max_speakers=self.config.max_speakers,
+                            min_speakers=self.execution_plan.enrichment.min_speakers,
+                            max_speakers=self.execution_plan.enrichment.max_speakers,
                         )
                     merged_segments = assign_speakers(merged_segments, turns)
                     merged_segments = self._postprocess_segments(
@@ -967,7 +1194,10 @@ class LocalTranscriber:
                         "processing_seconds": round(time.perf_counter() - diarization_started, 4),
                     }
                     stage_timings.diarization_seconds = time.perf_counter() - diarization_started
-                    self._emit_event("diarization", f"Diarization completed: speakers={len(speakers)}, turns={len(turns)}, assigned_segments={assigned_segments}.")
+                    self._emit_event(
+                        "diarization",
+                        f"Diarization completed: speakers={len(speakers)}, turns={len(turns)}, assigned_segments={assigned_segments}.",
+                    )
                     self.logger.info(
                         "Diarization completed: speakers=%d turns=%d assigned_segments=%d",
                         len(speakers),
@@ -992,7 +1222,7 @@ class LocalTranscriber:
                     self.logger.warning("Diarization skipped: %s", first_line)
 
             alignment_report: dict[str, Any] | None = None
-            if self.config.align_words:
+            if self.execution_plan.enrichment.whisperx_alignment:
                 alignment_started = time.perf_counter()
                 self._emit_event("alignment", "Starting WhisperX word alignment.")
                 try:
@@ -1000,7 +1230,9 @@ class LocalTranscriber:
                     merged_segments, align_report_obj = aligner.align(
                         source_audio,
                         merged_segments,
-                        first_language or (None if self.runtime.language == "auto" else self.runtime.language) or self.runtime.language,
+                        first_language
+                        or (None if self.runtime.language == "auto" else self.runtime.language)
+                        or self.runtime.language,
                     )
                     alignment_report = align_report_obj.to_dict()
                     stage_timings.alignment_seconds = time.perf_counter() - alignment_started
@@ -1016,17 +1248,25 @@ class LocalTranscriber:
                         processing_seconds=time.perf_counter() - alignment_started,
                     ).to_dict()
                     stage_timings.alignment_seconds = time.perf_counter() - alignment_started
-                    self._emit_event("alignment", f"WhisperX alignment skipped: {str(exc).splitlines()[0] if str(exc) else 'unknown error'}")
+                    self._emit_event(
+                        "alignment",
+                        f"WhisperX alignment skipped: {str(exc).splitlines()[0] if str(exc) else 'unknown error'}",
+                    )
 
             summary_payload = None
-            if self.config.summary or self.config.chapters or self.config.action_items or self.config.keywords:
+            if (
+                self.execution_plan.enrichment.summary
+                or self.execution_plan.enrichment.chapters
+                or self.execution_plan.enrichment.action_items
+                or self.execution_plan.enrichment.keywords
+            ):
                 summary_started = time.perf_counter()
                 self._emit_event("summary", "Building summary, chapters, action items, or keywords.")
                 summary_payload = build_summary(
                     merged_segments,
-                    need_chapters=self.config.chapters,
-                    need_actions=self.config.action_items,
-                    need_keywords=self.config.keywords,
+                    need_chapters=self.execution_plan.enrichment.chapters,
+                    need_actions=self.execution_plan.enrichment.action_items,
+                    need_keywords=self.execution_plan.enrichment.keywords,
                 )
                 stage_timings.summary_seconds = time.perf_counter() - summary_started
 
@@ -1078,12 +1318,18 @@ class LocalTranscriber:
                 created_at_utc=now_utc_iso(),
                 audio_quality=audio_quality,
                 audio_preparation=audio_preparation,
-                prepared_audio_path=None if audio_preparation is None else audio_preparation.prepared_audio_path,
-                browser_media_path=None if audio_preparation is None else audio_preparation.browser_media_path,
+                prepared_audio_path=None
+                if audio_preparation is None
+                else audio_preparation.prepared_audio_path,
+                browser_media_path=None
+                if audio_preparation is None
+                else audio_preparation.browser_media_path,
                 summary=summary_payload,
                 pipeline_telemetry=pipeline_telemetry,
                 alignment_report=alignment_report,
-                adaptive_strategy=None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict(),
+                adaptive_strategy=None
+                if self.config.adaptive_strategy is None
+                else self.config.adaptive_strategy.to_dict(),
             )
             export_started = time.perf_counter()
             self._emit_event("exporting", "Writing transcript exports to disk.")
@@ -1105,7 +1351,18 @@ class LocalTranscriber:
             manifest["alignment_report"] = alignment_report
             manifest["segmentation_report"] = segmentation_report
             manifest["micro_rescue_report"] = micro_rescue_report
-            manifest["adaptive_strategy"] = None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
+            manifest["adaptive_strategy"] = (
+                None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()
+            )
+            manifest["execution_deviations"] = [
+                {
+                    "stage": item.stage,
+                    "reason": item.reason,
+                    "original_value": item.original_value,
+                    "effective_value": item.effective_value,
+                }
+                for item in self.execution_deviations
+            ]
             store.save(manifest)
             self._emit_event("completed", "Pipeline completed and manifest saved.")
             return result, saved

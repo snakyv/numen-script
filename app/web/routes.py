@@ -357,6 +357,11 @@ def _job_run_response(run: Any) -> JobRunResponse:
         progress_message=run.progress_message,
         error_code=run.error_code,
         error_message=run.error_message,
+        plan_version=run.plan_version,
+        planner_version=run.planner_version,
+        plan_hash=run.plan_hash,
+        input_fingerprint=run.input_fingerprint,
+        execution_plan_artifact_id=run.execution_plan_artifact_id,
     )
 
 

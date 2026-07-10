@@ -15,6 +15,7 @@ from app.core.config import AppConfig
 from app.core.pipeline import LocalTranscriber
 from app.core.resource_manager import release_torch_memory
 from app.media.file_utils import validate_input_file
+from app.planning import ResolvedExecutionPlan, execution_plan_to_dict
 from app.storage.artifact_store import ArtifactStore
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob
 from app.ui.logger import setup_logger
@@ -254,6 +255,12 @@ class LocalTranscriptionWorker:
                         stage,
                         message,
                     ),
+                    plan_callback=lambda plan: self._persist_execution_plan(
+                        job.id,
+                        run_id,
+                        plan,
+                    ),
+                    execution_id=run_id,
                 )
 
                 if self._job_was_cancelled(job.id):
@@ -352,6 +359,33 @@ class LocalTranscriptionWorker:
             )
         finally:
             release_torch_memory(self.logger, reason="worker_job_finished")
+
+    def _persist_execution_plan(
+        self,
+        job_id: str,
+        run_id: str,
+        plan: ResolvedExecutionPlan,
+    ) -> None:
+        """Atomically publish and bind the immutable plan before model loading."""
+
+        record = self.artifact_store.save_json(
+            job_id,
+            kind="execution_plan",
+            payload=execution_plan_to_dict(plan),
+            filename="execution_plan.json",
+            run_id=run_id,
+            overwrite=False,
+        )
+        self.repository.attach_execution_plan(
+            job_id,
+            run_id,
+            worker_id=self.worker_config.worker_id,
+            record=record,
+            plan_version=plan.plan_version,
+            planner_version=plan.planner_version,
+            plan_hash=plan.plan_hash,
+            input_fingerprint=plan.input_fingerprint,
+        )
 
     def _job_was_cancelled(self, job_id: str) -> bool:
         try:

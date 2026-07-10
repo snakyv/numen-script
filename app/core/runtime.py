@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from typing import Any
 
 from app.core.config import AppConfig, get_profile_definition
 from app.core.models import HardwareResources, RuntimeSettings
@@ -95,6 +94,38 @@ def _cuda_memory_from_nvidia_smi() -> tuple[str | None, int | None, int | None]:
         return parts[0], None, None
 
 
+def _available_ram_bytes() -> int | None:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+                return int(status.ullAvailPhys)
+        except Exception:
+            return None
+        return None
+
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_AVPHYS_PAGES"))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
 def detect_runtime_resources(logger: logging.Logger | None = None) -> HardwareResources:
     """Collect lightweight runtime resources for adaptive profile selection."""
 
@@ -118,6 +149,7 @@ def detect_runtime_resources(logger: logging.Logger | None = None) -> HardwareRe
         cuda_available=cuda_available,
         cuda_device_count=cuda_count,
         cpu_count=os.cpu_count() or 1,
+        available_ram_bytes=_available_ram_bytes(),
         supported_compute_types=supported,
         cuda_name=cuda_name,
         cuda_vram_total_mb=total_mb,
@@ -140,9 +172,14 @@ def detect_runtime_resources(logger: logging.Logger | None = None) -> HardwareRe
     return resources
 
 
-def resolve_runtime_settings(config: AppConfig, logger: logging.Logger | None = None) -> RuntimeSettings:
+def resolve_runtime_settings(
+    config: AppConfig,
+    logger: logging.Logger | None = None,
+    *,
+    resources: HardwareResources | None = None,
+) -> RuntimeSettings:
     profile = get_profile_definition(config.profile)
-    cuda_available = _detect_cuda()
+    cuda_available = resources.cuda_available if resources is not None else _detect_cuda()
     requested_device = config.device or profile.default_device
     if requested_device == "auto":
         device = "cuda" if cuda_available else "cpu"
@@ -151,7 +188,11 @@ def resolve_runtime_settings(config: AppConfig, logger: logging.Logger | None = 
     else:
         device = requested_device
 
-    supported = _supported_compute_types(device)
+    supported = (
+        set(resources.supported_compute_types.get(device, ()))
+        if resources is not None
+        else _supported_compute_types(device)
+    )
     default_compute = _pick_first_supported(profile.compute_priority_for_device(device), supported)
     compute_type = config.compute_type or default_compute
     if supported and compute_type not in {"auto", "default"} and compute_type not in supported:

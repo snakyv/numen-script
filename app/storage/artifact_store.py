@@ -113,12 +113,28 @@ class ArtifactStore:
         payload: Mapping[str, Any],
         filename: str,
         run_id: str | None = None,
+        overwrite: bool = True,
     ) -> ArtifactRecord:
-        """Atomically serialize a JSON artifact inside the job directory."""
+        """Atomically serialize a JSON artifact inside the job directory.
+
+        Immutable control-plane artifacts such as execution plans pass
+        ``overwrite=False``. Repeating the same write is idempotent, while a
+        different payload for the same run is rejected before any bytes change.
+        """
 
         target = self._target_path(job_id, kind=kind, filename=filename, run_id=run_id)
         encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-        self._atomic_write_bytes(target, encoded)
+        if target.exists() and not overwrite:
+            try:
+                existing = target.read_bytes()
+            except OSError as exc:
+                raise ArtifactStoreError(f"Could not verify immutable artifact: {target}") from exc
+            if existing != encoded:
+                raise ArtifactStoreError(
+                    f"Immutable artifact already exists with different content: {target}"
+                )
+        else:
+            self._atomic_write_bytes(target, encoded)
         return self._record(job_id, kind, target, media_type="application/json")
 
     def import_file(
