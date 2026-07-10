@@ -73,6 +73,10 @@ def _merge_raw_windows(
             end=round(padded_end, 3),
             speech_duration_seconds=round(speech_duration, 3),
             internal_silences=internal_silences,
+            window_id="window-0000",
+            source_window_ids=tuple(f"raw-{index:04d}" for index in range(len(normalized))),
+            content_start=round(current_start, 3),
+            content_end=round(current_end, 3),
         )
     )
 
@@ -103,9 +107,9 @@ def _split_by_large_gaps(
             continue
 
         current_start = window.start
-        current_speech = 0.0
+        current_content_start = window.effective_content_start
         current_gaps: list[SpeechSilenceGap] = []
-        previous_boundary = window.start
+        piece_index = 0
 
         for gap in window.internal_silences:
             if gap.duration >= large_gap_seconds:
@@ -115,13 +119,24 @@ def _split_by_large_gaps(
                         SpeechWindow(
                             start=round(current_start, 3),
                             end=round(end, 3),
-                            speech_duration_seconds=round(max(0.0, end - current_start - sum(g.duration for g in current_gaps)), 3),
+                            speech_duration_seconds=round(
+                                max(
+                                    0.0,
+                                    gap.start - current_content_start - sum(g.duration for g in current_gaps),
+                                ),
+                                3,
+                            ),
                             internal_silences=list(current_gaps),
+                            window_id=f"{window.window_id or 'window'}-{piece_index:02d}",
+                            source_window_ids=window.source_window_ids,
+                            content_start=round(current_content_start, 3),
+                            content_end=round(gap.start, 3),
                         )
                     )
                 current_start = max(0.0, gap.end - speech_pad_seconds)
+                current_content_start = gap.end
                 current_gaps = []
-                previous_boundary = current_start
+                piece_index += 1
             else:
                 current_gaps.append(gap)
 
@@ -130,8 +145,20 @@ def _split_by_large_gaps(
                 SpeechWindow(
                     start=round(current_start, 3),
                     end=round(window.end, 3),
-                    speech_duration_seconds=round(max(0.0, window.end - current_start - sum(g.duration for g in current_gaps)), 3),
+                    speech_duration_seconds=round(
+                        max(
+                            0.0,
+                            window.effective_content_end
+                            - current_content_start
+                            - sum(g.duration for g in current_gaps),
+                        ),
+                        3,
+                    ),
                     internal_silences=list(current_gaps),
+                    window_id=f"{window.window_id or 'window'}-{piece_index:02d}",
+                    source_window_ids=window.source_window_ids,
+                    content_start=round(current_content_start, 3),
+                    content_end=round(window.effective_content_end, 3),
                 )
             )
 
@@ -144,17 +171,19 @@ def detect_speech_window_plan(
     sample_rate: int,
     *,
     total_duration_seconds: float | None = None,
+    enabled: bool | None = None,
 ) -> SpeechWindowPlan:
     """Detect padded speech windows for smart pre-transcription chunking.
 
     The function is fail-safe: any VAD import/processing issue returns a disabled
-    plan with the error message instead of breaking transcription. Faster Whisper
-    still runs its own VAD during ASR when enabled.
+    plan with the error message. The pipeline must then choose a new exclusive
+    owner; it must never run external and internal VAD on the same chunk.
     """
 
     duration = float(total_duration_seconds or 0.0)
 
-    if not settings.vad_filter:
+    external_vad_enabled = settings.vad_filter if enabled is None else bool(enabled)
+    if not external_vad_enabled:
         return SpeechWindowPlan(
             enabled=False,
             sample_rate=sample_rate,
@@ -175,7 +204,9 @@ def detect_speech_window_plan(
             min_speech_duration_ms=settings.vad_min_speech_duration_ms,
             max_speech_duration_s=settings.vad_max_speech_duration_s,
             min_silence_duration_ms=settings.vad_min_silence_duration_ms,
-            speech_pad_ms=settings.vad_speech_pad_ms,
+            # Padding is owned by _merge_raw_windows so it is applied exactly once
+            # and remains visible in AudioChunk timeline/content metadata.
+            speech_pad_ms=0,
         )
         raw = get_speech_timestamps(audio, vad_options=options, sampling_rate=sample_rate)
         raw_windows = [dict(item) for item in raw]

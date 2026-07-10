@@ -8,6 +8,7 @@ from app.planning.serialization import (
     execution_plan_to_dict,
 )
 from app.planning.validation import ExecutionPlanValidationError, validate_execution_plan
+from app.segmentation.contracts import SegmentationOwner
 
 __all__ = [
     "AudioFacts",
@@ -18,6 +19,7 @@ __all__ = [
     "HardwareFacts",
     "PlanningResult",
     "ResolvedExecutionPlan",
+    "SegmentationOwner",
     "TranscriptionIntent",
     "execution_plan_from_dict",
     "execution_plan_to_dict",

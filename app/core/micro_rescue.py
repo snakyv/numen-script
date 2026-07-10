@@ -401,7 +401,7 @@ class MicroRescueController:
                     patience=1.0,
                     condition_on_previous_text=False,
                     initial_prompt=None,
-                    vad_filter=True,
+                    vad_filter=False,
                     language=policy.file_language,
                 ),
             )

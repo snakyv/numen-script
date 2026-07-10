@@ -165,7 +165,14 @@ class ASROrchestrator:
         chunk_index: int,
         total_chunks: int,
         source: str = "unknown",
+        internal_vad_allowed: bool | None = None,
     ) -> ASRChunkResult:
+        if internal_vad_allowed is None:
+            internal_vad_allowed = bool(
+                self.execution_plan.segmentation.internal_asr_vad_enabled
+                if self.execution_plan is not None
+                else self.runtime.vad_filter
+            )
         explicit_language = None if self.runtime.language == "auto" else self.runtime.language
         language_policy = self.language_window.snapshot(
             explicit_language=explicit_language,
@@ -190,7 +197,7 @@ class ASROrchestrator:
 
         primary_attempt = self._run_attempt(
             chunk_input,
-            options=self._build_primary_strategy(),
+            options=self._build_primary_strategy(internal_vad_allowed),
             attempt_index=1,
             features=features,
             chunk_start_seconds=chunk_start_seconds,
@@ -214,6 +221,7 @@ class ASROrchestrator:
                         drop_overlap_before=drop_overlap_before,
                         chunk_index=chunk_index,
                         total_chunks=total_chunks,
+                        internal_vad_allowed=internal_vad_allowed,
                     )
                     best_attempt = min(attempts, key=self._attempt_rank)
                 else:
@@ -323,9 +331,10 @@ class ASROrchestrator:
         drop_overlap_before: float,
         chunk_index: int,
         total_chunks: int,
+        internal_vad_allowed: bool,
     ) -> ASRAttemptResult:
         final_attempt = attempts[0]
-        strategies = self._build_escalation_strategies(primary_decision)
+        strategies = self._build_escalation_strategies(primary_decision, internal_vad_allowed)
         for retry_number, options in enumerate(strategies, start=1):
             if retry_number > self.retry_budget.max_chunk_retries:
                 break
@@ -406,7 +415,7 @@ class ASROrchestrator:
             stats=stats,
         )
 
-    def _build_primary_strategy(self) -> ASRDecodeOptions:
+    def _build_primary_strategy(self, internal_vad_allowed: bool) -> ASRDecodeOptions:
         if self.cascade_enabled:
             return ASRDecodeOptions(
                 strategy_name="primary_realtime_fast",
@@ -426,7 +435,7 @@ class ASROrchestrator:
                 patience=1.0,
                 condition_on_previous_text=False,
                 initial_prompt=self._build_prompt(include_context=False),
-                vad_filter=self.runtime.vad_filter,
+                vad_filter=internal_vad_allowed,
             )
         return ASRDecodeOptions(
             strategy_name="primary_contextual",
@@ -436,10 +445,14 @@ class ASROrchestrator:
             patience=self.runtime.patience,
             condition_on_previous_text=self.runtime.condition_on_previous_text,
             initial_prompt=self._build_prompt(include_context=True),
-            vad_filter=self.runtime.vad_filter,
+            vad_filter=internal_vad_allowed,
         )
 
-    def _build_escalation_strategies(self, decision: QualityDecision) -> list[ASRDecodeOptions]:
+    def _build_escalation_strategies(
+        self,
+        decision: QualityDecision,
+        internal_vad_allowed: bool,
+    ) -> list[ASRDecodeOptions]:
         retry_beam = self._quality_retry_beam()
         retry_best_of = (
             max(
@@ -460,6 +473,7 @@ class ASROrchestrator:
                 patience=1.0,
                 condition_on_previous_text=False,
                 initial_prompt=self._build_prompt(include_context=False),
+                vad_filter=internal_vad_allowed,
             )
         ]
         # A second strategy is only useful outside strict realtime, or when the
@@ -474,6 +488,7 @@ class ASROrchestrator:
                     patience=1.0,
                     condition_on_previous_text=False,
                     initial_prompt="",
+                    vad_filter=internal_vad_allowed,
                 )
             )
         return strategies

@@ -74,27 +74,41 @@ class SpeechSilenceGap:
 
 @dataclass(slots=True)
 class SpeechWindow:
-    """Speech interval detected before transcription.
-
-    The interval is already padded with speech_pad_ms, while internal_silences
-    preserve safe split candidates from the raw VAD output.
-    """
+    """Padded external-VAD interval with its unpadded speech core."""
 
     start: float
     end: float
     speech_duration_seconds: float
     internal_silences: list[SpeechSilenceGap] = field(default_factory=list)
     source: str = "vad"
+    window_id: str = ""
+    source_window_ids: tuple[str, ...] = ()
+    content_start: float | None = None
+    content_end: float | None = None
 
     @property
     def duration(self) -> float:
         return max(0.0, self.end - self.start)
 
+    @property
+    def effective_content_start(self) -> float:
+        return self.start if self.content_start is None else self.content_start
+
+    @property
+    def effective_content_end(self) -> float:
+        return self.end if self.content_end is None else self.content_end
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "id": self.window_id,
+            "source_window_ids": list(self.source_window_ids),
             "start": self.start,
             "end": self.end,
             "duration": self.duration,
+            "content_start": self.effective_content_start,
+            "content_end": self.effective_content_end,
+            "left_padding": max(0.0, self.effective_content_start - self.start),
+            "right_padding": max(0.0, self.end - self.effective_content_end),
             "speech_duration_seconds": self.speech_duration_seconds,
             "internal_silences": [gap.to_dict() for gap in self.internal_silences],
             "source": self.source,
@@ -237,7 +251,6 @@ class RuntimeSettings:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
 
 
 class QualityDecisionStatus(StrEnum):
@@ -409,7 +422,10 @@ class RetryBudget:
         self.used_job_retries = min(self.max_job_retries, self.used_job_retries + max(0, int(count)))
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self) | {"remaining_job_retries": self.remaining_job_retries, "exhausted": self.exhausted}
+        return asdict(self) | {
+            "remaining_job_retries": self.remaining_job_retries,
+            "exhausted": self.exhausted,
+        }
 
 
 @dataclass(slots=True)
@@ -423,10 +439,14 @@ class RuntimeSpeedState:
     governor_active: bool = False
     activation_reason: str | None = None
 
-    def update(self, *, processed_audio_seconds: float, elapsed_seconds: float, multiplier: float = 1.0) -> None:
+    def update(
+        self, *, processed_audio_seconds: float, elapsed_seconds: float, multiplier: float = 1.0
+    ) -> None:
         self.processed_audio_seconds = max(0.0, float(processed_audio_seconds))
         self.elapsed_seconds = max(0.0, float(elapsed_seconds))
-        self.current_rtf = 0.0 if self.processed_audio_seconds <= 0 else self.elapsed_seconds / self.processed_audio_seconds
+        self.current_rtf = (
+            0.0 if self.processed_audio_seconds <= 0 else self.elapsed_seconds / self.processed_audio_seconds
+        )
         threshold = max(0.01, self.target_rtf * max(0.1, float(multiplier)))
         if self.current_rtf > threshold:
             self.governor_active = True
@@ -904,7 +924,9 @@ class TranscriptResult:
             "prepared_audio_path": self.prepared_audio_path,
             "browser_media_path": self.browser_media_path,
             "summary": self.summary,
-            "pipeline_telemetry": None if self.pipeline_telemetry is None else self.pipeline_telemetry.to_dict(),
+            "pipeline_telemetry": None
+            if self.pipeline_telemetry is None
+            else self.pipeline_telemetry.to_dict(),
             "alignment_report": self.alignment_report,
             "adaptive_strategy": self.adaptive_strategy,
             "segments": [s.to_dict() for s in self.segments],

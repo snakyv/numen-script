@@ -11,7 +11,6 @@ from app.asr.base import ASREngine
 from app.core.exceptions import ASRError
 from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment, TranscriptWord
 
-
 AudioInput = Path | np.ndarray
 
 
@@ -36,7 +35,9 @@ class FasterWhisperEngine(ASREngine):
         try:
             from faster_whisper import WhisperModel
         except Exception as exc:
-            raise ASRError("Не установлен faster-whisper. Выполните: pip install -r requirements.txt") from exc
+            raise ASRError(
+                "Не установлен faster-whisper. Выполните: pip install -r requirements.txt"
+            ) from exc
 
         kwargs: dict[str, Any] = {}
         if self.cpu_threads > 0:
@@ -183,6 +184,7 @@ class FasterWhisperEngine(ASREngine):
             "condition_on_previous_text": bool(kwargs.get("condition_on_previous_text")),
             "initial_prompt_chars": len(str(kwargs.get("initial_prompt") or "")),
             "strategy": "primary" if decode_options is None else decode_options.strategy_name,
+            "vad_filter": bool(kwargs.get("vad_filter")),
         }
         return normalized, detected_language, language_probability, stats
 

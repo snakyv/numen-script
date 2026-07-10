@@ -22,7 +22,7 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 class ManifestStore:
-    VERSION = 5
+    VERSION = 6
 
     def __init__(self, manifest_path: Path) -> None:
         self.manifest_path = manifest_path
@@ -38,6 +38,9 @@ class ManifestStore:
         prepared_audio_fingerprint: str,
         model_identity: str,
         execution_id: str | None,
+        segmentation_owner: str,
+        speech_window_plan_hash: str,
+        chunk_plan_hash: str,
     ) -> dict[str, Any]:
         created = now_utc_iso()
         payload = {
@@ -51,6 +54,9 @@ class ManifestStore:
             "input_fingerprint": execution_plan["input_fingerprint"],
             "prepared_audio_fingerprint": prepared_audio_fingerprint,
             "model_identity": model_identity,
+            "segmentation_owner": segmentation_owner,
+            "speech_window_plan_hash": speech_window_plan_hash,
+            "chunk_plan_hash": chunk_plan_hash,
             "plan_version": execution_plan["plan_version"],
             "planner_version": execution_plan["planner_version"],
             "plan_hash": execution_plan["plan_hash"],

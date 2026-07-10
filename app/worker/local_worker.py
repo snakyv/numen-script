@@ -310,12 +310,23 @@ class LocalTranscriptionWorker:
                     exported_files=saved,
                     run_id=run_id,
                 )
+                export_records = dict(published.exports)
+                segmentation_payload = result.settings.get("segmentation_report")
+                if "segmentation_report" not in export_records and isinstance(segmentation_payload, dict):
+                    export_records["segmentation_report"] = self.artifact_store.save_json(
+                        job.id,
+                        kind="segmentation_report",
+                        payload=segmentation_payload,
+                        filename="segmentation_report.json",
+                        run_id=run_id,
+                        overwrite=True,
+                    )
                 self.repository.complete_run(
                     job.id,
                     run_id,
                     worker_id=self.worker_config.worker_id,
                     result_record=published.result,
-                    export_records=published.exports,
+                    export_records=export_records,
                     segment_count=published.segment_count,
                     profile=result.profile_name,
                     language=result.detected_language,

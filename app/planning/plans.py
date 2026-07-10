@@ -5,9 +5,10 @@ from typing import Any
 
 from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
+from app.segmentation.contracts import SegmentationOwner
 
-PLAN_VERSION = "1"
-PLANNER_VERSION = "execution-planner-v1"
+PLAN_VERSION = "2"
+PLANNER_VERSION = "execution-planner-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +53,8 @@ class PreparationPlan:
 
 @dataclass(frozen=True, slots=True)
 class SegmentationPlan:
-    owner: str
+    owner: SegmentationOwner
+    fallback_owner: SegmentationOwner
     external_vad_enabled: bool
     internal_asr_vad_enabled: bool
     target_chunk_seconds: int

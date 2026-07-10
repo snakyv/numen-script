@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 import logging
 import time
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from app.core.config import AppConfig
 from app.core.models import BenchmarkCaseResult, BenchmarkReport
@@ -89,7 +89,7 @@ class BenchmarkRunner:
         base_config: AppConfig,
         logger: logging.Logger,
         reference_path: Path | str | None,
-    ) -> "BenchmarkRunner":
+    ) -> BenchmarkRunner:
         return cls(base_config, logger, reference=load_reference(reference_path))
 
     def _config_for_case(self, case: BenchmarkCase) -> AppConfig:

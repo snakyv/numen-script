@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.planning.plans import ResolvedExecutionPlan
+from app.segmentation.contracts import SegmentationOwner
 
 
 class ExecutionPlanValidationError(ValueError):
@@ -42,11 +43,31 @@ def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult
     if plan.segmentation.compact_min_chunk_seconds > plan.segmentation.compact_max_chunk_seconds:
         errors.append("compact_min_chunk_seconds must not exceed compact_max_chunk_seconds.")
 
-    if plan.segmentation.external_vad_enabled and plan.segmentation.internal_asr_vad_enabled:
-        warnings.append(
-            "compatibility.double_vad: external speech-window VAD and Faster-Whisper VAD are both enabled; "
-            "Stage 4 will establish a single segmentation owner."
-        )
+    segmentation = plan.segmentation
+    if segmentation.external_vad_enabled and segmentation.internal_asr_vad_enabled:
+        errors.append("External VAD and internal ASR VAD cannot be enabled simultaneously.")
+
+    if segmentation.owner is SegmentationOwner.EXTERNAL_VAD:
+        if not segmentation.external_vad_enabled or segmentation.internal_asr_vad_enabled:
+            errors.append("external_vad owner requires external VAD only.")
+    elif segmentation.owner is SegmentationOwner.INTERNAL_ASR_VAD:
+        if segmentation.external_vad_enabled or not segmentation.internal_asr_vad_enabled:
+            errors.append("internal_asr_vad owner requires internal ASR VAD only.")
+    elif segmentation.owner is SegmentationOwner.FIXED_CHUNKS and (
+        segmentation.external_vad_enabled or segmentation.internal_asr_vad_enabled
+    ):
+        errors.append("fixed_chunks owner cannot enable either VAD.")
+
+    if (
+        segmentation.owner is SegmentationOwner.EXTERNAL_VAD
+        and segmentation.fallback_owner is not SegmentationOwner.INTERNAL_ASR_VAD
+    ):
+        errors.append("External VAD plans must fall back to internal_asr_vad.")
+    if (
+        segmentation.owner is not SegmentationOwner.EXTERNAL_VAD
+        and segmentation.fallback_owner is not segmentation.owner
+    ):
+        errors.append("Non-external segmentation plans must keep the same fallback owner.")
 
     if plan.enrichment.whisperx_alignment and not plan.decoding.word_timestamps:
         warnings.append(

@@ -90,10 +90,13 @@ def test_execution_plan_is_deterministic_immutable_and_hash_verified(tmp_path: P
     assert first.plan.plan_hash == second.plan.plan_hash
     assert len(first.plan.plan_hash) == 64
     assert first.plan.audio_facts.peak_to_mean_db == 18.0
-    assert any("double_vad" in warning for warning in first.plan.warnings)
+    assert first.plan.segmentation.owner.value == "external_vad"
+    assert first.plan.segmentation.external_vad_enabled is True
+    assert first.plan.segmentation.internal_asr_vad_enabled is False
+    assert not any("double_vad" in warning for warning in first.plan.warnings)
 
     with pytest.raises(FrozenInstanceError):
-        first.plan.model.device = "cuda"  # type: ignore[misc]
+        setattr(first.plan.model, "device", "cuda")
 
     payload = execution_plan_to_dict(first.plan)
     restored = execution_plan_from_dict(payload)
@@ -270,6 +273,9 @@ def test_checkpoint_rejects_different_plan_or_input(tmp_path: Path) -> None:
         prepared_audio_fingerprint="d" * 64,
         model_identity="small:cpu:int8:standard",
         execution_id="run-1",
+        segmentation_owner="external_vad",
+        speech_window_plan_hash="e" * 64,
+        chunk_plan_hash="f" * 64,
     )
 
     loaded = load_checkpoint(
@@ -280,8 +286,11 @@ def test_checkpoint_rejects_different_plan_or_input(tmp_path: Path) -> None:
         expected_prepared_audio_fingerprint="d" * 64,
         expected_model_identity="small:cpu:int8:standard",
         expected_execution_id="run-1",
+        expected_segmentation_owner="external_vad",
+        expected_speech_window_plan_hash="e" * 64,
+        expected_chunk_plan_hash="f" * 64,
     )
-    assert loaded["version"] == 4
+    assert loaded["version"] == 5
 
     with pytest.raises(RuntimeError, match="plan hash"):
         load_checkpoint(checkpoint, expected_plan_hash="c" * 64)
@@ -293,6 +302,12 @@ def test_checkpoint_rejects_different_plan_or_input(tmp_path: Path) -> None:
         load_checkpoint(checkpoint, expected_model_identity="large:cuda:float16:batched")
     with pytest.raises(RuntimeError, match="another execution"):
         load_checkpoint(checkpoint, expected_execution_id="run-2")
+    with pytest.raises(RuntimeError, match="segmentation owner"):
+        load_checkpoint(checkpoint, expected_segmentation_owner="internal_asr_vad")
+    with pytest.raises(RuntimeError, match="speech-window plan"):
+        load_checkpoint(checkpoint, expected_speech_window_plan_hash="0" * 64)
+    with pytest.raises(RuntimeError, match="chunk plan"):
+        load_checkpoint(checkpoint, expected_chunk_plan_hash="0" * 64)
 
 
 def test_database_head_contains_execution_plan_columns(tmp_path: Path) -> None:
@@ -349,7 +364,13 @@ def test_worker_persists_plan_before_completing_run(
         profile_name = "balanced"
         detected_language = "en"
         device = "cpu"
-        settings = {"engine": "standard"}
+        settings = {
+            "engine": "standard",
+            "segmentation_report": {
+                "effective_owner": "external_vad",
+                "internal_vad_calls": 0,
+            },
+        }
 
         def to_dict(self) -> dict[str, object]:
             return {"segments": [{"id": 1, "text": "hello"}]}
@@ -396,8 +417,8 @@ def test_worker_persists_plan_before_completing_run(
     completed = repository.get("worker-plan-job")
     assert completed is not None and completed.status == "completed"
     run = repository.list_runs(completed.id)[0]
-    assert run.plan_version == "1"
-    assert run.planner_version == "execution-planner-v1"
+    assert run.plan_version == "2"
+    assert run.planner_version == "execution-planner-v2"
     assert run.plan_hash is not None
     assert run.input_fingerprint is not None
     assert run.execution_plan_artifact_id is not None
@@ -405,6 +426,12 @@ def test_worker_persists_plan_before_completing_run(
         item for item in repository.list_artifacts(completed.id) if item.kind == "execution_plan"
     ]
     assert len(plan_artifacts) == 1
+    segmentation_artifacts = [
+        item for item in repository.list_artifacts(completed.id) if item.kind == "segmentation_report"
+    ]
+    assert len(segmentation_artifacts) == 1
+    stored_report = store.load_json(completed.id, segmentation_artifacts[0].relative_path)
+    assert stored_report["internal_vad_calls"] == 0
     stored_plan = store.load_json(completed.id, plan_artifacts[0].relative_path)
     assert stored_plan["plan_hash"] == run.plan_hash
     repository.close()
@@ -589,6 +616,9 @@ def test_manifest_records_complete_resume_identity(tmp_path: Path) -> None:
         prepared_audio_fingerprint="f" * 64,
         model_identity=planning.plan.model.identity,
         execution_id="run-one",
+        segmentation_owner="external_vad",
+        speech_window_plan_hash="a" * 64,
+        chunk_plan_hash="b" * 64,
     )
 
     assert manifest["version"] == ManifestStore.VERSION
@@ -597,3 +627,6 @@ def test_manifest_records_complete_resume_identity(tmp_path: Path) -> None:
     assert manifest["input_fingerprint"] == planning.plan.input_fingerprint
     assert manifest["prepared_audio_fingerprint"] == "f" * 64
     assert manifest["model_identity"] == planning.plan.model.identity
+    assert manifest["segmentation_owner"] == "external_vad"
+    assert manifest["speech_window_plan_hash"] == "a" * 64
+    assert manifest["chunk_plan_hash"] == "b" * 64

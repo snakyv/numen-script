@@ -27,7 +27,7 @@ from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.diarization.pyannote_diarizer import PyannoteDiarizer
 from app.diarization.speaker_assignment import assign_speakers
 from app.export.exporters import export_all, export_txt, export_txt_with_timestamps
-from app.media.chunker import build_smart_chunk_plan
+from app.media.chunker import build_chunk_plan, build_smart_chunk_plan
 from app.media.decoder import (
     decode_audio_to_float32,
     extract_audio_chunk,
@@ -40,7 +40,7 @@ from app.media.file_utils import build_output_paths, detect_media_kind, ensure_d
 from app.media.preprocessor import prepare_audio_for_transcription
 from app.media.probe import analyze_audio_quality, check_ffmpeg, get_media_duration_seconds
 from app.planning import ExecutionDeviation, ExecutionPlanner, ResolvedExecutionPlan, execution_plan_to_dict
-from app.planning.hashing import fingerprint_file
+from app.planning.hashing import fingerprint_file, hash_mapping
 from app.postprocess.corrections import CorrectionDictionary, build_initial_prompt, load_vocabulary
 from app.postprocess.quality_checker import (
     add_quality_flags,
@@ -52,8 +52,14 @@ from app.postprocess.segment_refiner import refine_segments
 from app.postprocess.sentence_splitter import split_segments_into_sentences
 from app.postprocess.summarizer import build_summary
 from app.postprocess.text_normalizer import normalize_segments_text
+from app.segmentation import (
+    SegmentationOwner,
+    SegmentationReport,
+    reconcile_chunk_boundaries,
+    resolve_segmentation_owner,
+)
 from app.storage.checkpoints import checkpoint_path, load_checkpoint, save_checkpoint
-from app.storage.manifest import ManifestStore, now_utc_iso
+from app.storage.manifest import ManifestStore, now_utc_iso, write_json
 from app.vad.speech_windows import detect_speech_window_plan
 
 
@@ -257,33 +263,13 @@ class LocalTranscriber:
 
         return self._deduplicate_segments(processed)
 
-    @staticmethod
-    def _build_segmentation_report(speech_plan, chunk_plan) -> dict[str, Any]:
-        durations = [float(chunk.duration) for chunk in chunk_plan]
-        return {
-            "speech_windows": None if speech_plan is None else speech_plan.to_dict(),
-            "chunking_mode": (
-                "vad_compact"
-                if any(getattr(chunk, "source", "time") == "vad_compact" for chunk in chunk_plan)
-                else (
-                    "vad"
-                    if any(getattr(chunk, "source", "time") == "vad" for chunk in chunk_plan)
-                    else "time"
-                )
-            ),
-            "chunk_count": len(chunk_plan),
-            "max_chunk_duration_seconds": round(max(durations), 3) if durations else 0.0,
-            "avg_chunk_duration_seconds": round(sum(durations) / len(durations), 3) if durations else 0.0,
-            "sentence_splitter": {"enabled": True},
-            "segment_refiner": {"enabled": True},
-        }
-
     def _reset_output_state(self, paths) -> None:
         remove_directory_silent(paths.checkpoints_dir)
         ensure_directory(paths.checkpoints_dir)
 
         for path in (
             paths.manifest_path,
+            paths.manifest_path.with_name("segmentation_report.json"),
             paths.partial_txt_path,
             paths.partial_txt_timestamps_path,
             paths.txt_path,
@@ -551,7 +537,7 @@ class LocalTranscriber:
                     patience=self.execution_plan.decoding.patience,
                     condition_on_previous_text=False,
                     initial_prompt=self.execution_plan.decoding.initial_prompt,
-                    vad_filter=self.execution_plan.segmentation.internal_asr_vad_enabled,
+                    vad_filter=False,
                     language=self.execution_plan.decoding.language,
                 ),
             )
@@ -710,47 +696,118 @@ class LocalTranscriber:
         model_identity = self.execution_plan.model.identity
         stage_timings.audio_prep_seconds = time.perf_counter() - audio_prep_started
 
+        segmentation = self.execution_plan.segmentation
+        planned_owner = segmentation.owner
+        effective_owner = planned_owner
+        fallback_used = False
+        fallback_reason: str | None = None
+        segmentation_warnings: list[str] = []
+
         vad_started = time.perf_counter()
-        self._emit_event("vad", "Starting VAD speech window detection.")
+        if planned_owner is SegmentationOwner.EXTERNAL_VAD:
+            self._emit_event("vad", "Starting exclusive external VAD speech-window detection.")
+        else:
+            self._emit_event("vad", f"External VAD skipped; owner={planned_owner.value}.")
         speech_plan = detect_speech_window_plan(
             source_audio,
             self.runtime,
             self.execution_plan.preparation.target_sample_rate,
             total_duration_seconds=transcription_duration,
+            enabled=planned_owner is SegmentationOwner.EXTERNAL_VAD,
         )
         stage_timings.vad_seconds = time.perf_counter() - vad_started
 
+        ownership = resolve_segmentation_owner(
+            planned_owner=planned_owner,
+            fallback_owner=segmentation.fallback_owner,
+            speech_plan=speech_plan,
+        )
+        effective_owner = ownership.effective_owner
+        fallback_used = ownership.fallback_used
+        fallback_reason = ownership.fallback_reason
+        if fallback_used:
+            segmentation_warnings.append(
+                "External VAD could not provide usable speech windows; internal ASR VAD owns fallback chunks."
+            )
+            self._record_deviation(
+                stage="segmentation",
+                reason=fallback_reason or "external_vad_failed",
+                original_value=planned_owner.value,
+                effective_value=effective_owner.value,
+            )
+
         chunking_started = time.perf_counter()
         is_realtime_profile = self.execution_plan.model.selected_profile == "realtime_quality"
-        segmentation = self.execution_plan.segmentation
         chunking_mode = (
-            "vad_compact" if is_realtime_profile and segmentation.compact_chunking_enabled else "vad"
+            "vad_compact"
+            if effective_owner is SegmentationOwner.EXTERNAL_VAD
+            and is_realtime_profile
+            and segmentation.compact_chunking_enabled
+            else "vad"
         )
         max_speech_window_seconds = (
-            min(float(segmentation.compact_max_chunk_seconds), float(segmentation.target_chunk_seconds))
+            min(
+                float(segmentation.compact_max_chunk_seconds),
+                float(segmentation.target_chunk_seconds),
+            )
             if chunking_mode == "vad_compact"
             else min(30.0, float(segmentation.max_chunk_seconds or 30.0))
         )
-        self._emit_event("chunking", f"Splitting audio into smart VAD-aware chunks ({chunking_mode}).")
-        chunk_plan = build_smart_chunk_plan(
-            transcription_duration,
-            segmentation.target_chunk_seconds,
-            segmentation.overlap_seconds,
-            speech_plan=speech_plan,
-            max_speech_window_seconds=max_speech_window_seconds,
-            min_chunk_seconds=float(segmentation.compact_min_chunk_seconds)
-            if chunking_mode == "vad_compact"
-            else 0.75,
-            merge_gap_seconds=max(0.4, segmentation.min_silence_duration_ms / 1000.0),
-            chunking_mode=chunking_mode,
-            compact_merge_gap_seconds=segmentation.compact_merge_gap_seconds,
-            compact_max_chunk_seconds=segmentation.compact_max_chunk_seconds,
-        )
+        if effective_owner is SegmentationOwner.EXTERNAL_VAD:
+            self._emit_event(
+                "chunking",
+                f"Building boundary-safe external-VAD chunks ({chunking_mode}).",
+            )
+            chunk_plan = build_smart_chunk_plan(
+                transcription_duration,
+                segmentation.target_chunk_seconds,
+                segmentation.overlap_seconds,
+                speech_plan=speech_plan,
+                max_speech_window_seconds=max_speech_window_seconds,
+                min_chunk_seconds=(
+                    float(segmentation.compact_min_chunk_seconds) if chunking_mode == "vad_compact" else 0.75
+                ),
+                merge_gap_seconds=max(
+                    0.4,
+                    segmentation.min_silence_duration_ms / 1000.0,
+                ),
+                chunking_mode=chunking_mode,
+                compact_merge_gap_seconds=segmentation.compact_merge_gap_seconds,
+                compact_max_chunk_seconds=segmentation.compact_max_chunk_seconds,
+                owner=effective_owner,
+            )
+        else:
+            self._emit_event(
+                "chunking",
+                f"Building fixed chunks owned by {effective_owner.value}.",
+            )
+            chunk_plan = build_chunk_plan(
+                transcription_duration,
+                segmentation.target_chunk_seconds,
+                segmentation.overlap_seconds,
+                owner=effective_owner,
+            )
         stage_timings.chunking_seconds = time.perf_counter() - chunking_started
-        segmentation_report = self._build_segmentation_report(speech_plan, chunk_plan)
+
+        speech_window_plan_hash = hash_mapping({"speech_window_plan": speech_plan.to_dict()})
+        chunk_plan_hash = hash_mapping({"chunks": [chunk.to_dict() for chunk in chunk_plan]})
+        segmentation_report = SegmentationReport.build(
+            planned_owner=planned_owner,
+            effective_owner=effective_owner,
+            audio_duration_seconds=transcription_duration,
+            speech_plan=speech_plan,
+            chunks=chunk_plan,
+            padding_seconds=segmentation.speech_padding_seconds,
+            configured_overlap_seconds=segmentation.overlap_seconds,
+            speech_window_plan_hash=speech_window_plan_hash,
+            chunk_plan_hash=chunk_plan_hash,
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
+            warnings=segmentation_warnings,
+        )
         self._emit_event(
             "chunking",
-            f"Chunk plan ready: {len(chunk_plan)} chunk(s), mode={segmentation_report.get('chunking_mode', 'unknown')}.",
+            f"Chunk plan ready: {len(chunk_plan)} chunk(s), owner={effective_owner.value}.",
         )
 
         safe_input_display = input_file.name if self.config.privacy_mode else str(input_file)
@@ -800,6 +857,12 @@ class LocalTranscriber:
                     raise RuntimeError("Resume refused: prepared audio differs from the manifest.")
                 if candidate_manifest.get("model_identity") != model_identity:
                     raise RuntimeError("Resume refused: model identity differs from the manifest.")
+                if candidate_manifest.get("segmentation_owner") != effective_owner.value:
+                    raise RuntimeError("Resume refused: segmentation owner differs from the manifest.")
+                if candidate_manifest.get("speech_window_plan_hash") != speech_window_plan_hash:
+                    raise RuntimeError("Resume refused: speech-window plan differs from the manifest.")
+                if candidate_manifest.get("chunk_plan_hash") != chunk_plan_hash:
+                    raise RuntimeError("Resume refused: chunk plan differs from the manifest.")
                 resume_manifest = candidate_manifest
 
         if resume_manifest is not None:
@@ -818,6 +881,9 @@ class LocalTranscriber:
                     expected_prepared_audio_fingerprint=prepared_audio_fingerprint,
                     expected_model_identity=model_identity,
                     expected_execution_id=self.execution_id,
+                    expected_segmentation_owner=effective_owner.value,
+                    expected_speech_window_plan_hash=speech_window_plan_hash,
+                    expected_chunk_plan_hash=chunk_plan_hash,
                 )
                 for data in payload.get("segments", []):
                     all_segments.append(_segment_from_dict(data))
@@ -830,6 +896,7 @@ class LocalTranscriber:
                 asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
                 if stats:
                     chunk_telemetry.append({"index": int(entry["index"]), **stats})
+                    segmentation_report.register_chunk_stats(stats)
                 start_idx = int(entry["index"]) + 1
             self.logger.info("Resume: starting from chunk %d", start_idx)
             self._emit_event("preparing", f"Resume enabled: starting from chunk {start_idx + 1}.")
@@ -851,14 +918,28 @@ class LocalTranscriber:
                 prepared_audio_fingerprint=prepared_audio_fingerprint,
                 model_identity=model_identity,
                 execution_id=self.execution_id,
+                segmentation_owner=effective_owner.value,
+                speech_window_plan_hash=speech_window_plan_hash,
+                chunk_plan_hash=chunk_plan_hash,
                 chunks=[
                     {
                         "index": c.index,
                         "start": c.start,
                         "duration": c.duration,
                         "drop_overlap_before": c.drop_overlap_before,
-                        "source": c.source,
+                        "source": c.source.value,
                         "speech_window_index": c.speech_window_index,
+                        "timeline_start": c.timeline_start,
+                        "timeline_end": c.timeline_end,
+                        "content_start": c.content_start,
+                        "content_end": c.content_end,
+                        "left_padding": c.left_padding,
+                        "right_padding": c.right_padding,
+                        "overlap_left": c.overlap_left,
+                        "overlap_right": c.overlap_right,
+                        "segmentation_owner": c.segmentation_owner.value,
+                        "internal_vad_allowed": c.internal_vad_allowed,
+                        "source_window_ids": list(c.source_window_ids),
                         "status": "pending",
                         "segment_count": 0,
                         "speech_windows_count": 0,
@@ -961,7 +1042,8 @@ class LocalTranscriber:
                         speech_duration=speech_duration,
                         chunk_index=idx,
                         total_chunks=total_chunks,
-                        source=chunk.source,
+                        source=chunk.source.value,
+                        internal_vad_allowed=chunk.internal_vad_allowed,
                     )
                     segments = self._postprocess_segments(
                         chunk_result.segments,
@@ -976,6 +1058,7 @@ class LocalTranscriber:
                     asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
                     stage_timings.add_from_chunk_stats(stats)
                     chunk_telemetry.append({"index": chunk.index, **stats})
+                    segmentation_report.register_chunk_stats(stats)
 
                     if detected_language and first_language is None:
                         first_language = detected_language
@@ -998,6 +1081,9 @@ class LocalTranscriber:
                         prepared_audio_fingerprint=prepared_audio_fingerprint,
                         model_identity=model_identity,
                         execution_id=self.execution_id,
+                        segmentation_owner=effective_owner.value,
+                        speech_window_plan_hash=speech_window_plan_hash,
+                        chunk_plan_hash=chunk_plan_hash,
                     )
                     entry = manifest["chunks"][idx]
                     entry.update(
@@ -1038,9 +1124,20 @@ class LocalTranscriber:
                     remove_file_silent(chunk_file)
 
             postprocess_started = time.perf_counter()
-            self._emit_event("postprocess", "Merging chunk transcripts and removing duplicate segments.")
+            self._emit_event(
+                "postprocess",
+                "Reconciling chunk boundaries before semantic post-processing.",
+            )
+            reconciled_segments, reconciliation_stats = reconcile_chunk_boundaries(
+                all_segments,
+                audio_duration_seconds=transcription_duration,
+            )
+            segmentation_report.boundary_duplicates_removed = reconciliation_stats.duplicate_segments_removed
+            segmentation_report.boundary_prefix_words_removed = reconciliation_stats.prefix_words_removed
+            segmentation_report.timestamp_repairs = reconciliation_stats.timestamp_repairs
+            segmentation_report.validate_runtime_invariants()
             merged_segments = self._postprocess_segments(
-                self._deduplicate_segments(all_segments),
+                reconciled_segments,
                 split_sentences=True,
                 refine=True,
                 respect_speaker=False,
@@ -1312,7 +1409,7 @@ class LocalTranscriber:
                     pipeline_telemetry=pipeline_telemetry,
                     diarization_report=diarization_report,
                     alignment_report=alignment_report,
-                    segmentation_report=segmentation_report,
+                    segmentation_report=segmentation_report.to_dict(),
                     micro_rescue_report=micro_rescue_report,
                 ),
                 created_at_utc=now_utc_iso(),
@@ -1334,6 +1431,9 @@ class LocalTranscriber:
             export_started = time.perf_counter()
             self._emit_event("exporting", "Writing transcript exports to disk.")
             saved = export_all(result, paths, self.config)
+            segmentation_report_path = paths.manifest_path.with_name("segmentation_report.json")
+            write_json(segmentation_report_path, segmentation_report.to_dict())
+            saved["segmentation_report"] = segmentation_report_path
             stage_timings.export_seconds = time.perf_counter() - export_started
             if audio_preparation and audio_preparation.prepared_audio_path:
                 saved["prepared_audio"] = Path(audio_preparation.prepared_audio_path)
@@ -1349,7 +1449,7 @@ class LocalTranscriber:
             manifest["chunk_telemetry"] = chunk_telemetry
             manifest["diarization_report"] = diarization_report
             manifest["alignment_report"] = alignment_report
-            manifest["segmentation_report"] = segmentation_report
+            manifest["segmentation_report"] = segmentation_report.to_dict()
             manifest["micro_rescue_report"] = micro_rescue_report
             manifest["adaptive_strategy"] = (
                 None if self.config.adaptive_strategy is None else self.config.adaptive_strategy.to_dict()

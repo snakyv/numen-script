@@ -23,6 +23,7 @@ from app.planning.plans import (
     SegmentationPlan,
 )
 from app.planning.validation import validate_execution_plan
+from app.segmentation.contracts import SegmentationOwner
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,17 +80,19 @@ class ExecutionPlanner:
         hardware_facts = HardwareFacts.from_resources(hardware_resources)
         intent = TranscriptionIntent.from_config(config)
 
-        external_vad_enabled = bool(runtime.vad_filter)
-        internal_vad_enabled = bool(runtime.vad_filter)
-        owner = (
-            "compatibility_dual_vad"
-            if external_vad_enabled and internal_vad_enabled
-            else "external_vad"
-            if external_vad_enabled
-            else "internal_asr_vad"
-            if internal_vad_enabled
-            else "fixed_time"
-        )
+        # External VAD owns normal speech-window segmentation. Faster-Whisper
+        # internal VAD is reserved exclusively for a runtime fallback when the
+        # external detector cannot produce a usable plan.
+        if runtime.vad_filter:
+            owner = SegmentationOwner.EXTERNAL_VAD
+            fallback_owner = SegmentationOwner.INTERNAL_ASR_VAD
+            external_vad_enabled = True
+            internal_vad_enabled = False
+        else:
+            owner = SegmentationOwner.FIXED_CHUNKS
+            fallback_owner = SegmentationOwner.FIXED_CHUNKS
+            external_vad_enabled = False
+            internal_vad_enabled = False
 
         candidate = ResolvedExecutionPlan(
             plan_version=PLAN_VERSION,
@@ -123,6 +126,7 @@ class ExecutionPlanner:
             ),
             segmentation=SegmentationPlan(
                 owner=owner,
+                fallback_owner=fallback_owner,
                 external_vad_enabled=external_vad_enabled,
                 internal_asr_vad_enabled=internal_vad_enabled,
                 target_chunk_seconds=runtime.chunk_length_seconds,

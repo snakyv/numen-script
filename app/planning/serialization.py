@@ -16,6 +16,7 @@ from app.planning.plans import (
     ResolvedExecutionPlan,
     SegmentationPlan,
 )
+from app.segmentation.contracts import SegmentationOwner
 
 
 class ExecutionPlanIntegrityError(ValueError):
@@ -42,6 +43,12 @@ def execution_plan_from_dict(
     persistence_payload = dict(payload["persistence"])
     persistence_payload["export_formats"] = tuple(persistence_payload.get("export_formats", ()))
 
+    segmentation_payload = dict(payload["segmentation"])
+    segmentation_payload["owner"] = SegmentationOwner(segmentation_payload["owner"])
+    segmentation_payload["fallback_owner"] = SegmentationOwner(
+        segmentation_payload.get("fallback_owner", segmentation_payload["owner"])
+    )
+
     plan = ResolvedExecutionPlan(
         plan_version=str(payload["plan_version"]),
         planner_version=str(payload["planner_version"]),
@@ -51,7 +58,7 @@ def execution_plan_from_dict(
         intent=TranscriptionIntent(**dict(payload["intent"])),
         model=ModelPlan(**dict(payload["model"])),
         preparation=PreparationPlan(**dict(payload["preparation"])),
-        segmentation=SegmentationPlan(**dict(payload["segmentation"])),
+        segmentation=SegmentationPlan(**segmentation_payload),
         decoding=DecodingPlan(**dict(payload["decoding"])),
         repair=RepairPlan(**dict(payload["repair"])),
         enrichment=EnrichmentPlan(**dict(payload["enrichment"])),

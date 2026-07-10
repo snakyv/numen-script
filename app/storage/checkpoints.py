@@ -6,7 +6,7 @@ from typing import Any
 from app.core.models import TranscriptSegment
 from app.storage.manifest import read_json, write_json
 
-CHECKPOINT_VERSION = 4
+CHECKPOINT_VERSION = 5
 
 
 def checkpoint_path(checkpoints_dir: Path, index: int) -> Path:
@@ -28,6 +28,9 @@ def save_checkpoint(
     prepared_audio_fingerprint: str,
     model_identity: str,
     execution_id: str | None,
+    segmentation_owner: str,
+    speech_window_plan_hash: str,
+    chunk_plan_hash: str,
 ) -> None:
     write_json(
         path,
@@ -40,6 +43,9 @@ def save_checkpoint(
             "prepared_audio_fingerprint": prepared_audio_fingerprint,
             "model_identity": model_identity,
             "execution_id": execution_id,
+            "segmentation_owner": segmentation_owner,
+            "speech_window_plan_hash": speech_window_plan_hash,
+            "chunk_plan_hash": chunk_plan_hash,
             "detected_language": detected_language,
             "language_probability": language_probability,
             "speech_windows_count": speech_windows_count,
@@ -58,6 +64,9 @@ def load_checkpoint(
     expected_prepared_audio_fingerprint: str | None = None,
     expected_model_identity: str | None = None,
     expected_execution_id: str | None = None,
+    expected_segmentation_owner: str | None = None,
+    expected_speech_window_plan_hash: str | None = None,
+    expected_chunk_plan_hash: str | None = None,
 ) -> dict[str, Any]:
     payload = read_json(path)
     if int(payload.get("version", 0) or 0) != CHECKPOINT_VERSION:
@@ -80,4 +89,16 @@ def load_checkpoint(
         raise RuntimeError(f"Checkpoint model identity mismatch: {path}")
     if expected_execution_id is not None and payload.get("execution_id") != expected_execution_id:
         raise RuntimeError(f"Checkpoint belongs to another execution attempt: {path}")
+    if (
+        expected_segmentation_owner is not None
+        and payload.get("segmentation_owner") != expected_segmentation_owner
+    ):
+        raise RuntimeError(f"Checkpoint segmentation owner mismatch: {path}")
+    if (
+        expected_speech_window_plan_hash is not None
+        and payload.get("speech_window_plan_hash") != expected_speech_window_plan_hash
+    ):
+        raise RuntimeError(f"Checkpoint speech-window plan mismatch: {path}")
+    if expected_chunk_plan_hash is not None and payload.get("chunk_plan_hash") != expected_chunk_plan_hash:
+        raise RuntimeError(f"Checkpoint chunk plan mismatch: {path}")
     return payload
