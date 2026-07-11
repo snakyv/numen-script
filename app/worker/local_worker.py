@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import signal
@@ -246,21 +247,26 @@ class LocalTranscriptionWorker:
 
                 job_config = self._build_job_config(job)
                 job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
-                transcriber = LocalTranscriber(
-                    job_config,
-                    job_logger,
-                    event_callback=lambda stage, message: self._record_pipeline_event(
+                transcriber_kwargs = {
+                    "event_callback": lambda stage, message: self._record_pipeline_event(
                         job.id,
                         run_id,
                         stage,
                         message,
                     ),
-                    plan_callback=lambda plan: self._persist_execution_plan(
+                    "plan_callback": lambda plan: self._persist_execution_plan(
                         job.id,
                         run_id,
                         plan,
                     ),
-                    execution_id=run_id,
+                    "execution_id": run_id,
+                }
+                if "cancellation_check" in inspect.signature(LocalTranscriber).parameters:
+                    transcriber_kwargs["cancellation_check"] = lambda: self._job_was_cancelled(job.id)
+                transcriber = LocalTranscriber(
+                    job_config,
+                    job_logger,
+                    **transcriber_kwargs,
                 )
 
                 if self._job_was_cancelled(job.id):
@@ -312,12 +318,22 @@ class LocalTranscriptionWorker:
                 )
                 export_records = dict(published.exports)
                 segmentation_payload = result.settings.get("segmentation_report")
+                repair_payload = result.settings.get("repair_report")
                 if "segmentation_report" not in export_records and isinstance(segmentation_payload, dict):
                     export_records["segmentation_report"] = self.artifact_store.save_json(
                         job.id,
                         kind="segmentation_report",
                         payload=segmentation_payload,
                         filename="segmentation_report.json",
+                        run_id=run_id,
+                        overwrite=True,
+                    )
+                if "repair_report" not in export_records and isinstance(repair_payload, dict):
+                    export_records["repair_report"] = self.artifact_store.save_json(
+                        job.id,
+                        kind="repair_report",
+                        payload=repair_payload,
+                        filename="repair_report.json",
                         run_id=run_id,
                         overwrite=True,
                     )

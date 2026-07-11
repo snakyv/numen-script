@@ -26,6 +26,14 @@ from app.core.models import (
 from app.planning import ResolvedExecutionPlan
 from app.postprocess.quality_checker import evaluate_chunk_quality, segment_risk_score
 from app.postprocess.text_normalizer import normalize_text
+from app.repair import (
+    RepairAction,
+    RepairCancelledError,
+    RepairCandidate,
+    RepairCoordinator,
+    RepairOutcome,
+    RepairStatePersistenceError,
+)
 
 
 class ASROrchestrator:
@@ -54,6 +62,7 @@ class ASROrchestrator:
         base_initial_prompt: str | None = None,
         event_callback: Callable[[str, str], None] | None = None,
         execution_plan: ResolvedExecutionPlan | None = None,
+        repair_coordinator: RepairCoordinator | None = None,
         max_context_chars: int = 900,
         max_context_segments: int = 8,
     ) -> None:
@@ -64,6 +73,9 @@ class ASROrchestrator:
         self.base_initial_prompt = normalize_text(base_initial_prompt or "") or None
         self.event_callback = event_callback
         self.execution_plan = execution_plan
+        self.repair_coordinator = repair_coordinator
+        if self.repair_coordinator is None and execution_plan is not None:
+            self.repair_coordinator = RepairCoordinator(execution_plan=execution_plan)
         self.max_context_chars = max_context_chars
         self.clean_context: deque[str] = deque(maxlen=max_context_segments)
         self.previous_clean_language: str | None = None
@@ -109,32 +121,36 @@ class ASROrchestrator:
                 else float(getattr(config, "realtime_target_rtf", 0.85) or 0.85),
             )
         )
-        self.retry_budget = RetryBudget(
-            max_chunk_retries=max(
-                0,
-                repair.max_chunk_retries_per_chunk
-                if repair is not None
-                else int(getattr(config, "realtime_max_orchestrator_retries_per_chunk", 1) or 0),
-            ),
-            max_job_retries=max(
-                0,
-                repair.max_chunk_retries_per_job
-                if repair is not None
-                else int(getattr(config, "realtime_max_orchestrator_retries_per_job", 2) or 0),
-            ),
-            retry_only_danger=(
-                repair.retry_only_danger
-                if repair is not None
-                else bool(getattr(config, "realtime_retry_only_danger", True))
-            ),
-        )
-        if not self.cascade_enabled:
-            # Non-realtime profiles keep the previous quality-oriented behavior.
+        if self.repair_coordinator is not None:
+            # Compatibility alias for existing telemetry and tests. The object is
+            # the single global budget shared with slice repair.
+            self.retry_budget = self.repair_coordinator.budget
+        else:
             self.retry_budget = RetryBudget(
-                max_chunk_retries=3,
-                max_job_retries=999,
-                retry_only_danger=False,
+                max_chunk_retries=max(
+                    0,
+                    repair.max_chunk_retries_per_chunk
+                    if repair is not None
+                    else int(getattr(config, "realtime_max_orchestrator_retries_per_chunk", 1) or 0),
+                ),
+                max_job_retries=max(
+                    0,
+                    repair.max_chunk_retries_per_job
+                    if repair is not None
+                    else int(getattr(config, "realtime_max_orchestrator_retries_per_job", 2) or 0),
+                ),
+                retry_only_danger=(
+                    repair.retry_only_danger
+                    if repair is not None
+                    else bool(getattr(config, "realtime_retry_only_danger", True))
+                ),
             )
+            if not self.cascade_enabled:
+                self.retry_budget = RetryBudget(
+                    max_chunk_retries=3,
+                    max_job_retries=999,
+                    retry_only_danger=False,
+                )
 
     def current_language_policy(self) -> dict[str, Any]:
         """Return the current dynamic language-policy snapshot for downstream stages."""
@@ -195,9 +211,10 @@ class ASROrchestrator:
         chunk_started = time.perf_counter()
         attempts: list[ASRAttemptResult] = []
 
+        primary_options = self._build_primary_strategy(internal_vad_allowed)
         primary_attempt = self._run_attempt(
             chunk_input,
-            options=self._build_primary_strategy(internal_vad_allowed),
+            options=primary_options,
             attempt_index=1,
             features=features,
             chunk_start_seconds=chunk_start_seconds,
@@ -205,38 +222,152 @@ class ASROrchestrator:
         )
         attempts.append(primary_attempt)
         final_attempt = primary_attempt
-        best_attempt = primary_attempt
 
-        match str(primary_attempt.decision.status):
-            case "PASS" | "REVIEW_ONLY" | "MICRO_RESCUE_CANDIDATE" | "SILENCE_DROP":
-                final_attempt = primary_attempt
-            case "NEEDS_RETRY":
-                if self._should_escalate(primary_attempt.decision):
-                    final_attempt = self._run_escalation_attempts(
-                        chunk_input=chunk_input,
-                        attempts=attempts,
-                        primary_decision=primary_attempt.decision,
+        if self.repair_coordinator is not None:
+            chunk_id = f"chunk:{chunk_index:06d}"
+            primary_candidate = self.repair_coordinator.candidate_from_attempt(
+                chunk_id=chunk_id,
+                attempt=primary_attempt,
+                features=features,
+                action=RepairAction.PRIMARY_DECODE,
+                parent_candidate_id=None,
+                decode_options=primary_options.to_dict(),
+            )
+            candidates = [primary_candidate]
+            attempt_by_candidate = {primary_candidate.candidate_id: primary_attempt}
+            instructions = self.repair_coordinator.chunk_instructions(
+                primary_candidate,
+                internal_vad_allowed=internal_vad_allowed,
+                retry_beam_size=self._quality_retry_beam(),
+                retry_best_of=max(1, self.execution_plan.repair.escalation_best_of),
+                initial_prompt=self._build_prompt(include_context=False),
+            )
+            for instruction in instructions:
+                authorization = self.repair_coordinator.authorize(
+                    instruction,
+                    speed_governor_active=self.speed_governor_active,
+                )
+                if (
+                    not authorization.allowed
+                    and authorization.blocked_reason == "already_completed"
+                    and authorization.existing_candidate_id is not None
+                ):
+                    existing_candidate = self.repair_coordinator.candidate_by_id(
+                        authorization.existing_candidate_id
+                    )
+                    if existing_candidate is None:
+                        raise RuntimeError(
+                            "Repair resume state referenced a missing completed candidate."
+                        )
+                    existing_attempt = self._attempt_from_repair_candidate(existing_candidate)
+                    attempts.append(existing_attempt)
+                    candidates.append(existing_candidate)
+                    attempt_by_candidate[existing_candidate.candidate_id] = existing_attempt
+                    if existing_candidate.outcome in {
+                        RepairOutcome.ACCEPTED,
+                        RepairOutcome.CONFIRMED_SILENCE,
+                    }:
+                        break
+                    continue
+                if not authorization.allowed or authorization.reservation is None:
+                    primary_attempt.decision.retry_blocked_reason = (
+                        authorization.blocked_reason or "global_repair_budget"
+                    )
+                    break
+                attempt_started = time.perf_counter()
+                try:
+                    self.repair_coordinator.ensure_not_cancelled()
+                    options = instruction.to_decode_options()
+                    attempt = self._run_attempt(
+                        chunk_input,
+                        options=options,
+                        attempt_index=len(attempts) + 1,
                         features=features,
                         chunk_start_seconds=chunk_start_seconds,
                         drop_overlap_before=drop_overlap_before,
-                        chunk_index=chunk_index,
-                        total_chunks=total_chunks,
-                        internal_vad_allowed=internal_vad_allowed,
                     )
-                    best_attempt = min(attempts, key=self._attempt_rank)
-                else:
-                    primary_attempt.decision.retry_blocked_reason = self._retry_block_reason(
-                        primary_attempt.decision
+                    attempts.append(attempt)
+                    candidate = self.repair_coordinator.candidate_from_attempt(
+                        chunk_id=chunk_id,
+                        attempt=attempt,
+                        features=features,
+                        action=instruction.action,
+                        parent_candidate_id=instruction.parent_candidate_id,
+                        reason=instruction.reason,
+                        decode_options=options.to_dict(),
                     )
+                    self.repair_coordinator.commit_attempt(
+                        reservation=authorization.reservation,
+                        candidate=candidate,
+                        wall_seconds=time.perf_counter() - attempt_started,
+                        instruction=instruction,
+                    )
+                    candidates.append(candidate)
+                    attempt_by_candidate[candidate.candidate_id] = attempt
+                    if candidate.outcome in {
+                        RepairOutcome.ACCEPTED,
+                        RepairOutcome.CONFIRMED_SILENCE,
+                    }:
+                        break
+                except RepairStatePersistenceError:
+                    # The ASR attempt and budget commit succeeded in memory. Rolling
+                    # the reservation back here would corrupt accounting and allow a
+                    # duplicate paid retry on resume. Fail the run instead.
+                    raise
+                except RepairCancelledError:
+                    if self.repair_coordinator.budget.is_pending(authorization.reservation):
+                        self.repair_coordinator.rollback_attempt(
+                            reservation=authorization.reservation,
+                            explanation="Repair reservation released after cancellation.",
+                        )
+                    raise
+                except Exception as exc:
+                    if self.repair_coordinator.budget.is_pending(authorization.reservation):
+                        self.repair_coordinator.rollback_attempt(
+                            reservation=authorization.reservation,
+                            explanation=f"Repair attempt failed: {type(exc).__name__}: {exc}",
+                        )
+                    self.logger.debug("Unified repair attempt failed", exc_info=True)
+                    continue
+            selection = self.repair_coordinator.select(chunk_id=chunk_id, candidates=candidates)
+            final_attempt = attempt_by_candidate[selection.selected.candidate_id]
+            selected_repair_outcome = selection.final_outcome
+        else:
+            selected_repair_outcome = None
+            best_attempt = primary_attempt
+            match str(primary_attempt.decision.status):
+                case "PASS" | "REVIEW_ONLY" | "MICRO_RESCUE_CANDIDATE" | "SILENCE_DROP":
                     final_attempt = primary_attempt
-            case _:
-                final_attempt = primary_attempt
+                case "NEEDS_RETRY":
+                    if self._should_escalate(primary_attempt.decision):
+                        final_attempt = self._run_escalation_attempts(
+                            chunk_input=chunk_input,
+                            attempts=attempts,
+                            primary_decision=primary_attempt.decision,
+                            features=features,
+                            chunk_start_seconds=chunk_start_seconds,
+                            drop_overlap_before=drop_overlap_before,
+                            chunk_index=chunk_index,
+                            total_chunks=total_chunks,
+                            internal_vad_allowed=internal_vad_allowed,
+                        )
+                        best_attempt = min(attempts, key=self._attempt_rank)
+                    else:
+                        primary_attempt.decision.retry_blocked_reason = self._retry_block_reason(
+                            primary_attempt.decision
+                        )
+                        final_attempt = primary_attempt
+                case _:
+                    final_attempt = primary_attempt
 
-        if self._attempt_rank(best_attempt) < self._attempt_rank(final_attempt):
-            final_attempt = best_attempt
+            if self._attempt_rank(best_attempt) < self._attempt_rank(final_attempt):
+                final_attempt = best_attempt
 
         final_decision = final_attempt.decision
-        dropped_as_silence = str(final_decision.status) == QualityDecisionStatus.SILENCE_DROP.value
+        dropped_as_silence = (
+            selected_repair_outcome is RepairOutcome.CONFIRMED_SILENCE
+            or str(final_decision.status) == QualityDecisionStatus.SILENCE_DROP.value
+        )
         final_segments = [] if dropped_as_silence else list(final_attempt.segments)
         self._apply_final_flags(final_segments, final_decision, len(attempts))
 
@@ -318,6 +449,67 @@ class ASROrchestrator:
             decision=final_decision,
             attempts=attempts,
             dropped_as_silence=dropped_as_silence,
+        )
+
+    @staticmethod
+    def _attempt_from_repair_candidate(candidate: RepairCandidate) -> ASRAttemptResult:
+        outcome_to_status = {
+            RepairOutcome.ACCEPTED: QualityDecisionStatus.PASS,
+            RepairOutcome.CONFIRMED_SILENCE: QualityDecisionStatus.SILENCE_DROP,
+            RepairOutcome.REVIEW_REQUIRED: QualityDecisionStatus.REVIEW_ONLY,
+            RepairOutcome.NEEDS_CHUNK_REPAIR: QualityDecisionStatus.NEEDS_RETRY,
+            RepairOutcome.NEEDS_SLICE_REPAIR: QualityDecisionStatus.MICRO_RESCUE_CANDIDATE,
+            RepairOutcome.NEEDS_LANGUAGE_RETRY: QualityDecisionStatus.NEEDS_RETRY,
+            RepairOutcome.BUDGET_EXHAUSTED: QualityDecisionStatus.REVIEW_ONLY,
+            RepairOutcome.CANCELLED: QualityDecisionStatus.REVIEW_ONLY,
+            RepairOutcome.FAILED: QualityDecisionStatus.REVIEW_ONLY,
+        }
+        status = outcome_to_status[candidate.outcome]
+        evidence = candidate.evidence
+        decision = QualityDecision(
+            status=status,
+            severity=(
+                QualityGateSeverity.PASS
+                if status is QualityDecisionStatus.PASS
+                else QualityGateSeverity.SILENCE_DROP
+                if status is QualityDecisionStatus.SILENCE_DROP
+                else QualityGateSeverity.REVIEW_ONLY
+                if status in {
+                    QualityDecisionStatus.REVIEW_ONLY,
+                    QualityDecisionStatus.MICRO_RESCUE_CANDIDATE,
+                }
+                else QualityGateSeverity.NEEDS_RETRY
+            ),
+            score=evidence.quality_score,
+            reasons=["restored_from_repair_ledger"],
+            flags=list(evidence.quality_flags),
+            avg_logprob=evidence.avg_logprob,
+            no_speech_prob=evidence.no_speech_probability,
+            compression_ratio=evidence.compression_ratio,
+            detected_language=evidence.detected_language,
+            language_probability=evidence.language_probability,
+            word_count=evidence.token_count,
+            repetition_score=evidence.repetition_ratio,
+            retry_recommended=status is QualityDecisionStatus.NEEDS_RETRY,
+            silence_drop=status is QualityDecisionStatus.SILENCE_DROP,
+            danger_retry=status is QualityDecisionStatus.NEEDS_RETRY,
+            review_only=status in {
+                QualityDecisionStatus.REVIEW_ONLY,
+                QualityDecisionStatus.MICRO_RESCUE_CANDIDATE,
+            },
+        )
+        return ASRAttemptResult(
+            attempt_index=candidate.attempt_index,
+            strategy_name=candidate.strategy_name,
+            segments=list(candidate.segments),
+            decision=decision,
+            detected_language=candidate.language,
+            language_probability=candidate.language_probability,
+            stats={
+                "inference_seconds": candidate.processing_seconds,
+                "repair_candidate_id": candidate.candidate_id,
+                "reused_from_repair_state": True,
+            },
         )
 
     def _run_escalation_attempts(
@@ -604,7 +796,7 @@ class ASROrchestrator:
             case "NEEDS_RETRY":
                 status_penalty = 2
             case "SILENCE_DROP":
-                status_penalty = 3
+                status_penalty = 0
             case _:
                 status_penalty = 2
         segment_risk = sum(segment_risk_score(segment) for segment in attempt.segments)

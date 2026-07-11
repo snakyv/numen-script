@@ -88,6 +88,8 @@ def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult
         "escalation_best_of": plan.repair.escalation_best_of,
         "max_chunk_retries_per_chunk": plan.repair.max_chunk_retries_per_chunk,
         "max_chunk_retries_per_job": plan.repair.max_chunk_retries_per_job,
+        "max_language_retries": plan.repair.max_language_retries,
+        "max_total_repair_attempts": plan.repair.max_total_repair_attempts,
         "max_slice_repairs": plan.repair.max_slice_repairs,
         "max_extra_decode_seconds": plan.repair.max_extra_decode_seconds,
         "micro_rescue_max_segment_seconds": plan.repair.micro_rescue_max_segment_seconds,
@@ -102,6 +104,21 @@ def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult
     for name, value in non_negative_values.items():
         if value < 0:
             errors.append(f"{name} must not be negative.")
+
+    if not plan.repair.repair_policy_version:
+        errors.append("repair_policy_version must not be empty.")
+    if plan.repair.max_total_repair_attempts < (
+        plan.repair.max_chunk_retries_per_job
+        + plan.repair.max_slice_repairs
+        + plan.repair.max_language_retries
+    ):
+        warnings.append(
+            "repair.total_budget_is_stricter_than_component_budgets: some planned repairs may be blocked."
+        )
+    if plan.repair.max_total_repair_attempts > 0 and plan.repair.max_extra_decode_seconds <= 0:
+        errors.append("max_extra_decode_seconds must be positive when repair attempts are enabled.")
+    if plan.repair.max_total_repair_attempts > 0 and plan.repair.max_repair_wall_seconds <= 0:
+        errors.append("max_repair_wall_seconds must be positive when repair attempts are enabled.")
 
     if plan.repair.confidence_retry_beam_size is not None and plan.repair.confidence_retry_beam_size < 1:
         errors.append("confidence_retry_beam_size must be at least 1 when configured.")

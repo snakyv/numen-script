@@ -8,16 +8,16 @@ from typing import Any
 from app.core.models import (
     AudioQualityReport,
     ChunkQualityAudioFeatures,
+    MicroRescueCandidate,
     QualityDecision,
     QualityDecisionStatus,
     QualityGateSeverity,
     QualityIssue,
     QualityIssueSeverity,
-    MicroRescueCandidate,
     TargetLanguagePolicy,
     TranscriptSegment,
 )
-
+from app.repair.contracts import TranscriptQualityState
 
 HALLUCINATION_FLAGS = {
     "possible_no_speech_hallucination",
@@ -517,7 +517,7 @@ def evaluate_chunk_quality(
             add_issue(
                 "borderline_silence_hallucination",
                 QualityIssueSeverity.WARNING,
-                f"Weak ASR confidence and elevated silence probability on a short/quiet chunk.",
+                "Weak ASR confidence and elevated silence probability on a short/quiet chunk.",
                 12,
             )
 
@@ -760,6 +760,8 @@ def result_quality_summary(
     segments: list[TranscriptSegment],
     audio_quality: AudioQualityReport | None = None,
     retry_report: dict[str, Any] | None = None,
+    *,
+    repair_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     total_segments = len(segments)
     flag_counts: dict[str, int] = {}
@@ -798,26 +800,64 @@ def result_quality_summary(
 
     review_priority_segments.sort(key=lambda item: item["risk_score"], reverse=True)
 
+    primary_candidates = int((repair_report or {}).get("primary_candidates", 0) or 0)
+    confirmed_silence_chunks = int((repair_report or {}).get("confirmed_silence", 0) or 0)
+    confirmed_silence = bool(
+        total_segments == 0
+        and primary_candidates > 0
+        and confirmed_silence_chunks == primary_candidates
+        and int((repair_report or {}).get("review_required", 0) or 0) == 0
+        and int((repair_report or {}).get("budget_exhausted", 0) or 0) == 0
+    )
     if total_segments == 0:
-        score = 100
+        if confirmed_silence:
+            score = 100
+            quality_state = TranscriptQualityState.NO_SPEECH_CONFIRMED
+        else:
+            score = 0
+            quality_state = TranscriptQualityState.REVIEW_REQUIRED
     else:
-        warning_penalty = low_confidence_segments * 4
-        hallucination_penalty = possible_hallucinations * 9
-        generic_penalty = max(0, flagged_segments - low_confidence_segments - possible_hallucinations) * 2
-        score = max(0, min(100, round(100 - warning_penalty - hallucination_penalty - generic_penalty)))
+        low_confidence_ratio = low_confidence_segments / total_segments
+        hallucination_ratio = possible_hallucinations / total_segments
+        generic_flagged = max(
+            0,
+            flagged_segments - low_confidence_segments - possible_hallucinations,
+        )
+        generic_ratio = generic_flagged / total_segments
+        penalty = (
+            low_confidence_ratio * 25.0
+            + hallucination_ratio * 55.0
+            + generic_ratio * 12.0
+        )
+        score = max(0, min(100, round(100 - penalty)))
+        if possible_hallucinations > 0 or hallucination_ratio >= 0.05:
+            quality_state = TranscriptQualityState.REVIEW_REQUIRED
+        elif flagged_segments > 0:
+            quality_state = TranscriptQualityState.PARTIAL
+        else:
+            quality_state = TranscriptQualityState.COMPLETED
 
     summary: dict[str, Any] = {
         "score": score,
+        "quality_state": quality_state.value,
         "risk_level": _classify_risk_level(score),
         "total_segments": total_segments,
         "flagged_segments": flagged_segments,
         "low_confidence_segments": low_confidence_segments,
         "possible_hallucinations": possible_hallucinations,
+        "flagged_segment_ratio": round(flagged_segments / total_segments, 4) if total_segments else 0.0,
+        "low_confidence_ratio": round(low_confidence_segments / total_segments, 4) if total_segments else 0.0,
+        "hallucination_ratio": round(possible_hallucinations / total_segments, 4) if total_segments else 0.0,
         "quality_flags": flag_counts,
         "review_priority_segments": review_priority_segments[:20],
     }
 
     summary.update(_audio_quality_summary(audio_quality))
+
+    if repair_report is not None:
+        summary["repair_report"] = repair_report
+        summary["repair_policy_version"] = repair_report.get("policy_version")
+        summary["repair_ledger_hash"] = repair_report.get("ledger_hash")
 
     if retry_report is not None:
         summary["retry_report"] = retry_report

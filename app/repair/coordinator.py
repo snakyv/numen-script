@@ -1,0 +1,722 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from typing import Any
+
+from app.core.models import ASRAttemptResult, ChunkQualityAudioFeatures, QualityDecision, TranscriptSegment
+from app.planning import ResolvedExecutionPlan
+from app.repair.budget import UnifiedRepairBudget
+from app.repair.comparator import RepairCandidateComparator
+from app.repair.contracts import (
+    RepairAction,
+    RepairAuthorization,
+    RepairBudgetLimits,
+    RepairCandidate,
+    RepairInstruction,
+    RepairOutcome,
+    RepairReason,
+    RepairReport,
+    RepairReservation,
+    RepairSelection,
+)
+from app.repair.evidence import build_repair_evidence, classify_repair_outcome, infer_repair_reasons
+from app.repair.ledger import RepairLedger
+from app.repair.policy import RepairPolicy
+
+
+class RepairCancelledError(RuntimeError):
+    """Raised when durable job state requests repair cancellation."""
+
+
+class RepairStatePersistenceError(RuntimeError):
+    """Raised after an in-memory repair transition could not be persisted."""
+
+
+class RepairCoordinator:
+    """Single authority for every non-primary ASR call in one job run."""
+
+    def __init__(
+        self,
+        *,
+        execution_plan: ResolvedExecutionPlan,
+        cancellation_check: Callable[[], bool] | None = None,
+        state_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.execution_plan = execution_plan
+        self.policy = RepairPolicy()
+        self.comparator = RepairCandidateComparator()
+        self.ledger = RepairLedger()
+        self.cancellation_check = cancellation_check
+        self.state_callback = state_callback
+        repair = execution_plan.repair
+        max_chunk_repairs = max(0, repair.max_chunk_retries_per_job)
+        max_slice_repairs = max(0, repair.max_slice_repairs)
+        max_language_retries = max(0, getattr(repair, "max_language_retries", 1))
+        max_attempts_per_job = max(
+            0,
+            getattr(
+                repair,
+                "max_total_repair_attempts",
+                max_chunk_repairs + max_slice_repairs + max_language_retries,
+            ),
+        )
+        self.budget = UnifiedRepairBudget(
+            RepairBudgetLimits(
+                max_chunk_repairs=max_chunk_repairs,
+                max_slice_repairs=max_slice_repairs,
+                max_language_retries=max_language_retries,
+                max_attempts_per_chunk=max(1, repair.max_chunk_retries_per_chunk),
+                max_attempts_per_job=max_attempts_per_job,
+                max_extra_audio_seconds=max(0.0, repair.max_extra_decode_seconds),
+                max_wall_seconds=max(0.0, repair.max_repair_wall_seconds),
+            )
+        )
+        self._completed_candidate_ids: set[str] = set()
+        self._candidate_actions: dict[str, RepairAction] = {}
+        self._accepted_candidates: dict[str, str] = {}
+        self._accepted_outcomes: dict[str, RepairOutcome] = {}
+        self._candidates: dict[str, RepairCandidate] = {}
+        self._instruction_results: dict[str, str] = {}
+        self._reservation_instruction_ids: dict[str, str] = {}
+        self._primary_count = 0
+        self._candidate_count = 0
+
+    @property
+    def policy_version(self) -> str:
+        return self.policy.VERSION
+
+    def create_candidate(
+        self,
+        *,
+        chunk_id: str,
+        action: RepairAction,
+        parent_candidate_id: str | None,
+        reason: RepairReason,
+        segments: list[TranscriptSegment] | tuple[TranscriptSegment, ...],
+        decision: QualityDecision,
+        features: ChunkQualityAudioFeatures,
+        language: str | None,
+        language_probability: float | None,
+        decode_options: dict[str, Any],
+        processing_seconds: float,
+        extra_audio_seconds: float,
+        attempt_index: int,
+        strategy_name: str,
+    ) -> RepairCandidate:
+        evidence = build_repair_evidence(segments, decision, features)
+        reasons = infer_repair_reasons(evidence, decision)
+        selected_reason = reason if reason is not RepairReason.NONE else reasons[0]
+        outcome = classify_repair_outcome(evidence, decision)
+        candidate_id = _candidate_id(
+            chunk_id=chunk_id,
+            action=action,
+            parent_candidate_id=parent_candidate_id,
+            strategy_name=strategy_name,
+            attempt_index=attempt_index,
+            segments=segments,
+            evidence=evidence.to_dict(),
+            decode_options=decode_options,
+        )
+        candidate = RepairCandidate(
+            candidate_id=candidate_id,
+            parent_candidate_id=parent_candidate_id,
+            chunk_id=chunk_id,
+            action=action,
+            reason=selected_reason,
+            outcome=outcome,
+            audio_start=features.chunk_start,
+            audio_end=features.chunk_start + max(0.0, features.chunk_duration),
+            model_identity=self.execution_plan.model.identity,
+            decode_options_hash=_hash_payload(decode_options),
+            language=language,
+            language_probability=language_probability,
+            segments=tuple(segments),
+            evidence=evidence,
+            processing_seconds=max(0.0, processing_seconds),
+            extra_audio_seconds=max(0.0, extra_audio_seconds),
+            attempt_index=attempt_index,
+            strategy_name=strategy_name,
+        )
+        existing = self._candidates.get(candidate.candidate_id)
+        if existing is not None:
+            if existing != candidate:
+                raise RuntimeError(
+                    f"Repair candidate hash collision for {candidate.candidate_id}."
+                )
+            return existing
+        if action in {RepairAction.PRIMARY_DECODE, RepairAction.BASELINE_EVALUATION}:
+            self._register_completed_candidate(candidate)
+        return candidate
+
+    def candidate_from_attempt(
+        self,
+        *,
+        chunk_id: str,
+        attempt: ASRAttemptResult,
+        features: ChunkQualityAudioFeatures,
+        action: RepairAction,
+        parent_candidate_id: str | None,
+        reason: RepairReason = RepairReason.NONE,
+        decode_options: dict[str, Any] | None = None,
+    ) -> RepairCandidate:
+        return self.create_candidate(
+            chunk_id=chunk_id,
+            action=action,
+            parent_candidate_id=parent_candidate_id,
+            reason=reason,
+            segments=attempt.segments,
+            decision=attempt.decision,
+            features=features,
+            language=attempt.detected_language,
+            language_probability=attempt.language_probability,
+            decode_options=decode_options or {"strategy_name": attempt.strategy_name},
+            processing_seconds=float(attempt.stats.get("inference_seconds", 0.0) or 0.0),
+            extra_audio_seconds=0.0 if action is RepairAction.PRIMARY_DECODE else features.chunk_duration,
+            attempt_index=attempt.attempt_index,
+            strategy_name=attempt.strategy_name,
+        )
+
+    def chunk_instructions(
+        self,
+        candidate: RepairCandidate,
+        *,
+        internal_vad_allowed: bool,
+        retry_beam_size: int,
+        retry_best_of: int,
+        initial_prompt: str | None,
+    ) -> tuple[RepairInstruction, ...]:
+        return self.policy.build_chunk_instructions(
+            candidate,
+            max_chunk_repairs=max(0, self.execution_plan.repair.max_chunk_retries_per_chunk),
+            internal_vad_allowed=internal_vad_allowed,
+            retry_beam_size=retry_beam_size,
+            retry_best_of=retry_best_of,
+            initial_prompt=initial_prompt,
+        )
+
+    def authorize(
+        self,
+        instruction: RepairInstruction,
+        *,
+        speed_governor_active: bool = False,
+    ) -> RepairAuthorization:
+        self.ensure_not_cancelled()
+        existing_candidate_id = self._instruction_results.get(instruction.instruction_id)
+        if existing_candidate_id is not None:
+            return RepairAuthorization(
+                allowed=False,
+                blocked_reason="already_completed",
+                existing_candidate_id=existing_candidate_id,
+            )
+        if speed_governor_active:
+            snapshot = self.budget.snapshot()
+            self.ledger.append(
+                chunk_id=instruction.chunk_id,
+                action=instruction.action,
+                reason=instruction.reason,
+                candidate_id=None,
+                parent_candidate_id=instruction.parent_candidate_id,
+                budget_before=snapshot,
+                budget_after=snapshot,
+                accepted=False,
+                outcome=RepairOutcome.BUDGET_EXHAUSTED,
+                explanation="Repair blocked because the runtime RTF governor is active.",
+            )
+            self._notify_state_changed()
+            return RepairAuthorization(allowed=False, blocked_reason="rtf_governor_active")
+        expected_wall_seconds = (
+            instruction.audio_seconds
+            * max(0.0, self.execution_plan.repair.target_rtf)
+            * max(1.0, self.execution_plan.repair.rtf_governor_multiplier)
+        )
+        authorization = self.budget.try_reserve(
+            chunk_id=instruction.chunk_id,
+            action=instruction.action,
+            reason=instruction.reason,
+            audio_seconds=instruction.audio_seconds,
+            expected_wall_seconds=expected_wall_seconds,
+        )
+        if authorization.allowed and authorization.reservation is not None:
+            self._reservation_instruction_ids[
+                authorization.reservation.reservation_id
+            ] = instruction.instruction_id
+        if not authorization.allowed:
+            snapshot = self.budget.snapshot()
+            self.ledger.append(
+                chunk_id=instruction.chunk_id,
+                action=instruction.action,
+                reason=instruction.reason,
+                candidate_id=None,
+                parent_candidate_id=instruction.parent_candidate_id,
+                budget_before=snapshot,
+                budget_after=snapshot,
+                accepted=False,
+                outcome=RepairOutcome.BUDGET_EXHAUSTED,
+                explanation=f"Repair blocked by global budget: {authorization.blocked_reason}.",
+            )
+            self._notify_state_changed()
+        return authorization
+
+    def authorize_slice(
+        self,
+        *,
+        chunk_id: str,
+        parent_candidate_id: str,
+        reason: RepairReason,
+        audio_start: float,
+        audio_end: float,
+    ) -> tuple[RepairInstruction, RepairAuthorization]:
+        instruction = RepairInstruction(
+            chunk_id=chunk_id,
+            action=RepairAction.SLICE_REPAIR,
+            reason=reason,
+            strategy_name="slice_repair",
+            parent_candidate_id=parent_candidate_id,
+            audio_start=audio_start,
+            audio_end=audio_end,
+            temperature=0.0,
+            beam_size=self.execution_plan.repair.micro_rescue_beam_size,
+            best_of=self.execution_plan.repair.micro_rescue_best_of,
+            patience=1.0,
+            condition_on_previous_text=False,
+            initial_prompt=None,
+            vad_filter=False,
+            language=None,
+        )
+        authorization = self.authorize(instruction)
+        return instruction, authorization
+
+    def commit_attempt(
+        self,
+        *,
+        reservation: RepairReservation,
+        candidate: RepairCandidate,
+        wall_seconds: float,
+        instruction: RepairInstruction | None = None,
+    ) -> None:
+        self._validate_candidate_registration(candidate)
+        after = self.budget.commit(reservation, wall_seconds=wall_seconds)
+        self._register_completed_candidate(candidate)
+        instruction_id = (
+            instruction.instruction_id
+            if instruction is not None
+            else self._reservation_instruction_ids.get(reservation.reservation_id)
+        )
+        if instruction_id is not None:
+            self._instruction_results[instruction_id] = candidate.candidate_id
+        self._reservation_instruction_ids.pop(reservation.reservation_id, None)
+        self.ledger.append(
+            chunk_id=reservation.chunk_id,
+            action=reservation.action,
+            reason=reservation.reason,
+            candidate_id=candidate.candidate_id,
+            parent_candidate_id=candidate.parent_candidate_id,
+            budget_before=reservation.budget_before,
+            budget_after=after,
+            accepted=False,
+            outcome=candidate.outcome,
+            explanation=f"Executed {candidate.strategy_name}; candidate awaits deterministic comparison.",
+        )
+        self._notify_state_changed()
+        # Cancellation observed after a paid decode must not erase the attempt
+        # from the global budget or durable ledger.
+        self.ensure_not_cancelled()
+
+    def rollback_attempt(
+        self,
+        *,
+        reservation: RepairReservation,
+        explanation: str,
+    ) -> None:
+        after = self.budget.rollback(reservation)
+        self._reservation_instruction_ids.pop(reservation.reservation_id, None)
+        self.ledger.append(
+            chunk_id=reservation.chunk_id,
+            action=reservation.action,
+            reason=reservation.reason,
+            candidate_id=None,
+            parent_candidate_id=None,
+            budget_before=reservation.budget_before,
+            budget_after=after,
+            accepted=False,
+            outcome=RepairOutcome.FAILED,
+            explanation=explanation,
+        )
+        self._notify_state_changed()
+
+    def select(
+        self,
+        *,
+        chunk_id: str,
+        candidates: list[RepairCandidate],
+    ) -> RepairSelection:
+        self.ensure_not_cancelled()
+        uncommitted = [
+            candidate.candidate_id
+            for candidate in candidates
+            if candidate.action
+            in {
+                RepairAction.CHUNK_RETRY,
+                RepairAction.LANGUAGE_RETRY,
+                RepairAction.SLICE_REPAIR,
+            }
+            and candidate.candidate_id not in self._completed_candidate_ids
+        ]
+        if uncommitted:
+            raise RuntimeError(
+                "Repair selection received candidates without a committed budget reservation: "
+                + ", ".join(sorted(uncommitted))
+            )
+        accepted_candidate_id = self._accepted_candidates.get(chunk_id)
+        if accepted_candidate_id is not None:
+            accepted = next(
+                (item for item in candidates if item.candidate_id == accepted_candidate_id),
+                self._candidates.get(accepted_candidate_id),
+            )
+            if accepted is None:
+                raise RuntimeError(
+                    f"Repair selection for {chunk_id!r} references a missing candidate."
+                )
+            return RepairSelection(
+                selected=accepted,
+                candidates=tuple(candidates),
+                final_outcome=self._accepted_outcomes.get(
+                    chunk_id,
+                    self._resolve_final_outcome(accepted),
+                ),
+                explanation="Reused the durable repair selection restored from the ledger.",
+            )
+        provisional = self.comparator.select(candidates)
+        final_outcome = self._resolve_final_outcome(provisional.selected)
+        explanation = provisional.explanation
+        if final_outcome is RepairOutcome.REVIEW_REQUIRED and provisional.selected.outcome in {
+            RepairOutcome.NEEDS_CHUNK_REPAIR,
+            RepairOutcome.NEEDS_SLICE_REPAIR,
+            RepairOutcome.NEEDS_LANGUAGE_RETRY,
+        }:
+            explanation = f"{explanation} Further repair was not justified; human review is required."
+        elif final_outcome is RepairOutcome.BUDGET_EXHAUSTED:
+            explanation = f"{explanation} Global repair budget was exhausted before a terminal candidate was found."
+        selection = RepairSelection(
+            selected=provisional.selected,
+            candidates=provisional.candidates,
+            final_outcome=final_outcome,
+            explanation=explanation,
+        )
+        self._accepted_candidates[chunk_id] = selection.selected.candidate_id
+        self._accepted_outcomes[chunk_id] = final_outcome
+        snapshot = self.budget.snapshot()
+        self.ledger.append(
+            chunk_id=chunk_id,
+            action=(
+                RepairAction.CONFIRM_SILENCE
+                if final_outcome is RepairOutcome.CONFIRMED_SILENCE
+                else RepairAction.REVIEW
+                if final_outcome in {RepairOutcome.REVIEW_REQUIRED, RepairOutcome.BUDGET_EXHAUSTED}
+                else RepairAction.ACCEPT
+            ),
+            reason=selection.selected.reason,
+            candidate_id=selection.selected.candidate_id,
+            parent_candidate_id=selection.selected.parent_candidate_id,
+            budget_before=snapshot,
+            budget_after=snapshot,
+            accepted=True,
+            outcome=final_outcome,
+            explanation=selection.explanation,
+        )
+        self._notify_state_changed()
+        return selection
+
+    def ensure_not_cancelled(self) -> None:
+        if self.cancellation_check is not None and self.cancellation_check():
+            raise RepairCancelledError("Repair cancelled by durable job state.")
+
+    def state_dict(self) -> dict[str, Any]:
+        payload = self._state_payload()
+        payload["state_hash"] = _hash_payload(payload)
+        return payload
+
+    def _state_payload(self) -> dict[str, Any]:
+        return {
+            "policy_version": self.policy_version,
+            "ledger": self.ledger.to_dict(),
+            "ledger_hash": self.ledger.hash,
+            "budget": self.budget.snapshot().to_dict(),
+            "completed_candidate_ids": sorted(self._completed_candidate_ids),
+            "accepted_candidates": dict(sorted(self._accepted_candidates.items())),
+            "accepted_outcomes": {
+                key: value.value for key, value in sorted(self._accepted_outcomes.items())
+            },
+            "candidate_actions": {
+                key: value.value for key, value in sorted(self._candidate_actions.items())
+            },
+            "candidates": {
+                key: value.to_dict(include_segments=True)
+                for key, value in sorted(self._candidates.items())
+            },
+            "instruction_results": dict(sorted(self._instruction_results.items())),
+            "primary_count": self._primary_count,
+            "candidate_count": self._candidate_count,
+        }
+
+    def restore(self, payload: dict[str, Any]) -> None:
+        state = dict(payload)
+        expected_state_hash = state.pop("state_hash", None)
+        if expected_state_hash is None:
+            raise RuntimeError("Repair state hash is missing; resume state may be incomplete.")
+        if str(expected_state_hash) != _hash_payload(state):
+            raise RuntimeError("Repair state hash mismatch; resume state may be corrupted.")
+        policy_version = state.get("policy_version")
+        if policy_version != self.policy_version:
+            raise RuntimeError(
+                f"Repair policy mismatch: checkpoint={policy_version!r}, current={self.policy_version!r}."
+            )
+
+        budget_payload = dict(state.get("budget", {}))
+        if int(budget_payload.get("reservations_active", 0) or 0) != 0:
+            raise RuntimeError("Repair resume state contains an unfinished reservation.")
+        restored_budget = UnifiedRepairBudget(self.budget.limits)
+        restored_budget.restore(budget_payload)
+        restored_ledger = RepairLedger()
+        restored_ledger.restore(dict(state.get("ledger", {})))
+        expected_ledger_hash = state.get("ledger_hash")
+        if expected_ledger_hash is not None and expected_ledger_hash != restored_ledger.hash:
+            raise RuntimeError("Repair ledger hash mismatch during resume.")
+
+        completed_candidate_ids = {
+            str(item) for item in state.get("completed_candidate_ids", [])
+        }
+        accepted_candidates = {
+            str(key): str(value)
+            for key, value in dict(state.get("accepted_candidates", {})).items()
+        }
+        accepted_outcomes = {
+            str(key): RepairOutcome(str(value))
+            for key, value in dict(state.get("accepted_outcomes", {})).items()
+        }
+        candidate_actions = {
+            str(key): RepairAction(str(value))
+            for key, value in dict(state.get("candidate_actions", {})).items()
+        }
+        candidates = {
+            str(key): RepairCandidate.from_dict(dict(value))
+            for key, value in dict(state.get("candidates", {})).items()
+        }
+        instruction_results = {
+            str(key): str(value)
+            for key, value in dict(state.get("instruction_results", {})).items()
+        }
+        primary_count = max(0, int(state.get("primary_count", 0) or 0))
+        candidate_count = max(0, int(state.get("candidate_count", 0) or 0))
+
+        if not set(candidates).issubset(completed_candidate_ids):
+            raise RuntimeError("Repair candidate cache contains unknown candidate IDs.")
+        if not set(instruction_results.values()).issubset(set(candidates)):
+            raise RuntimeError("Repair instruction results reference missing candidates.")
+        if not set(accepted_candidates.values()).issubset(completed_candidate_ids):
+            raise RuntimeError("Repair selections reference incomplete candidates.")
+        if set(accepted_outcomes) != set(accepted_candidates):
+            raise RuntimeError("Repair selection outcomes do not match accepted candidates.")
+        if set(candidate_actions) != completed_candidate_ids:
+            raise RuntimeError("Repair action provenance does not match completed candidates.")
+        if primary_count > candidate_count:
+            raise RuntimeError("Repair state primary candidate count is inconsistent.")
+        if candidate_count != len(completed_candidate_ids):
+            raise RuntimeError("Repair state candidate count does not match completed candidates.")
+        ledger_candidate_ids = {
+            entry.candidate_id for entry in restored_ledger.entries if entry.candidate_id is not None
+        }
+        if not ledger_candidate_ids.issubset(completed_candidate_ids):
+            raise RuntimeError("Repair ledger references incomplete candidates.")
+        if restored_ledger.entries:
+            ledger_budget = restored_ledger.entries[-1].budget_after.to_dict()
+            if ledger_budget != restored_budget.snapshot().to_dict():
+                raise RuntimeError("Repair ledger budget snapshot does not match durable budget state.")
+
+        self.budget = restored_budget
+        self.ledger = restored_ledger
+        self._completed_candidate_ids = completed_candidate_ids
+        self._accepted_candidates = accepted_candidates
+        self._accepted_outcomes = accepted_outcomes
+        self._candidate_actions = candidate_actions
+        self._candidates = candidates
+        self._instruction_results = instruction_results
+        self._reservation_instruction_ids.clear()
+        self._primary_count = primary_count
+        self._candidate_count = candidate_count
+
+    def candidate_for_instruction(self, instruction: RepairInstruction) -> RepairCandidate | None:
+        candidate_id = self._instruction_results.get(instruction.instruction_id)
+        if candidate_id is None:
+            return None
+        return self._candidates.get(candidate_id)
+
+    def candidate_by_id(self, candidate_id: str) -> RepairCandidate | None:
+        return self._candidates.get(candidate_id)
+
+    def checkpoint_chunk(self, chunk_id: str) -> None:
+        """Prune heavy candidate payloads after the chunk output is durable.
+
+        The append-only ledger, counters, action provenance and accepted ID are
+        retained for the final report. Full segments are kept only while a
+        chunk may need crash-resume inside the small window between a paid
+        repair and its regular chunk checkpoint.
+        """
+
+        candidate_ids = {
+            candidate_id
+            for candidate_id, candidate in self._candidates.items()
+            if candidate.chunk_id == chunk_id
+        }
+        if not candidate_ids:
+            return
+        for candidate_id in candidate_ids:
+            self._candidates.pop(candidate_id, None)
+        self._instruction_results = {
+            instruction_id: candidate_id
+            for instruction_id, candidate_id in self._instruction_results.items()
+            if candidate_id not in candidate_ids
+        }
+        self._notify_state_changed()
+
+    def build_report(self) -> RepairReport:
+        entries = self.ledger.entries
+        accepted_ids = set(self._accepted_candidates.values())
+        repair_actions = {
+            RepairAction.CHUNK_RETRY,
+            RepairAction.LANGUAGE_RETRY,
+            RepairAction.SLICE_REPAIR,
+        }
+        accepted_repairs = sum(
+            1
+            for candidate_id in accepted_ids
+            if self._candidate_actions.get(candidate_id) in repair_actions
+        )
+        rejected_repairs = sum(
+            1
+            for candidate_id, action in self._candidate_actions.items()
+            if action in repair_actions and candidate_id not in accepted_ids
+        )
+        report = RepairReport(
+            policy_version=self.policy_version,
+            primary_candidates=self._primary_count,
+            extra_decode_attempts=self.budget.snapshot().attempts_used,
+            chunk_repairs=self.budget.snapshot().chunk_repairs_used,
+            slice_repairs=self.budget.snapshot().slice_repairs_used,
+            language_retries=self.budget.snapshot().language_retries_used,
+            confirmed_silence=sum(
+                1
+                for chunk_id, outcome in self._accepted_outcomes.items()
+                if chunk_id.startswith("chunk:")
+                and outcome is RepairOutcome.CONFIRMED_SILENCE
+            ),
+            review_required=sum(
+                1
+                for outcome in self._accepted_outcomes.values()
+                if outcome is RepairOutcome.REVIEW_REQUIRED
+            ),
+            budget_exhausted=sum(
+                1
+                for outcome in self._accepted_outcomes.values()
+                if outcome is RepairOutcome.BUDGET_EXHAUSTED
+            ),
+            accepted_repairs=accepted_repairs,
+            rejected_repairs=rejected_repairs,
+            budget=self.budget.to_dict(),
+            ledger_hash=self.ledger.hash,
+            completed_candidate_ids=sorted(self._completed_candidate_ids),
+            accepted_candidates=dict(sorted(self._accepted_candidates.items())),
+            final_outcomes={
+                key: value.value for key, value in sorted(self._accepted_outcomes.items())
+            },
+            decisions=[entry.to_dict() for entry in entries],
+        )
+        return report
+
+
+    def set_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self.state_callback = callback
+
+    def _validate_candidate_registration(self, candidate: RepairCandidate) -> None:
+        existing = self._candidates.get(candidate.candidate_id)
+        if existing is not None and existing != candidate:
+            raise RuntimeError(f"Repair candidate hash collision for {candidate.candidate_id}.")
+        known_action = self._candidate_actions.get(candidate.candidate_id)
+        if known_action is not None and known_action is not candidate.action:
+            raise RuntimeError(f"Repair candidate action mismatch for {candidate.candidate_id}.")
+
+    def _register_completed_candidate(self, candidate: RepairCandidate) -> RepairCandidate:
+        self._validate_candidate_registration(candidate)
+        existing = self._candidates.get(candidate.candidate_id)
+        if existing is not None:
+            return existing
+        self._candidate_count += 1
+        if candidate.action is RepairAction.PRIMARY_DECODE:
+            self._primary_count += 1
+        self._completed_candidate_ids.add(candidate.candidate_id)
+        self._candidate_actions[candidate.candidate_id] = candidate.action
+        self._candidates[candidate.candidate_id] = candidate
+        return candidate
+
+    def _resolve_final_outcome(self, candidate: RepairCandidate) -> RepairOutcome:
+        if candidate.outcome not in {
+            RepairOutcome.NEEDS_CHUNK_REPAIR,
+            RepairOutcome.NEEDS_SLICE_REPAIR,
+            RepairOutcome.NEEDS_LANGUAGE_RETRY,
+        }:
+            return candidate.outcome
+        if self.budget.exhausted or any(
+            entry.chunk_id == candidate.chunk_id
+            and entry.outcome is RepairOutcome.BUDGET_EXHAUSTED
+            for entry in self.ledger.entries
+        ):
+            return RepairOutcome.BUDGET_EXHAUSTED
+        return RepairOutcome.REVIEW_REQUIRED
+
+    def _notify_state_changed(self) -> None:
+        if self.state_callback is None:
+            return
+        try:
+            self.state_callback(self.state_dict())
+        except Exception as exc:
+            raise RepairStatePersistenceError(
+                f"Failed to persist durable repair state: {type(exc).__name__}: {exc}"
+            ) from exc
+
+
+def _candidate_id(
+    *,
+    chunk_id: str,
+    action: RepairAction,
+    parent_candidate_id: str | None,
+    strategy_name: str,
+    attempt_index: int,
+    segments: list[TranscriptSegment] | tuple[TranscriptSegment, ...],
+    evidence: dict[str, Any],
+    decode_options: dict[str, Any],
+) -> str:
+    payload = {
+        "chunk_id": chunk_id,
+        "action": action.value,
+        "parent_candidate_id": parent_candidate_id,
+        "strategy_name": strategy_name,
+        "attempt_index": attempt_index,
+        "segments": [segment.to_dict() for segment in segments],
+        "evidence": evidence,
+        "decode_options": decode_options,
+    }
+    return _hash_payload(payload)
+
+
+def _hash_payload(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+

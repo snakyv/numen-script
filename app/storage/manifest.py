@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,14 +16,40 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist JSON and flush file contents before publication."""
+
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f"{path.suffix}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort directory flush; unsupported by some Windows filesystems."""
+
+    try:
+        descriptor = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 class ManifestStore:
-    VERSION = 6
+    VERSION = 8
 
     def __init__(self, manifest_path: Path) -> None:
         self.manifest_path = manifest_path
@@ -41,6 +68,8 @@ class ManifestStore:
         segmentation_owner: str,
         speech_window_plan_hash: str,
         chunk_plan_hash: str,
+        repair_policy_version: str = "",
+        repair_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         created = now_utc_iso()
         payload = {
@@ -57,6 +86,10 @@ class ManifestStore:
             "segmentation_owner": segmentation_owner,
             "speech_window_plan_hash": speech_window_plan_hash,
             "chunk_plan_hash": chunk_plan_hash,
+            "repair_policy_version": repair_policy_version,
+            "repair_ledger_hash": (repair_state or {}).get("ledger_hash", ""),
+            "repair_state_hash": (repair_state or {}).get("state_hash", ""),
+            "repair_state": repair_state or {},
             "plan_version": execution_plan["plan_version"],
             "planner_version": execution_plan["planner_version"],
             "plan_hash": execution_plan["plan_hash"],

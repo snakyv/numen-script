@@ -79,6 +79,32 @@ class ExecutionPlanner:
         audio_facts = AudioFacts.from_quality_report(input_path, audio_quality)
         hardware_facts = HardwareFacts.from_resources(hardware_resources)
         intent = TranscriptionIntent.from_config(config)
+        max_chunk_repairs = max(
+            0,
+            effective_config.realtime_max_orchestrator_retries_per_job,
+        )
+        max_slice_repairs = max(
+            0,
+            effective_config.realtime_max_micro_rescues_per_job,
+        )
+        max_language_retries = 1
+        max_total_repair_attempts = (
+            max_chunk_repairs + max_slice_repairs + max_language_retries
+        )
+        max_extra_decode_seconds = max(
+            0.0,
+            effective_config.realtime_max_micro_rescue_seconds_total
+            + runtime.chunk_length_seconds * (max_chunk_repairs + max_language_retries),
+        )
+        max_repair_wall_seconds = max(
+            effective_config.realtime_micro_rescue_max_wall_seconds,
+            min(
+                3600.0,
+                max_extra_decode_seconds
+                * max(0.1, effective_config.realtime_target_rtf)
+                * max(1.0, effective_config.realtime_rtf_governor_multiplier),
+            ),
+        )
 
         # External VAD owns normal speech-window segmentation. Faster-Whisper
         # internal VAD is reserved exclusively for a runtime fallback when the
@@ -157,6 +183,7 @@ class ExecutionPlanner:
                 language_window_min_probability=effective_config.language_window_min_probability,
             ),
             repair=RepairPlan(
+                repair_policy_version="repair-policy-v1",
                 confidence_retry_enabled=effective_config.confidence_retry,
                 confidence_retry_max_segments=effective_config.confidence_retry_max_segments,
                 confidence_retry_padding_seconds=effective_config.confidence_retry_padding_seconds,
@@ -172,13 +199,15 @@ class ExecutionPlanner:
                 escalation_beam_size=effective_config.realtime_escalation_beam_size,
                 escalation_best_of=effective_config.realtime_escalation_best_of,
                 max_chunk_retries_per_chunk=effective_config.realtime_max_orchestrator_retries_per_chunk,
-                max_chunk_retries_per_job=effective_config.realtime_max_orchestrator_retries_per_job,
+                max_chunk_retries_per_job=max_chunk_repairs,
+                max_language_retries=max_language_retries,
+                max_total_repair_attempts=max_total_repair_attempts,
                 retry_only_danger=effective_config.realtime_retry_only_danger,
                 micro_rescue_enabled=effective_config.realtime_micro_rescue,
-                max_slice_repairs=effective_config.realtime_max_micro_rescues_per_job,
-                max_extra_decode_seconds=effective_config.realtime_max_micro_rescue_seconds_total,
+                max_slice_repairs=max_slice_repairs,
+                max_extra_decode_seconds=max_extra_decode_seconds,
                 micro_rescue_max_segment_seconds=effective_config.realtime_max_micro_rescue_segment_seconds,
-                max_repair_wall_seconds=effective_config.realtime_micro_rescue_max_wall_seconds,
+                max_repair_wall_seconds=max_repair_wall_seconds,
                 micro_rescue_padding_before_seconds=effective_config.realtime_micro_rescue_padding_before_seconds,
                 micro_rescue_padding_after_seconds=effective_config.realtime_micro_rescue_padding_after_seconds,
                 micro_rescue_beam_size=effective_config.realtime_micro_rescue_beam_size,

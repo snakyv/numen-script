@@ -95,8 +95,9 @@ def test_execution_plan_is_deterministic_immutable_and_hash_verified(tmp_path: P
     assert first.plan.segmentation.internal_asr_vad_enabled is False
     assert not any("double_vad" in warning for warning in first.plan.warnings)
 
+    readonly_field = "device"
     with pytest.raises(FrozenInstanceError):
-        setattr(first.plan.model, "device", "cuda")
+        setattr(first.plan.model, readonly_field, "cuda")
 
     payload = execution_plan_to_dict(first.plan)
     restored = execution_plan_from_dict(payload)
@@ -290,7 +291,7 @@ def test_checkpoint_rejects_different_plan_or_input(tmp_path: Path) -> None:
         expected_speech_window_plan_hash="e" * 64,
         expected_chunk_plan_hash="f" * 64,
     )
-    assert loaded["version"] == 5
+    assert loaded["version"] == 6
 
     with pytest.raises(RuntimeError, match="plan hash"):
         load_checkpoint(checkpoint, expected_plan_hash="c" * 64)
@@ -370,6 +371,11 @@ def test_worker_persists_plan_before_completing_run(
                 "effective_owner": "external_vad",
                 "internal_vad_calls": 0,
             },
+            "repair_report": {
+                "policy_version": "repair-policy-v1",
+                "ledger_hash": "f" * 64,
+                "extra_decode_attempts": 0,
+            },
         }
 
         def to_dict(self) -> dict[str, object]:
@@ -417,8 +423,8 @@ def test_worker_persists_plan_before_completing_run(
     completed = repository.get("worker-plan-job")
     assert completed is not None and completed.status == "completed"
     run = repository.list_runs(completed.id)[0]
-    assert run.plan_version == "2"
-    assert run.planner_version == "execution-planner-v2"
+    assert run.plan_version == "3"
+    assert run.planner_version == "execution-planner-v3"
     assert run.plan_hash is not None
     assert run.input_fingerprint is not None
     assert run.execution_plan_artifact_id is not None
@@ -430,8 +436,14 @@ def test_worker_persists_plan_before_completing_run(
         item for item in repository.list_artifacts(completed.id) if item.kind == "segmentation_report"
     ]
     assert len(segmentation_artifacts) == 1
+    repair_artifacts = [
+        item for item in repository.list_artifacts(completed.id) if item.kind == "repair_report"
+    ]
+    assert len(repair_artifacts) == 1
     stored_report = store.load_json(completed.id, segmentation_artifacts[0].relative_path)
     assert stored_report["internal_vad_calls"] == 0
+    stored_repair_report = store.load_json(completed.id, repair_artifacts[0].relative_path)
+    assert stored_repair_report["policy_version"] == "repair-policy-v1"
     stored_plan = store.load_json(completed.id, plan_artifacts[0].relative_path)
     assert stored_plan["plan_hash"] == run.plan_hash
     repository.close()

@@ -7,8 +7,8 @@ from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.segmentation.contracts import SegmentationOwner
 
-PLAN_VERSION = "2"
-PLANNER_VERSION = "execution-planner-v2"
+PLAN_VERSION = "3"
+PLANNER_VERSION = "execution-planner-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +89,7 @@ class DecodingPlan:
 
 @dataclass(frozen=True, slots=True)
 class RepairPlan:
+    repair_policy_version: str
     confidence_retry_enabled: bool
     confidence_retry_max_segments: int
     confidence_retry_padding_seconds: float
@@ -105,6 +106,8 @@ class RepairPlan:
     escalation_best_of: int
     max_chunk_retries_per_chunk: int
     max_chunk_retries_per_job: int
+    max_language_retries: int
+    max_total_repair_attempts: int
     retry_only_danger: bool
     micro_rescue_enabled: bool
     max_slice_repairs: int

@@ -6,7 +6,7 @@ from typing import Any
 from app.core.models import TranscriptSegment
 from app.storage.manifest import read_json, write_json
 
-CHECKPOINT_VERSION = 5
+CHECKPOINT_VERSION = 6
 
 
 def checkpoint_path(checkpoints_dir: Path, index: int) -> Path:
@@ -31,6 +31,10 @@ def save_checkpoint(
     segmentation_owner: str,
     speech_window_plan_hash: str,
     chunk_plan_hash: str,
+    repair_policy_version: str = "",
+    repair_ledger_hash: str = "",
+    repair_state_hash: str = "",
+    repair_state: dict[str, Any] | None = None,
 ) -> None:
     write_json(
         path,
@@ -46,6 +50,10 @@ def save_checkpoint(
             "segmentation_owner": segmentation_owner,
             "speech_window_plan_hash": speech_window_plan_hash,
             "chunk_plan_hash": chunk_plan_hash,
+            "repair_policy_version": repair_policy_version,
+            "repair_ledger_hash": repair_ledger_hash,
+            "repair_state_hash": repair_state_hash,
+            "repair_state": repair_state or {},
             "detected_language": detected_language,
             "language_probability": language_probability,
             "speech_windows_count": speech_windows_count,
@@ -67,6 +75,9 @@ def load_checkpoint(
     expected_segmentation_owner: str | None = None,
     expected_speech_window_plan_hash: str | None = None,
     expected_chunk_plan_hash: str | None = None,
+    expected_repair_policy_version: str | None = None,
+    expected_repair_ledger_hash: str | None = None,
+    expected_repair_state_hash: str | None = None,
 ) -> dict[str, Any]:
     payload = read_json(path)
     if int(payload.get("version", 0) or 0) != CHECKPOINT_VERSION:
@@ -101,4 +112,23 @@ def load_checkpoint(
         raise RuntimeError(f"Checkpoint speech-window plan mismatch: {path}")
     if expected_chunk_plan_hash is not None and payload.get("chunk_plan_hash") != expected_chunk_plan_hash:
         raise RuntimeError(f"Checkpoint chunk plan mismatch: {path}")
+    if (
+        expected_repair_policy_version is not None
+        and payload.get("repair_policy_version") != expected_repair_policy_version
+    ):
+        raise RuntimeError(f"Checkpoint repair policy mismatch: {path}")
+    if (
+        expected_repair_ledger_hash is not None
+        and payload.get("repair_ledger_hash") != expected_repair_ledger_hash
+    ):
+        raise RuntimeError(f"Checkpoint repair ledger mismatch: {path}")
+    repair_state = dict(payload.get("repair_state", {}))
+    embedded_state_hash = repair_state.get("state_hash", "")
+    if payload.get("repair_state_hash", "") != embedded_state_hash:
+        raise RuntimeError(f"Checkpoint repair state hash mismatch: {path}")
+    if (
+        expected_repair_state_hash is not None
+        and payload.get("repair_state_hash") != expected_repair_state_hash
+    ):
+        raise RuntimeError(f"Checkpoint repair state identity mismatch: {path}")
     return payload

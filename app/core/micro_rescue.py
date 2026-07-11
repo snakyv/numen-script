@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -29,6 +29,25 @@ from app.postprocess.quality_checker import (
     segment_risk_score,
 )
 from app.postprocess.text_normalizer import normalize_segments_text
+from app.repair import (
+    RepairAction,
+    RepairAuthorization,
+    RepairCancelledError,
+    RepairCandidate,
+    RepairCoordinator,
+    RepairInstruction,
+    RepairOutcome,
+    RepairReason,
+    RepairStatePersistenceError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _UnifiedSliceRepairContext:
+    original_candidate: RepairCandidate
+    instruction: RepairInstruction
+    authorization: RepairAuthorization
+    reused_candidate: RepairCandidate | None = None
 
 
 class MicroRescueController:
@@ -57,11 +76,15 @@ class MicroRescueController:
         config: AppConfig,
         logger: logging.Logger,
         execution_plan: ResolvedExecutionPlan | None = None,
+        repair_coordinator: RepairCoordinator | None = None,
     ) -> None:
         self.engine = engine
         self.config = config
         self.logger = logger
         self.execution_plan = execution_plan
+        self.repair_coordinator = repair_coordinator
+        if self.repair_coordinator is None and execution_plan is not None:
+            self.repair_coordinator = RepairCoordinator(execution_plan=execution_plan)
 
     def build_budget(self) -> MicroRescueBudget:
         repair = self.execution_plan.repair if self.execution_plan is not None else None
@@ -114,7 +137,7 @@ class MicroRescueController:
 
         report = MicroRescueReport(
             enabled=enabled and audio is not None and policy.enabled,
-            budget=active_budget.to_dict(),
+            budget=self._budget_payload(active_budget),
             target_language_policy=policy.to_dict(),
         )
 
@@ -134,7 +157,7 @@ class MicroRescueController:
         if governor_active:
             candidates = self._apply_governor_filter(candidates, segments, report)
             if not candidates:
-                report.budget = active_budget.to_dict()
+                report.budget = self._budget_payload(active_budget)
                 report.seconds_total = time.perf_counter() - started
                 return segments, report
 
@@ -148,27 +171,42 @@ class MicroRescueController:
                 report.items.append(decision.to_dict())
                 continue
 
-            if not active_budget.allow(candidate.duration):
-                decision = self._skipped_decision(candidate, "micro_rescue_budget_exhausted")
-                by_id[candidate.segment_id] = decision
-                report.skipped += 1
-                report.skipped_due_to_budget += 1
-                report.items.append(decision.to_dict())
-                self._mark_remaining_skipped_due_to_budget(
-                    candidates[idx + 1 :], by_id, report, "micro_rescue_budget_exhausted"
+            repair_context = None
+            if self.repair_coordinator is not None:
+                repair_context = self._authorize_unified_slice_repair(
+                    segment=segment,
+                    candidate=candidate,
+                    policy=policy,
                 )
-                break
+                if repair_context is None:
+                    decision = self._skipped_decision(candidate, "global_repair_budget_exhausted")
+                    by_id[candidate.segment_id] = decision
+                    report.skipped += 1
+                    report.skipped_due_to_budget += 1
+                    report.items.append(decision.to_dict())
+                    continue
+            else:
+                if not active_budget.allow(candidate.duration):
+                    decision = self._skipped_decision(candidate, "micro_rescue_budget_exhausted")
+                    by_id[candidate.segment_id] = decision
+                    report.skipped += 1
+                    report.skipped_due_to_budget += 1
+                    report.items.append(decision.to_dict())
+                    self._mark_remaining_skipped_due_to_budget(
+                        candidates[idx + 1 :], by_id, report, "micro_rescue_budget_exhausted"
+                    )
+                    break
 
-            if not active_budget.check_wall_time(0.0):
-                decision = self._skipped_decision(candidate, "micro_rescue_wall_time_budget_exhausted")
-                by_id[candidate.segment_id] = decision
-                report.skipped += 1
-                report.skipped_due_to_budget += 1
-                report.items.append(decision.to_dict())
-                self._mark_remaining_skipped_due_to_budget(
-                    candidates[idx + 1 :], by_id, report, "micro_rescue_wall_time_budget_exhausted"
-                )
-                break
+                if not active_budget.check_wall_time(0.0):
+                    decision = self._skipped_decision(candidate, "micro_rescue_wall_time_budget_exhausted")
+                    by_id[candidate.segment_id] = decision
+                    report.skipped += 1
+                    report.skipped_due_to_budget += 1
+                    report.items.append(decision.to_dict())
+                    self._mark_remaining_skipped_due_to_budget(
+                        candidates[idx + 1 :], by_id, report, "micro_rescue_wall_time_budget_exhausted"
+                    )
+                    break
 
             attempt_started = time.perf_counter()
             decision = self._attempt_rescue(
@@ -177,9 +215,11 @@ class MicroRescueController:
                 segment=segment,
                 candidate=candidate,
                 policy=policy,
+                repair_context=repair_context,
             )
             attempt_wall_seconds = time.perf_counter() - attempt_started
-            active_budget.consume(candidate.duration, wall_seconds=attempt_wall_seconds)
+            if self.repair_coordinator is None:
+                active_budget.consume(candidate.duration, wall_seconds=attempt_wall_seconds)
 
             report.attempted += 1
             report.inference_seconds += decision.inference_seconds or attempt_wall_seconds
@@ -231,9 +271,16 @@ class MicroRescueController:
         for new_id, segment in enumerate(updated, start=1):
             segment.id = new_id
 
-        report.budget = active_budget.to_dict()
+        report.budget = self._budget_payload(active_budget)
         report.seconds_total = time.perf_counter() - started
         return updated, report
+
+    def _budget_payload(self, fallback: MicroRescueBudget) -> dict[str, object]:
+        return (
+            self.repair_coordinator.budget.to_dict()
+            if self.repair_coordinator is not None
+            else fallback.to_dict()
+        )
 
     def _select_candidates(
         self,
@@ -333,6 +380,83 @@ class MicroRescueController:
             report.skipped_due_to_budget += 1
             report.items.append(decision.to_dict())
 
+    def _authorize_unified_slice_repair(
+        self,
+        *,
+        segment: TranscriptSegment,
+        candidate: MicroRescueCandidate,
+        policy: TargetLanguagePolicy,
+    ) -> _UnifiedSliceRepairContext | None:
+        if self.repair_coordinator is None:
+            return None
+        features = ChunkQualityAudioFeatures(
+            chunk_index=0,
+            total_chunks=1,
+            chunk_start=segment.start,
+            chunk_duration=segment.duration,
+            speech_window_count=1,
+            speech_duration=segment.duration,
+            expected_language=policy.file_language,
+            detected_language=candidate.detected_language,
+            language_probability=candidate.language_probability,
+            source="merged_segment",
+        )
+        original_decision = evaluate_chunk_quality([segment], features)
+        original_candidate = self.repair_coordinator.create_candidate(
+            chunk_id=f"segment:{segment.id}",
+            action=RepairAction.BASELINE_EVALUATION,
+            parent_candidate_id=None,
+            reason=RepairReason.LOCALIZED_DEFECT,
+            segments=[segment],
+            decision=original_decision,
+            features=features,
+            language=candidate.detected_language,
+            language_probability=candidate.language_probability,
+            decode_options={"strategy_name": "merged_segment_baseline"},
+            processing_seconds=0.0,
+            extra_audio_seconds=0.0,
+            attempt_index=1,
+            strategy_name="merged_segment_baseline",
+        )
+        reason = self.repair_coordinator.policy.slice_reason(original_candidate)
+        if reason is None:
+            reason = RepairReason.LOCALIZED_DEFECT
+        repair = self.execution_plan.repair if self.execution_plan is not None else None
+        before = repair.micro_rescue_padding_before_seconds if repair is not None else 0.25
+        after = repair.micro_rescue_padding_after_seconds if repair is not None else 0.35
+        instruction, authorization = self.repair_coordinator.authorize_slice(
+            chunk_id=f"segment:{segment.id}",
+            parent_candidate_id=original_candidate.candidate_id,
+            reason=reason,
+            audio_start=max(0.0, segment.start - before),
+            audio_end=segment.end + after,
+        )
+        if (
+            not authorization.allowed
+            and authorization.blocked_reason == "already_completed"
+            and authorization.existing_candidate_id is not None
+        ):
+            reused = self.repair_coordinator.candidate_by_id(
+                authorization.existing_candidate_id
+            )
+            if reused is None:
+                raise RuntimeError(
+                    "Repair resume state referenced a missing slice candidate."
+                )
+            return _UnifiedSliceRepairContext(
+                original_candidate=original_candidate,
+                instruction=instruction,
+                authorization=authorization,
+                reused_candidate=reused,
+            )
+        if not authorization.allowed or authorization.reservation is None:
+            return None
+        return _UnifiedSliceRepairContext(
+            original_candidate=original_candidate,
+            instruction=instruction,
+            authorization=authorization,
+        )
+
     def _attempt_rescue(
         self,
         *,
@@ -341,6 +465,7 @@ class MicroRescueController:
         segment: TranscriptSegment,
         candidate: MicroRescueCandidate,
         policy: TargetLanguagePolicy,
+        repair_context: _UnifiedSliceRepairContext | None = None,
     ) -> MicroRescueDecision:
         repair = self.execution_plan.repair if self.execution_plan is not None else None
         padding_before = (
@@ -368,13 +493,26 @@ class MicroRescueController:
             candidate=candidate,
         )
 
+        if repair_context is not None and repair_context.reused_candidate is not None:
+            return self._decision_from_unified_candidates(
+                segment=segment,
+                decision=decision,
+                original_candidate=repair_context.original_candidate,
+                rescue_candidate=repair_context.reused_candidate,
+                reused=True,
+            )
+
         try:
+            if self.repair_coordinator is not None and repair_context is not None:
+                self.repair_coordinator.ensure_not_cancelled()
             audio_slice = slice_audio_array(
                 audio,
                 start_seconds=rescue_start,
                 duration_seconds=rescue_duration,
                 sample_rate=sample_rate,
             )
+            if self.repair_coordinator is not None and repair_context is not None:
+                self.repair_coordinator.ensure_not_cancelled()
             rescue_segments, rescue_language, rescue_probability, stats = self.engine.transcribe_chunk(
                 audio_slice,
                 chunk_start_seconds=rescue_start,
@@ -418,15 +556,6 @@ class MicroRescueController:
             rescue_text = " ".join(item.text.strip() for item in rescue_segments if item.text.strip()).strip()
             decision.rescue_text = rescue_text or None
 
-            if not rescue_segments or not rescue_text:
-                if self._is_probable_silence_hallucination(segment, candidate):
-                    decision.status = "dropped"
-                    decision.reason = "empty_rescue_confirmed_probable_silence_hallucination"
-                else:
-                    decision.status = "rejected"
-                    decision.reason = "empty_rescue_result"
-                return decision
-
             rescue_decision = evaluate_chunk_quality(
                 rescue_segments,
                 ChunkQualityAudioFeatures(
@@ -448,7 +577,59 @@ class MicroRescueController:
             decision.rescue_avg_logprob = rescue_avg
             decision.rescue_no_speech_prob = rescue_no_speech
 
-            if self._accept_rescue(
+            if self.repair_coordinator is not None and repair_context is not None:
+                original_candidate = repair_context.original_candidate
+                instruction = repair_context.instruction
+                authorization = repair_context.authorization
+                if authorization.reservation is None:
+                    raise RuntimeError("Slice repair authorization has no reservation.")
+                rescue_candidate = self.repair_coordinator.create_candidate(
+                    chunk_id=f"segment:{segment.id}",
+                    action=RepairAction.SLICE_REPAIR,
+                    parent_candidate_id=original_candidate.candidate_id,
+                    reason=instruction.reason,
+                    segments=rescue_segments,
+                    decision=rescue_decision,
+                    features=ChunkQualityAudioFeatures(
+                        chunk_index=0,
+                        total_chunks=1,
+                        chunk_start=rescue_start,
+                        chunk_duration=rescue_duration,
+                        speech_window_count=1,
+                        speech_duration=segment.duration,
+                        expected_language=policy.file_language,
+                        detected_language=rescue_language,
+                        language_probability=rescue_probability,
+                        source="slice_repair",
+                    ),
+                    language=rescue_language,
+                    language_probability=rescue_probability,
+                    decode_options=instruction.to_decode_options().to_dict(),
+                    processing_seconds=decision.inference_seconds,
+                    extra_audio_seconds=rescue_duration,
+                    attempt_index=2,
+                    strategy_name=instruction.strategy_name,
+                )
+                self.repair_coordinator.commit_attempt(
+                    reservation=authorization.reservation,
+                    candidate=rescue_candidate,
+                    wall_seconds=time.perf_counter() - inference_started,
+                    instruction=instruction,
+                )
+                decision = self._decision_from_unified_candidates(
+                    segment=segment,
+                    decision=decision,
+                    original_candidate=original_candidate,
+                    rescue_candidate=rescue_candidate,
+                )
+            elif not rescue_segments or not rescue_text:
+                if self._is_probable_silence_hallucination(segment, candidate):
+                    decision.status = "dropped"
+                    decision.reason = "empty_rescue_confirmed_probable_silence_hallucination"
+                else:
+                    decision.status = "rejected"
+                    decision.reason = "empty_rescue_result"
+            elif self._accept_rescue(
                 segment,
                 rescue_text,
                 rescue_avg,
@@ -463,12 +644,85 @@ class MicroRescueController:
                 decision.status = "rejected"
                 decision.reason = "rescue_not_clearly_better"
             return decision
+        except RepairStatePersistenceError:
+            raise
+        except RepairCancelledError:
+            if (
+                repair_context is not None
+                and repair_context.authorization.reservation is not None
+                and self.repair_coordinator is not None
+                and self.repair_coordinator.budget.is_pending(
+                    repair_context.authorization.reservation
+                )
+            ):
+                self.repair_coordinator.rollback_attempt(
+                    reservation=repair_context.authorization.reservation,
+                    explanation="Slice repair reservation released after cancellation.",
+                )
+            raise
         except Exception as exc:
+            if self.repair_coordinator is not None and repair_context is not None:
+                authorization = repair_context.authorization
+                if (
+                    authorization.reservation is not None
+                    and self.repair_coordinator.budget.is_pending(authorization.reservation)
+                ):
+                    self.repair_coordinator.rollback_attempt(
+                        reservation=authorization.reservation,
+                        explanation=f"Slice repair failed: {type(exc).__name__}: {exc}",
+                    )
             decision.inference_seconds = time.perf_counter() - inference_started
             decision.status = "rejected"
             decision.reason = f"micro_rescue_failed: {exc}"
             self.logger.debug("Micro-rescue failed for segment %s", segment.id, exc_info=True)
             return decision
+
+    def _decision_from_unified_candidates(
+        self,
+        *,
+        segment: TranscriptSegment,
+        decision: MicroRescueDecision,
+        original_candidate: RepairCandidate,
+        rescue_candidate: RepairCandidate,
+        reused: bool = False,
+    ) -> MicroRescueDecision:
+        if self.repair_coordinator is None:
+            raise RuntimeError("Unified repair selection requires a coordinator.")
+        selection = self.repair_coordinator.select(
+            chunk_id=f"segment:{segment.id}",
+            candidates=[original_candidate, rescue_candidate],
+        )
+        rescue_text = " ".join(
+            item.text.strip() for item in rescue_candidate.segments if item.text.strip()
+        ).strip()
+        decision.rescue_text = rescue_text or None
+        decision.rescue_avg_logprob = rescue_candidate.evidence.avg_logprob
+        decision.rescue_no_speech_prob = rescue_candidate.evidence.no_speech_probability
+        decision.rescue_language = rescue_candidate.language
+        decision.rescue_language_probability = rescue_candidate.language_probability
+        decision.inference_seconds = 0.0 if reused else rescue_candidate.processing_seconds
+        if selection.selected.candidate_id == rescue_candidate.candidate_id:
+            if selection.final_outcome is RepairOutcome.CONFIRMED_SILENCE:
+                decision.status = "dropped"
+                decision.reason = (
+                    "unified_repair_reused_confirmed_silence"
+                    if reused
+                    else "unified_repair_confirmed_silence"
+                )
+            elif selection.final_outcome is RepairOutcome.ACCEPTED and rescue_text:
+                decision.status = "improved"
+                decision.reason = (
+                    "unified_repair_reused_slice_candidate"
+                    if reused
+                    else "unified_repair_selected_slice_candidate"
+                )
+            else:
+                decision.status = "rejected"
+                decision.reason = "unified_repair_selected_empty_nonterminal_candidate"
+        else:
+            decision.status = "rejected"
+            decision.reason = "unified_repair_kept_original_candidate"
+        return decision
 
     def _accept_rescue(
         self,

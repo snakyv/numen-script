@@ -15,7 +15,6 @@ from app.core.micro_rescue import MicroRescueController
 from app.core.models import (
     ASRDecodeOptions,
     AudioPreparationReport,
-    MicroRescueBudget,
     PipelineStageTimings,
     PipelineTelemetry,
     RuntimeSettings,
@@ -52,6 +51,8 @@ from app.postprocess.segment_refiner import refine_segments
 from app.postprocess.sentence_splitter import split_segments_into_sentences
 from app.postprocess.summarizer import build_summary
 from app.postprocess.text_normalizer import normalize_segments_text
+from app.repair import RepairCoordinator
+from app.repair.report import validate_repair_report
 from app.segmentation import (
     SegmentationOwner,
     SegmentationReport,
@@ -71,6 +72,7 @@ class LocalTranscriber:
         event_callback: Callable[[str, str], None] | None = None,
         plan_callback: Callable[[ResolvedExecutionPlan], None] | None = None,
         execution_id: str | None = None,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.config.validate()
@@ -78,6 +80,7 @@ class LocalTranscriber:
         self.event_callback = event_callback
         self.plan_callback = plan_callback
         self.execution_id = execution_id
+        self.cancellation_check = cancellation_check
         self.requested_profile = config.profile
         vocabulary = load_vocabulary(config.vocabulary_files)
         self.initial_prompt = build_initial_prompt(config.initial_prompt, vocabulary)
@@ -86,6 +89,7 @@ class LocalTranscriber:
         self.engine = None
         self.execution_plan: ResolvedExecutionPlan | None = None
         self.execution_deviations: list[ExecutionDeviation] = []
+        self.repair_coordinator: RepairCoordinator | None = None
 
     def _emit_event(self, stage: str, message: str) -> None:
         """Send a lightweight pipeline event to the worker/repository boundary.
@@ -153,6 +157,10 @@ class LocalTranscriber:
         self.execution_plan = planning.plan
         self.config = planning.effective_config
         self.runtime = planning.runtime
+        self.repair_coordinator = RepairCoordinator(
+            execution_plan=self.execution_plan,
+            cancellation_check=self.cancellation_check,
+        )
 
         strategy = planning.adaptive_strategy
         if strategy is not None:
@@ -270,6 +278,7 @@ class LocalTranscriber:
         for path in (
             paths.manifest_path,
             paths.manifest_path.with_name("segmentation_report.json"),
+            paths.manifest_path.with_name("repair_report.json"),
             paths.partial_txt_path,
             paths.partial_txt_timestamps_path,
             paths.txt_path,
@@ -300,6 +309,7 @@ class LocalTranscriber:
         alignment_report: dict[str, Any] | None = None,
         segmentation_report: dict[str, Any] | None = None,
         micro_rescue_report: dict[str, Any] | None = None,
+        repair_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             **self.runtime.to_dict(),
@@ -361,6 +371,9 @@ class LocalTranscriber:
 
         if micro_rescue_report is not None:
             payload["micro_rescue"] = micro_rescue_report
+
+        if repair_report is not None:
+            payload["repair_report"] = repair_report
 
         if self.config.adaptive_strategy is not None:
             payload["adaptive_strategy"] = self.config.adaptive_strategy.to_dict()
@@ -821,6 +834,10 @@ class LocalTranscriber:
             paths.base_dir,
         )
 
+        if self.repair_coordinator is None:
+            raise RuntimeError("Repair coordinator was not initialized with the execution plan.")
+        repair_coordinator = self.repair_coordinator
+
         store = ManifestStore(paths.manifest_path)
         all_segments: list[TranscriptSegment] = []
         first_language: str | None = None
@@ -832,6 +849,7 @@ class LocalTranscriber:
         chunk_telemetry: list[dict[str, Any]] = []
 
         resume_manifest: dict[str, Any] | None = None
+        resume_repair_state: dict[str, Any] | None = None
         if self.execution_plan.persistence.resume_enabled and paths.manifest_path.exists():
             candidate_manifest = store.load()
             previous_execution_id = candidate_manifest.get("execution_id")
@@ -863,7 +881,14 @@ class LocalTranscriber:
                     raise RuntimeError("Resume refused: speech-window plan differs from the manifest.")
                 if candidate_manifest.get("chunk_plan_hash") != chunk_plan_hash:
                     raise RuntimeError("Resume refused: chunk plan differs from the manifest.")
+                if candidate_manifest.get("repair_policy_version") != repair_coordinator.policy_version:
+                    raise RuntimeError("Resume refused: repair policy version differs from the manifest.")
                 resume_manifest = candidate_manifest
+                resume_repair_state = dict(candidate_manifest.get("repair_state", {}))
+                if candidate_manifest.get("repair_state_hash", "") != resume_repair_state.get(
+                    "state_hash", ""
+                ):
+                    raise RuntimeError("Resume refused: repair state identity differs from the manifest.")
 
         if resume_manifest is not None:
             manifest = resume_manifest
@@ -884,7 +909,10 @@ class LocalTranscriber:
                     expected_segmentation_owner=effective_owner.value,
                     expected_speech_window_plan_hash=speech_window_plan_hash,
                     expected_chunk_plan_hash=chunk_plan_hash,
+                    expected_repair_policy_version=repair_coordinator.policy_version,
                 )
+                if not resume_repair_state:
+                    resume_repair_state = dict(payload.get("repair_state", {}))
                 for data in payload.get("segments", []):
                     all_segments.append(_segment_from_dict(data))
                 speech_windows_total += int(payload.get("speech_windows_count", 0) or 0)
@@ -898,6 +926,8 @@ class LocalTranscriber:
                     chunk_telemetry.append({"index": int(entry["index"]), **stats})
                     segmentation_report.register_chunk_stats(stats)
                 start_idx = int(entry["index"]) + 1
+            if resume_repair_state:
+                repair_coordinator.restore(resume_repair_state)
             self.logger.info("Resume: starting from chunk %d", start_idx)
             self._emit_event("preparing", f"Resume enabled: starting from chunk {start_idx + 1}.")
         else:
@@ -921,6 +951,8 @@ class LocalTranscriber:
                 segmentation_owner=effective_owner.value,
                 speech_window_plan_hash=speech_window_plan_hash,
                 chunk_plan_hash=chunk_plan_hash,
+                repair_policy_version=repair_coordinator.policy_version,
+                repair_state=repair_coordinator.state_dict(),
                 chunks=[
                     {
                         "index": c.index,
@@ -951,6 +983,15 @@ class LocalTranscriber:
                 ],
             )
 
+        def persist_repair_state(state: dict[str, Any]) -> None:
+            manifest["repair_policy_version"] = repair_coordinator.policy_version
+            manifest["repair_ledger_hash"] = state.get("ledger_hash", "")
+            manifest["repair_state_hash"] = state.get("state_hash", "")
+            manifest["repair_state"] = state
+            store.save(manifest)
+
+        repair_coordinator.set_state_callback(persist_repair_state)
+
         retry_report: dict[str, Any] | None = None
 
         total_chunks = len(chunk_plan)
@@ -965,6 +1006,7 @@ class LocalTranscriber:
             base_initial_prompt=self.initial_prompt,
             event_callback=self._emit_event,
             execution_plan=self.execution_plan,
+            repair_coordinator=repair_coordinator,
         )
 
         decoded_audio = None
@@ -1067,6 +1109,7 @@ class LocalTranscriber:
                     speech_windows_total += speech_count
                     speech_duration_total += speech_duration
 
+                    repair_state = repair_coordinator.state_dict()
                     save_checkpoint(
                         checkpoint_path(paths.checkpoints_dir, chunk.index),
                         status="done",
@@ -1084,6 +1127,10 @@ class LocalTranscriber:
                         segmentation_owner=effective_owner.value,
                         speech_window_plan_hash=speech_window_plan_hash,
                         chunk_plan_hash=chunk_plan_hash,
+                        repair_policy_version=repair_coordinator.policy_version,
+                        repair_ledger_hash=repair_state["ledger_hash"],
+                        repair_state_hash=repair_state["state_hash"],
+                        repair_state=repair_state,
                     )
                     entry = manifest["chunks"][idx]
                     entry.update(
@@ -1096,7 +1143,12 @@ class LocalTranscriber:
                             "stats": stats,
                         }
                     )
+                    manifest["repair_policy_version"] = repair_coordinator.policy_version
+                    manifest["repair_ledger_hash"] = repair_state["ledger_hash"]
+                    manifest["repair_state_hash"] = repair_state["state_hash"]
+                    manifest["repair_state"] = repair_state
                     store.save(manifest)
+                    repair_coordinator.checkpoint_chunk(f"chunk:{idx:06d}")
 
                     partial = self._build_partial_result(
                         input_file,
@@ -1171,12 +1223,7 @@ class LocalTranscriber:
                         config=self.config,
                         logger=self.logger,
                         execution_plan=self.execution_plan,
-                    )
-                    budget = MicroRescueBudget(
-                        max_rescues_per_job=repair.max_slice_repairs,
-                        max_total_audio_seconds=repair.max_extra_decode_seconds,
-                        max_segment_seconds=repair.micro_rescue_max_segment_seconds,
-                        max_wall_seconds=repair.max_repair_wall_seconds,
+                        repair_coordinator=repair_coordinator,
                     )
                     language_policy_snapshot = asr_orchestrator.current_language_policy()
                     merged_segments, micro_report = controller.run(
@@ -1189,7 +1236,6 @@ class LocalTranscriber:
                             or (None if self.runtime.language == "auto" else self.runtime.language)
                         ),
                         language_probability=first_language_probability,
-                        budget=budget,
                         speed_state=asr_orchestrator.speed_state,
                     )
                     micro_report.target_language_policy["dynamic_language_policy"] = language_policy_snapshot
@@ -1212,52 +1258,22 @@ class LocalTranscriber:
             stage_timings.micro_rescue_seconds = time.perf_counter() - micro_rescue_started
 
             confidence_retry_started = time.perf_counter()
-            realtime_confidence_budget = (
-                repair.realtime_confidence_retry_budget
-                if self.execution_plan.model.selected_profile == "realtime_quality"
-                else repair.confidence_retry_max_segments
-            )
-            if (
-                self.execution_plan.model.selected_profile == "realtime_quality"
-                and realtime_confidence_budget <= 0
-            ):
-                retry_report = {
-                    "enabled": False,
-                    "disabled_by": "realtime_quality_strict_retry_budget",
-                    "attempted": 0,
-                    "replaced": 0,
-                    "skipped": len(merged_segments),
-                    "risk_score_before": sum(segment_risk_score(segment) for segment in merged_segments),
-                    "risk_score_after": sum(segment_risk_score(segment) for segment in merged_segments),
-                    "retry_improvement": 0,
-                    "items": [],
-                }
-                self._emit_event(
-                    "retry",
-                    "Legacy confidence retry disabled for realtime_quality; orchestrator retry budget already applied.",
-                )
-            else:
-                confidence_retry_limit = repair.confidence_retry_max_segments
-                if self.execution_plan.model.selected_profile == "realtime_quality":
-                    confidence_retry_limit = min(
-                        confidence_retry_limit,
-                        max(0, realtime_confidence_budget),
-                    )
-                self._emit_event("retry", "Checking low-confidence segments for optional confidence retry.")
-                merged_segments, retry_report = self._apply_confidence_retry(
-                    source_audio=source_audio,
-                    temp_root=temp_root,
-                    segments=merged_segments,
-                    max_segments=confidence_retry_limit,
-                )
-                postprocess_started = time.perf_counter()
-                merged_segments = self._postprocess_segments(
-                    merged_segments,
-                    split_sentences=True,
-                    refine=True,
-                    respect_speaker=False,
-                )
-                stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
+            # Legacy confidence retry is no longer a production decision path.
+            # Chunk retries and slice repairs have already been authorized by the
+            # single global RepairCoordinator above.
+            repair_report_obj = repair_coordinator.build_report()
+            validate_repair_report(repair_report_obj)
+            repair_report = repair_report_obj.to_dict()
+            retry_report = {
+                "enabled": True,
+                "mode": "unified_repair_engine",
+                "attempted": repair_report["extra_decode_attempts"],
+                "replaced": repair_report["accepted_repairs"],
+                "skipped": repair_report["budget_exhausted"],
+                "retry_improvement": None,
+                "policy_version": repair_report["policy_version"],
+                "ledger_hash": repair_report["ledger_hash"],
+            }
             stage_timings.confidence_retry_seconds = time.perf_counter() - confidence_retry_started
 
             diarization_report: dict[str, Any] | None = None
@@ -1380,14 +1396,20 @@ class LocalTranscriber:
                 compute_type=self.runtime.compute_type,
                 engine=self.runtime.engine,
                 stage_timings=stage_timings.to_dict(),
-                retry_budget=asr_orchestrator.retry_budget.to_dict(),
+                retry_budget=repair_coordinator.budget.to_dict(),
                 speed_state=asr_orchestrator.speed_state.to_dict(),
                 micro_rescue=micro_rescue_report or {},
+                repair=repair_report,
                 alignment=alignment_report or {},
             )
 
             self._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
-            quality_summary = result_quality_summary(merged_segments, audio_quality, retry_report)
+            quality_summary = result_quality_summary(
+                merged_segments,
+                audio_quality,
+                retry_report,
+                repair_report=repair_report,
+            )
             result = TranscriptResult(
                 input_file=str(input_file),
                 source_stem=input_file.stem,
@@ -1411,6 +1433,7 @@ class LocalTranscriber:
                     alignment_report=alignment_report,
                     segmentation_report=segmentation_report.to_dict(),
                     micro_rescue_report=micro_rescue_report,
+                    repair_report=repair_report,
                 ),
                 created_at_utc=now_utc_iso(),
                 audio_quality=audio_quality,
@@ -1434,6 +1457,9 @@ class LocalTranscriber:
             segmentation_report_path = paths.manifest_path.with_name("segmentation_report.json")
             write_json(segmentation_report_path, segmentation_report.to_dict())
             saved["segmentation_report"] = segmentation_report_path
+            repair_report_path = paths.manifest_path.with_name("repair_report.json")
+            write_json(repair_report_path, repair_report)
+            saved["repair_report"] = repair_report_path
             stage_timings.export_seconds = time.perf_counter() - export_started
             if audio_preparation and audio_preparation.prepared_audio_path:
                 saved["prepared_audio"] = Path(audio_preparation.prepared_audio_path)
@@ -1445,6 +1471,12 @@ class LocalTranscriber:
             manifest["final_files"] = {k: str(v) for k, v in saved.items()}
             manifest["audio_preparation"] = None if audio_preparation is None else audio_preparation.to_dict()
             manifest["retry_report"] = retry_report
+            manifest["repair_report"] = repair_report
+            manifest["repair_policy_version"] = repair_coordinator.policy_version
+            final_repair_state = repair_coordinator.state_dict()
+            manifest["repair_ledger_hash"] = final_repair_state["ledger_hash"]
+            manifest["repair_state_hash"] = final_repair_state["state_hash"]
+            manifest["repair_state"] = final_repair_state
             manifest["pipeline_metrics"] = pipeline_telemetry.to_dict()
             manifest["chunk_telemetry"] = chunk_telemetry
             manifest["diarization_report"] = diarization_report
