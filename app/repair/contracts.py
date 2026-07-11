@@ -357,6 +357,7 @@ class RepairReport:
     completed_candidate_ids: list[str] = field(default_factory=list)
     accepted_candidates: dict[str, str] = field(default_factory=dict)
     final_outcomes: dict[str, str] = field(default_factory=dict)
+    candidate_summaries: list[dict[str, Any]] = field(default_factory=list)
     decisions: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

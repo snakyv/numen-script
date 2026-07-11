@@ -18,7 +18,23 @@ __pycache__/
 .temp/
 logs/
 output/
+
+# Local Quality Lab data
+benchmarks/runs/
+benchmarks/baselines/
 benchmarks/results/
+benchmarks/samples/
+benchmarks/references/
+benchmarks/corpus.json
+
+# Keep benchmark directory documentation and placeholders
+!benchmarks/samples/.gitkeep
+!benchmarks/references/.gitkeep
+!benchmarks/runs/.gitkeep
+!benchmarks/baselines/.gitkeep
+!benchmarks/results/.gitkeep
+!benchmarks/README.md
+!benchmarks/corpus.example.json
 
 # Python packaging
 *.egg-info/

@@ -11,6 +11,7 @@ from app.asr.model_manager import build_asr_engine
 from app.core.asr_orchestrator import ASROrchestrator
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.exceptions import OptionalFeatureError
+from app.core.experiments import EvaluationControls
 from app.core.micro_rescue import MicroRescueController
 from app.core.models import (
     ASRDecodeOptions,
@@ -54,6 +55,7 @@ from app.postprocess.text_normalizer import normalize_segments_text
 from app.repair import RepairCoordinator
 from app.repair.report import validate_repair_report
 from app.segmentation import (
+    BoundaryReconciliationStats,
     SegmentationOwner,
     SegmentationReport,
     reconcile_chunk_boundaries,
@@ -73,6 +75,7 @@ class LocalTranscriber:
         plan_callback: Callable[[ResolvedExecutionPlan], None] | None = None,
         execution_id: str | None = None,
         cancellation_check: Callable[[], bool] | None = None,
+        evaluation_controls: EvaluationControls | None = None,
     ) -> None:
         self.config = config
         self.config.validate()
@@ -81,6 +84,7 @@ class LocalTranscriber:
         self.plan_callback = plan_callback
         self.execution_id = execution_id
         self.cancellation_check = cancellation_check
+        self.evaluation_controls = evaluation_controls or EvaluationControls()
         self.requested_profile = config.profile
         vocabulary = load_vocabulary(config.vocabulary_files)
         self.initial_prompt = build_initial_prompt(config.initial_prompt, vocabulary)
@@ -1180,10 +1184,22 @@ class LocalTranscriber:
                 "postprocess",
                 "Reconciling chunk boundaries before semantic post-processing.",
             )
-            reconciled_segments, reconciliation_stats = reconcile_chunk_boundaries(
-                all_segments,
-                audio_duration_seconds=transcription_duration,
-            )
+            if self.evaluation_controls.boundary_reconciliation_enabled:
+                reconciled_segments, reconciliation_stats = reconcile_chunk_boundaries(
+                    all_segments,
+                    audio_duration_seconds=transcription_duration,
+                )
+            else:
+                reconciled_segments = sorted(all_segments, key=lambda item: (item.start, item.end, item.id))
+                reconciliation_stats = BoundaryReconciliationStats(
+                    duplicate_segments_removed=0,
+                    prefix_words_removed=0,
+                    timestamp_repairs=0,
+                )
+                self._emit_event(
+                    "evaluation_ablation",
+                    "Boundary reconciliation disabled by an injected quality-lab control.",
+                )
             segmentation_report.boundary_duplicates_removed = reconciliation_stats.duplicate_segments_removed
             segmentation_report.boundary_prefix_words_removed = reconciliation_stats.prefix_words_removed
             segmentation_report.timestamp_repairs = reconciliation_stats.timestamp_repairs

@@ -12,9 +12,14 @@ _WORD_RE = re.compile(r"[\wА-Яа-яЁёІіЇїЄєҐґ]+", re.UNICODE)
 class TimedTextSegment(Protocol):
     """Minimal structural contract used by boundary-quality evaluation."""
 
-    start: float
-    end: float
-    text: str
+    @property
+    def start(self) -> float: ...
+
+    @property
+    def end(self) -> float: ...
+
+    @property
+    def text(self) -> str: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +45,10 @@ class ErrorRateMetrics:
     hypothesis_word_count: int = 0
     reference_char_count: int = 0
     hypothesis_char_count: int = 0
+    substitutions: int = 0
+    deletions: int = 0
+    insertions: int = 0
+    hits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -69,6 +78,7 @@ class BoundaryQualityMetrics:
     first_token_deletion_rate: float | None
     last_token_deletion_rate: float | None
     short_utterance_recall: float | None
+    short_utterance_recalled: int
     duplicate_words_per_audio_hour: float
     timestamp_boundary_mae_seconds: float | None
     reference_segment_count: int
@@ -105,41 +115,88 @@ def char_count(text: str) -> int:
     return len(normalized.replace(" ", ""))
 
 
+
+def _edit_operation_counts(reference_tokens: Sequence[str], hypothesis_tokens: Sequence[str]) -> tuple[int, int, int, int]:
+    """Return substitutions, deletions, insertions, and hits deterministically."""
+
+    rows = len(reference_tokens) + 1
+    columns = len(hypothesis_tokens) + 1
+    costs = [[0] * columns for _ in range(rows)]
+    operations = [[""] * columns for _ in range(rows)]
+    for row in range(1, rows):
+        costs[row][0] = row
+        operations[row][0] = "delete"
+    for column in range(1, columns):
+        costs[0][column] = column
+        operations[0][column] = "insert"
+    priority = {"hit": 0, "substitute": 1, "delete": 2, "insert": 3}
+    for row in range(1, rows):
+        for column in range(1, columns):
+            if reference_tokens[row - 1] == hypothesis_tokens[column - 1]:
+                candidates = [(costs[row - 1][column - 1], "hit")]
+            else:
+                candidates = [(costs[row - 1][column - 1] + 1, "substitute")]
+            candidates.extend(
+                [
+                    (costs[row - 1][column] + 1, "delete"),
+                    (costs[row][column - 1] + 1, "insert"),
+                ]
+            )
+            cost, operation = min(candidates, key=lambda item: (item[0], priority[item[1]]))
+            costs[row][column] = cost
+            operations[row][column] = operation
+
+    substitutions = deletions = insertions = hits = 0
+    row = len(reference_tokens)
+    column = len(hypothesis_tokens)
+    while row > 0 or column > 0:
+        operation = operations[row][column]
+        if operation == "hit":
+            hits += 1
+            row -= 1
+            column -= 1
+        elif operation == "substitute":
+            substitutions += 1
+            row -= 1
+            column -= 1
+        elif operation == "delete":
+            deletions += 1
+            row -= 1
+        elif operation == "insert":
+            insertions += 1
+            column -= 1
+        else:
+            break
+    return substitutions, deletions, insertions, hits
+
 def calculate_wer(reference: str, hypothesis: str) -> float:
-    """Calculate Word Error Rate using jiwer."""
+    """Calculate deterministic word error rate without optional runtime dependencies."""
 
-    try:
-        import jiwer
-    except Exception as exc:  # pragma: no cover - environment-dependent
-        raise RuntimeError("Benchmark evaluation requires jiwer. Install it with: pip install jiwer") from exc
-
-    ref = normalize_for_error_rate(reference)
-    hyp = normalize_for_error_rate(hypothesis)
-
-    if not ref and not hyp:
+    reference_tokens = _tokens(reference)
+    hypothesis_tokens = _tokens(hypothesis)
+    if not reference_tokens and not hypothesis_tokens:
         return 0.0
-    if not ref:
+    if not reference_tokens:
         return 1.0
-    return float(jiwer.wer(ref, hyp))
+    substitutions, deletions, insertions, _ = _edit_operation_counts(
+        reference_tokens, hypothesis_tokens
+    )
+    return (substitutions + deletions + insertions) / len(reference_tokens)
 
 
 def calculate_cer(reference: str, hypothesis: str) -> float:
-    """Calculate Character Error Rate using jiwer."""
+    """Calculate deterministic character error rate on normalized text."""
 
-    try:
-        import jiwer
-    except Exception as exc:  # pragma: no cover - environment-dependent
-        raise RuntimeError("Benchmark evaluation requires jiwer. Install it with: pip install jiwer") from exc
-
-    ref = normalize_for_error_rate(reference)
-    hyp = normalize_for_error_rate(hypothesis)
-
-    if not ref and not hyp:
+    reference_chars = list(normalize_for_error_rate(reference).replace(" ", ""))
+    hypothesis_chars = list(normalize_for_error_rate(hypothesis).replace(" ", ""))
+    if not reference_chars and not hypothesis_chars:
         return 0.0
-    if not ref:
+    if not reference_chars:
         return 1.0
-    return float(jiwer.cer(ref, hyp))
-
+    substitutions, deletions, insertions, _ = _edit_operation_counts(
+        reference_chars, hypothesis_chars
+    )
+    return (substitutions + deletions + insertions) / len(reference_chars)
 
 def calculate_rtf(processing_seconds: float, audio_duration_seconds: float) -> float:
     """Calculate Real Time Factor."""
@@ -163,13 +220,22 @@ def calculate_error_rates(reference: str | None, hypothesis: str) -> ErrorRateMe
             hypothesis_char_count=char_count(hypothesis),
         )
 
+    reference_tokens = _tokens(reference_text)
+    hypothesis_tokens = _tokens(hypothesis)
+    substitutions, deletions, insertions, hits = _edit_operation_counts(
+        reference_tokens, hypothesis_tokens
+    )
     return ErrorRateMetrics(
         wer=calculate_wer(reference_text, hypothesis),
         cer=calculate_cer(reference_text, hypothesis),
-        reference_word_count=word_count(reference_text),
-        hypothesis_word_count=word_count(hypothesis),
+        reference_word_count=len(reference_tokens),
+        hypothesis_word_count=len(hypothesis_tokens),
         reference_char_count=char_count(reference_text),
         hypothesis_char_count=char_count(hypothesis),
+        substitutions=substitutions,
+        deletions=deletions,
+        insertions=insertions,
+        hits=hits,
     )
 
 
@@ -347,6 +413,7 @@ def calculate_boundary_quality_metrics(
         first_token_deletion_rate=(first_deletions / measurable_count if measurable_count else None),
         last_token_deletion_rate=(last_deletions / measurable_count if measurable_count else None),
         short_utterance_recall=(short_recalled / short_total if short_total else None),
+        short_utterance_recalled=short_recalled,
         duplicate_words_per_audio_hour=(duplicate_words / duration_hours if duration_hours > 0.0 else 0.0),
         timestamp_boundary_mae_seconds=(fmean(timestamp_errors) if timestamp_errors else None),
         reference_segment_count=measurable_count,

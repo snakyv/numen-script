@@ -15,3 +15,4 @@ pyannote.audio>=4.0.0
 SQLAlchemy>=2.0.0
 whisperx==3.8.6
 alembic>=1.14.0,<2.0.0
+psutil>=6.1.0,<8.0.0

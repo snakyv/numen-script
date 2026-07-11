@@ -78,6 +78,7 @@ class RepairCoordinator:
         self._accepted_candidates: dict[str, str] = {}
         self._accepted_outcomes: dict[str, RepairOutcome] = {}
         self._candidates: dict[str, RepairCandidate] = {}
+        self._candidate_summaries: dict[str, dict[str, Any]] = {}
         self._instruction_results: dict[str, str] = {}
         self._reservation_instruction_ids: dict[str, str] = {}
         self._primary_count = 0
@@ -456,6 +457,9 @@ class RepairCoordinator:
                 key: value.to_dict(include_segments=True)
                 for key, value in sorted(self._candidates.items())
             },
+            "candidate_summaries": {
+                key: value for key, value in sorted(self._candidate_summaries.items())
+            },
             "instruction_results": dict(sorted(self._instruction_results.items())),
             "primary_count": self._primary_count,
             "candidate_count": self._candidate_count,
@@ -504,6 +508,10 @@ class RepairCoordinator:
             str(key): RepairCandidate.from_dict(dict(value))
             for key, value in dict(state.get("candidates", {})).items()
         }
+        candidate_summaries = {
+            str(key): dict(value)
+            for key, value in dict(state.get("candidate_summaries", {})).items()
+        }
         instruction_results = {
             str(key): str(value)
             for key, value in dict(state.get("instruction_results", {})).items()
@@ -513,6 +521,8 @@ class RepairCoordinator:
 
         if not set(candidates).issubset(completed_candidate_ids):
             raise RuntimeError("Repair candidate cache contains unknown candidate IDs.")
+        if not set(candidate_summaries).issubset(completed_candidate_ids):
+            raise RuntimeError("Repair candidate summaries contain unknown candidate IDs.")
         if not set(instruction_results.values()).issubset(set(candidates)):
             raise RuntimeError("Repair instruction results reference missing candidates.")
         if not set(accepted_candidates.values()).issubset(completed_candidate_ids):
@@ -542,6 +552,7 @@ class RepairCoordinator:
         self._accepted_outcomes = accepted_outcomes
         self._candidate_actions = candidate_actions
         self._candidates = candidates
+        self._candidate_summaries = candidate_summaries
         self._instruction_results = instruction_results
         self._reservation_instruction_ids.clear()
         self._primary_count = primary_count
@@ -631,9 +642,34 @@ class RepairCoordinator:
             final_outcomes={
                 key: value.value for key, value in sorted(self._accepted_outcomes.items())
             },
+            candidate_summaries=[
+                value for _, value in sorted(self._candidate_summaries.items())
+            ],
             decisions=[entry.to_dict() for entry in entries],
         )
         return report
+
+
+    @staticmethod
+    def _candidate_summary(candidate: RepairCandidate) -> dict[str, Any]:
+        return {
+            "candidate_id": candidate.candidate_id,
+            "parent_candidate_id": candidate.parent_candidate_id,
+            "chunk_id": candidate.chunk_id,
+            "action": candidate.action.value,
+            "reason": candidate.reason.value,
+            "outcome": candidate.outcome.value,
+            "audio_start": round(candidate.audio_start, 4),
+            "audio_end": round(candidate.audio_end, 4),
+            "language": candidate.language,
+            "language_probability": candidate.language_probability,
+            "processing_seconds": round(candidate.processing_seconds, 4),
+            "extra_audio_seconds": round(candidate.extra_audio_seconds, 4),
+            "attempt_index": candidate.attempt_index,
+            "strategy_name": candidate.strategy_name,
+            "evidence": candidate.evidence.to_dict(),
+            "text": " ".join(segment.text.strip() for segment in candidate.segments if segment.text.strip()),
+        }
 
 
     def set_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
@@ -658,6 +694,7 @@ class RepairCoordinator:
         self._completed_candidate_ids.add(candidate.candidate_id)
         self._candidate_actions[candidate.candidate_id] = candidate.action
         self._candidates[candidate.candidate_id] = candidate
+        self._candidate_summaries[candidate.candidate_id] = self._candidate_summary(candidate)
         return candidate
 
     def _resolve_final_outcome(self, candidate: RepairCandidate) -> RepairOutcome:

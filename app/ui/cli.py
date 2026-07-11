@@ -7,6 +7,7 @@ from app.api.server import run_server
 from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig, iter_profile_descriptions
 from app.core.pipeline import LocalTranscriber
 from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
+from app.evaluation.cli import add_evaluate_parser, run_evaluate_command
 from app.media.file_utils import iter_media_files, validate_input_file
 from app.media.probe import inspect_media
 from app.storage.retention import cleanup_old_outputs, cleanup_old_temp_files
@@ -177,6 +178,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common_options(benchmark)
 
+    add_evaluate_parser(sub, add_common_options)
+
     server = sub.add_parser("server", help="Запустить FastAPI server")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
@@ -305,6 +308,9 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "evaluate":
+        return run_evaluate_command(args)
 
     if args.command == "profiles":
         print("Доступные профили:")

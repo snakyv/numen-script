@@ -5,7 +5,6 @@ from pathlib import Path
 
 from app.ui.cli import main
 
-
 if __name__ == "__main__":
     # Backward compatibility:
     # python main.py file.mp4 -> python main.py transcribe file.mp4
@@ -17,6 +16,7 @@ if __name__ == "__main__":
             "profiles",
             "inspect",
             "benchmark",
+            "evaluate",
             "server",
             "worker",
             "clean",
