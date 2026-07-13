@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 @dataclass(slots=True)
@@ -853,7 +853,7 @@ class BenchmarkReport:
 
     def best_by_wer(self) -> BenchmarkCaseResult | None:
         scored = [case for case in self.cases if case.wer is not None]
-        return min(scored, key=lambda case: case.wer) if scored else None
+        return min(scored, key=lambda case: cast(float, case.wer)) if scored else None
 
     def best_by_rtf(self) -> BenchmarkCaseResult | None:
         return min(self.cases, key=lambda case: case.rtf) if self.cases else None

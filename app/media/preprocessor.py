@@ -7,7 +7,6 @@ from app.core.models import AudioPreparationReport, AudioQualityReport
 from app.media.decoder import remove_file_silent
 from app.media.probe import run_command
 
-
 PREVIEW_MP3_BITRATE = "128k"
 
 

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import replace
-from typing import Iterable
+from collections.abc import Iterable
 
 from app.core.models import TranscriptSegment, TranscriptWord
 from app.postprocess.text_normalizer import normalize_text

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from app.core.models import SpeechSilenceGap, SpeechWindow, SpeechWindowPlan, TranscriptSegment, TranscriptWord
+from app.core.models import (
+    SpeechSilenceGap,
+    SpeechWindow,
+    SpeechWindowPlan,
+    TranscriptSegment,
+    TranscriptWord,
+)
 from app.media.chunker import build_smart_chunk_plan
 from app.postprocess.segment_refiner import refine_segments
 from app.postprocess.sentence_splitter import split_segment_into_sentences

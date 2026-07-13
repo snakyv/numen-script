@@ -2,19 +2,19 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import subprocess
 import tempfile
+import threading
 import warnings
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import numpy as np
 
 from app.core.exceptions import OptionalFeatureError
-from app.core.resource_manager import heavy_allocation_guard, release_torch_memory
+from app.core.resource_manager import heavy_allocation_guard
 
 
 @dataclass(slots=True)

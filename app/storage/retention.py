@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import shutil
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
 
 @dataclass(slots=True)
@@ -27,7 +27,7 @@ class CleanupReport:
     def deleted_items(self) -> int:
         return self.deleted_files + self.deleted_dirs
 
-    def merge(self, other: "CleanupReport") -> "CleanupReport":
+    def merge(self, other: CleanupReport) -> CleanupReport:
         self.scanned += other.scanned
         self.deleted_files += other.deleted_files
         self.deleted_dirs += other.deleted_dirs

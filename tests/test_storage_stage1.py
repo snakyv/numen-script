@@ -169,6 +169,12 @@ def test_worker_persists_large_result_outside_sqlite(tmp_path: Path, monkeypatch
 
     exported_txt = tmp_path / "pipeline-output.txt"
     exported_txt.write_text("transcript", encoding="utf-8")
+    pipeline_manifest = tmp_path / "pipeline_manifest.json"
+    pipeline_manifest.write_text('{"status": "completed"}', encoding="utf-8")
+    artifact_lineage = tmp_path / "artifact_lineage.json"
+    artifact_lineage.write_text('{"edges": []}', encoding="utf-8")
+    assembled_transcript = tmp_path / "assembled_transcript.json"
+    assembled_transcript.write_text('{"segments": []}', encoding="utf-8")
     large_result = {
         "segments": [{"id": index, "text": "x" * 2000} for index in range(250)],
         "detected_language": "en",
@@ -189,7 +195,12 @@ def test_worker_persists_large_result_outside_sqlite(tmp_path: Path, monkeypatch
             pass
 
         def transcribe_file(self, _input_path: Path):
-            return FakeResult(), {"txt": exported_txt}
+            return FakeResult(), {
+                "txt": exported_txt,
+                "pipeline_manifest": pipeline_manifest,
+                "artifact_lineage": artifact_lineage,
+                "assembled_transcript": assembled_transcript,
+            }
 
     monkeypatch.setattr(worker_module, "LocalTranscriber", FakeTranscriber)
     worker = worker_module.LocalTranscriptionWorker(
@@ -210,6 +221,9 @@ def test_worker_persists_large_result_outside_sqlite(tmp_path: Path, monkeypatch
     assert stored.files == {
         "json": f"{run_prefix}/result.json",
         "txt": f"{run_prefix}/txt.txt",
+        "pipeline_manifest": f"{run_prefix}/pipeline_manifest.json",
+        "artifact_lineage": f"{run_prefix}/artifact_lineage.json",
+        "assembled_transcript": f"{run_prefix}/assembled_transcript.json",
     }
     assert artifact_store.load_json(job.id, stored.result) == large_result
 

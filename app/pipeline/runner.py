@@ -1,0 +1,925 @@
+from __future__ import annotations
+
+import inspect
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from app.core.models import (
+    PipelineStageTimings,
+    PipelineTelemetry,
+    TranscriptResult,
+    TranscriptSegment,
+)
+from app.core.resource_manager import release_torch_memory
+from app.export.exporters import export_all
+from app.media.decoder import (
+    human_duration,
+    remove_directory_silent,
+)
+from app.media.file_utils import build_output_paths, ensure_directory, sanitize_filename
+from app.media.probe import check_ffmpeg, get_media_duration_seconds
+from app.pipeline import PipelineContext, PipelineExecutor
+from app.pipeline.fingerprints import hash_file, hash_value, package_versions
+from app.pipeline.serialization import (
+    audio_chunk_from_payload,
+    audio_preparation_from_payload,
+    audio_quality_from_payload,
+    clone_segments,
+    segment_from_dict,
+    segmentation_report_from_payload,
+    segments_to_payload,
+    speech_window_plan_from_payload,
+)
+from app.pipeline.stages import (
+    AlignmentExecutor,
+    AlignmentInput,
+    AlignmentStage,
+    AssemblyInput,
+    DiarizationExecutor,
+    DiarizationInput,
+    DiarizationStage,
+    ExportArtifact,
+    ExportInput,
+    ExportStage,
+    PlanningArtifact,
+    PlanningInput,
+    PlanningStage,
+    PostprocessingInput,
+    PreparationInput,
+    PreparationStage,
+    PreparedAudioArtifact,
+    ProbeInput,
+    ProbeStage,
+    SegmentationExecutor,
+    SegmentationInput,
+    SegmentationStage,
+    TranscriptAssemblyStage,
+    TranscriptionRepairExecutor,
+    TranscriptionRepairInput,
+    TranscriptionRepairStage,
+    TranscriptPostprocessingStage,
+)
+from app.planning import execution_plan_to_dict
+from app.planning.hashing import fingerprint_file
+from app.postprocess.quality_checker import result_quality_summary
+from app.postprocess.summarizer import build_summary
+from app.segmentation import SegmentationOwner
+from app.storage.checkpoints import checkpoint_path, load_checkpoint
+from app.storage.manifest import ManifestStore, now_utc_iso, write_json
+
+_APP_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _source_path(*parts: str) -> Path:
+    """Resolve a source file used in a deterministic implementation fingerprint."""
+
+    path = _APP_ROOT.joinpath(*parts)
+    if not path.is_file():
+        relative = path.relative_to(_APP_ROOT)
+        raise FileNotFoundError(f"Pipeline implementation source is missing: app/{relative.as_posix()}")
+    return path
+
+
+class TypedPipelineRunner:
+    """Typed orchestration facade around the established domain components.
+
+    The legacy LocalTranscriber remains the public API and owns configured domain
+    services. This runner owns stage ordering, cache boundaries, lineage and
+    crash-safe stage publication.
+    """
+
+    def __init__(self, transcriber: Any) -> None:
+        self.transcriber = transcriber
+
+    def run(self, input_file: Path) -> tuple[TranscriptResult, dict[str, Path]]:
+        transcriber = self.transcriber
+        pipeline_started = time.perf_counter()
+        stage_timings = PipelineStageTimings()
+        transcriber._emit_event("preparing", "Checking FFmpeg and preparing transcription workspace.")
+        check_ffmpeg()
+
+        paths = build_output_paths(transcriber.config.output_dir, input_file)
+        temp_root = ensure_directory(transcriber.config.temp_dir / sanitize_filename(input_file.stem))
+        input_fingerprint = fingerprint_file(input_file)
+        execution_id = transcriber.execution_id or f"local-{uuid.uuid4().hex}"
+        pipeline_context = PipelineContext(
+            execution_id=execution_id,
+            job_id=None,
+            run_id=transcriber.execution_id,
+            input_path=input_file,
+            output_directory=paths.base_dir,
+            logger=transcriber.logger,
+            cancellation_check=transcriber.cancellation_check,
+            event_callback=transcriber.event_callback,
+        )
+        pipeline_executor = PipelineExecutor(
+            context=pipeline_context,
+            manifest_path=paths.base_dir / "pipeline_manifest.json",
+            artifacts_directory=paths.base_dir / "pipeline_artifacts",
+            input_fingerprint=input_fingerprint,
+        )
+
+        probe_execution = pipeline_executor.run(
+            ProbeStage(),
+            ProbeInput(
+                input_path=input_file,
+                input_fingerprint=input_fingerprint,
+                output_directory=paths.base_dir,
+            ),
+        )
+        probe_artifact = probe_execution.value
+        original_duration = probe_artifact.duration_seconds
+        media_kind = probe_artifact.media_kind
+        audio_quality = audio_quality_from_payload(probe_artifact.audio_quality)
+        stage_timings.probe_seconds = probe_execution.wall_seconds
+
+        def resolve_plan() -> PlanningArtifact:
+            transcriber._resolve_execution_plan(input_file=input_file, audio_quality=audio_quality)
+            transcriber._ensure_plan_ready()
+            assert transcriber.execution_plan is not None
+            plan_payload = execution_plan_to_dict(transcriber.execution_plan)
+            return PlanningArtifact(
+                plan_payload=plan_payload,
+                plan_hash=transcriber.execution_plan.plan_hash,
+                plan_version=transcriber.execution_plan.plan_version,
+                planner_version=transcriber.execution_plan.planner_version,
+                selected_profile=transcriber.execution_plan.model.selected_profile,
+            )
+
+        planning_identity = hash_value(
+            {
+                "resolver": inspect.getsource(type(transcriber)._resolve_execution_plan),
+                "planner": hash_file(_source_path("planning", "planner.py")),
+            }
+        )
+        pipeline_executor.run(
+            PlanningStage(resolve_plan),
+            PlanningInput(
+                input_fingerprint=input_fingerprint,
+                audio_quality=probe_artifact.audio_quality,
+                requested_profile=transcriber.requested_profile,
+                implementation_identity=planning_identity,
+            ),
+        )
+        transcriber._ensure_plan_ready()
+        assert transcriber.execution_plan is not None
+        assert transcriber.runtime is not None
+        pipeline_context = pipeline_context.with_plan(transcriber.execution_plan)
+        pipeline_executor.replace_context(pipeline_context)
+
+        def prepare_audio() -> PreparedAudioArtifact:
+            transcriber._emit_event("audio", "Preparing smart audio source and browser preview if needed.")
+            prepared_path, report = transcriber._prepare_audio(input_file, paths, audio_quality)
+            prepared_duration = get_media_duration_seconds(prepared_path)
+            prepared_fingerprint = fingerprint_file(prepared_path)
+            return PreparedAudioArtifact(
+                source_path=str(input_file),
+                path=str(prepared_path),
+                sha256=prepared_fingerprint,
+                duration_seconds=prepared_duration,
+                sample_rate=transcriber.execution_plan.preparation.target_sample_rate,
+                channels=(None if report is None else report.channels),
+                report=None if report is None else report.to_dict(),
+            )
+
+        preparation_identity = hash_value(
+            {
+                "helper": inspect.getsource(type(transcriber)._prepare_audio),
+                "preprocessor": hash_file(_source_path("media", "preprocessor.py")),
+            }
+        )
+        preparation_execution = pipeline_executor.run(
+            PreparationStage(prepare_audio),
+            PreparationInput(
+                input_path=input_file,
+                input_fingerprint=input_fingerprint,
+                preparation_plan=execution_plan_to_dict(transcriber.execution_plan)["preparation"],
+                implementation_identity=preparation_identity,
+            ),
+        )
+        prepared_artifact = preparation_execution.value
+        source_audio = prepared_artifact.resolved_path
+        audio_preparation = audio_preparation_from_payload(prepared_artifact.report)
+        transcription_duration = prepared_artifact.duration_seconds
+        prepared_audio_fingerprint = prepared_artifact.sha256
+        model_identity = transcriber.execution_plan.model.identity
+        stage_timings.audio_prep_seconds = preparation_execution.wall_seconds
+        if (
+            audio_preparation is not None
+            and audio_preparation.forensics_fallback_used
+            and audio_preparation.forensics_backend_used
+        ):
+            transcriber._record_deviation(
+                stage="audio_preparation",
+                reason=audio_preparation.forensics_decision_reason or "Audio preparation fallback was used.",
+                original_value=transcriber.execution_plan.preparation.forensics_backend,
+                effective_value=audio_preparation.forensics_backend_used,
+            )
+
+        segmentation_executor = SegmentationExecutor(transcriber)
+        segmentation_identity = hash_value(
+            {
+                "executor": inspect.getsource(SegmentationExecutor.run),
+                "chunker": hash_file(_source_path("media", "chunker.py")),
+                "vad": hash_file(_source_path("vad", "speech_windows.py")),
+                "ownership": hash_file(_source_path("segmentation", "ownership.py")),
+            }
+        )
+        segmentation_execution = pipeline_executor.run(
+            SegmentationStage(
+                lambda: segmentation_executor.run(
+                    source_audio=source_audio,
+                    transcription_duration=transcription_duration,
+                )
+            ),
+            SegmentationInput(
+                prepared_audio_fingerprint=prepared_audio_fingerprint,
+                duration_seconds=transcription_duration,
+                segmentation_plan=execution_plan_to_dict(transcriber.execution_plan)["segmentation"],
+                selected_profile=transcriber.execution_plan.model.selected_profile,
+                implementation_identity=segmentation_identity,
+            ),
+        )
+        segmentation_artifact = segmentation_execution.value
+        speech_plan = speech_window_plan_from_payload(segmentation_artifact.speech_window_plan)
+        chunk_plan = [audio_chunk_from_payload(item) for item in segmentation_artifact.chunks]
+        segmentation_report = segmentation_report_from_payload(segmentation_artifact.report)
+        effective_owner = SegmentationOwner(segmentation_artifact.effective_owner)
+        speech_window_plan_hash = segmentation_artifact.speech_window_plan_hash
+        chunk_plan_hash = segmentation_artifact.chunk_plan_hash
+        if not segmentation_execution.reused:
+            stage_timings.vad_seconds = float(segmentation_artifact.timings.get("vad_seconds", 0.0))
+            stage_timings.chunking_seconds = float(segmentation_artifact.timings.get("chunking_seconds", 0.0))
+        elif segmentation_artifact.fallback_used:
+            transcriber._record_deviation(
+                stage="segmentation",
+                reason=segmentation_artifact.fallback_reason or "external_vad_failed",
+                original_value=segmentation_artifact.planned_owner,
+                effective_value=segmentation_artifact.effective_owner,
+            )
+
+        safe_input_display = input_file.name if transcriber.config.privacy_mode else str(input_file)
+        transcriber.logger.info("Input: %s", safe_input_display)
+        transcriber.logger.info(
+            "Kind=%s duration=%s transcription_duration=%s chunks=%d output=%s",
+            media_kind,
+            human_duration(original_duration),
+            human_duration(transcription_duration),
+            len(chunk_plan),
+            paths.base_dir,
+        )
+
+        if transcriber.repair_coordinator is None:
+            raise RuntimeError("Repair coordinator was not initialized with the execution plan.")
+        repair_coordinator = transcriber.repair_coordinator
+
+        store = ManifestStore(paths.manifest_path)
+        all_segments: list[TranscriptSegment] = []
+        first_language: str | None = None
+        first_language_probability: float | None = None
+        speech_windows_total = 0
+        speech_duration_total = 0.0
+        start_idx = 0
+        asr_inference_seconds_total = 0.0
+        chunk_telemetry: list[dict[str, Any]] = []
+
+        resume_manifest: dict[str, Any] | None = None
+        resume_repair_state: dict[str, Any] | None = None
+        if transcriber.execution_plan.persistence.resume_enabled and paths.manifest_path.exists():
+            candidate_manifest = store.load()
+            previous_execution_id = candidate_manifest.get("execution_id")
+            if transcriber.execution_id is not None and previous_execution_id != transcriber.execution_id:
+                transcriber.logger.info(
+                    "Resume state belongs to another run (%s); starting fresh run %s.",
+                    previous_execution_id,
+                    transcriber.execution_id,
+                )
+                transcriber._emit_event(
+                    "preparing", "Previous checkpoints belong to another run; starting fresh."
+                )
+            else:
+                if int(candidate_manifest.get("version", 0) or 0) != ManifestStore.VERSION:
+                    raise RuntimeError("Resume refused: manifest schema version is unsupported.")
+                if candidate_manifest.get("plan_version") != transcriber.execution_plan.plan_version:
+                    raise RuntimeError("Resume refused: manifest execution-plan version differs.")
+                if candidate_manifest.get("plan_hash") != transcriber.execution_plan.plan_hash:
+                    raise RuntimeError(
+                        "Resume refused: manifest execution plan differs from the current resolved plan."
+                    )
+                if (
+                    candidate_manifest.get("input_fingerprint")
+                    != transcriber.execution_plan.input_fingerprint
+                ):
+                    raise RuntimeError("Resume refused: input media fingerprint differs from the manifest.")
+                if candidate_manifest.get("prepared_audio_fingerprint") != prepared_audio_fingerprint:
+                    raise RuntimeError("Resume refused: prepared audio differs from the manifest.")
+                if candidate_manifest.get("model_identity") != model_identity:
+                    raise RuntimeError("Resume refused: model identity differs from the manifest.")
+                if candidate_manifest.get("segmentation_owner") != effective_owner.value:
+                    raise RuntimeError("Resume refused: segmentation owner differs from the manifest.")
+                if candidate_manifest.get("speech_window_plan_hash") != speech_window_plan_hash:
+                    raise RuntimeError("Resume refused: speech-window plan differs from the manifest.")
+                if candidate_manifest.get("chunk_plan_hash") != chunk_plan_hash:
+                    raise RuntimeError("Resume refused: chunk plan differs from the manifest.")
+                if candidate_manifest.get("repair_policy_version") != repair_coordinator.policy_version:
+                    raise RuntimeError("Resume refused: repair policy version differs from the manifest.")
+                resume_manifest = candidate_manifest
+                resume_repair_state = dict(candidate_manifest.get("repair_state", {}))
+                if candidate_manifest.get("repair_state_hash", "") != resume_repair_state.get(
+                    "state_hash", ""
+                ):
+                    raise RuntimeError("Resume refused: repair state identity differs from the manifest.")
+
+        if resume_manifest is not None:
+            manifest = resume_manifest
+            for entry in manifest.get("chunks", []):
+                if entry.get("status") != "done":
+                    break
+                cp = checkpoint_path(paths.checkpoints_dir, int(entry["index"]))
+                if not cp.exists():
+                    break
+                payload = load_checkpoint(
+                    cp,
+                    expected_plan_version=transcriber.execution_plan.plan_version,
+                    expected_plan_hash=transcriber.execution_plan.plan_hash,
+                    expected_input_fingerprint=transcriber.execution_plan.input_fingerprint,
+                    expected_prepared_audio_fingerprint=prepared_audio_fingerprint,
+                    expected_model_identity=model_identity,
+                    expected_execution_id=transcriber.execution_id,
+                    expected_segmentation_owner=effective_owner.value,
+                    expected_speech_window_plan_hash=speech_window_plan_hash,
+                    expected_chunk_plan_hash=chunk_plan_hash,
+                    expected_repair_policy_version=repair_coordinator.policy_version,
+                )
+                if not resume_repair_state:
+                    resume_repair_state = dict(payload.get("repair_state", {}))
+                for data in payload.get("segments", []):
+                    all_segments.append(segment_from_dict(data))
+                speech_windows_total += int(payload.get("speech_windows_count", 0) or 0)
+                speech_duration_total += float(payload.get("speech_duration", 0.0) or 0.0)
+                if first_language is None and payload.get("detected_language"):
+                    first_language = payload.get("detected_language")
+                    first_language_probability = payload.get("language_probability")
+                stats = entry.get("stats", {}) or {}
+                asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
+                if stats:
+                    chunk_telemetry.append({"index": int(entry["index"]), **stats})
+                    segmentation_report.register_chunk_stats(stats)
+                start_idx = int(entry["index"]) + 1
+            if resume_repair_state:
+                repair_coordinator.restore(resume_repair_state)
+            transcriber.logger.info("Resume: starting from chunk %d", start_idx)
+            transcriber._emit_event("preparing", f"Resume enabled: starting from chunk {start_idx + 1}.")
+        else:
+            transcriber._reset_output_state(paths)
+            transcriber._emit_event("preparing", "Creating fresh manifest and checkpoint state.")
+            manifest = store.create(
+                input_file=input_file,
+                total_duration=original_duration,
+                runtime={
+                    **transcriber.runtime.to_dict(),
+                    "audio_preparation": None if audio_preparation is None else audio_preparation.to_dict(),
+                    "transcription_input_file": str(source_audio),
+                    "adaptive_strategy": None
+                    if transcriber.config.adaptive_strategy is None
+                    else transcriber.config.adaptive_strategy.to_dict(),
+                },
+                execution_plan=execution_plan_to_dict(transcriber.execution_plan),
+                prepared_audio_fingerprint=prepared_audio_fingerprint,
+                model_identity=model_identity,
+                execution_id=transcriber.execution_id,
+                segmentation_owner=effective_owner.value,
+                speech_window_plan_hash=speech_window_plan_hash,
+                chunk_plan_hash=chunk_plan_hash,
+                repair_policy_version=repair_coordinator.policy_version,
+                repair_state=repair_coordinator.state_dict(),
+                chunks=[
+                    {
+                        "index": c.index,
+                        "start": c.start,
+                        "duration": c.duration,
+                        "drop_overlap_before": c.drop_overlap_before,
+                        "source": c.source.value,
+                        "speech_window_index": c.speech_window_index,
+                        "timeline_start": c.timeline_start,
+                        "timeline_end": c.timeline_end,
+                        "content_start": c.content_start,
+                        "content_end": c.content_end,
+                        "left_padding": c.left_padding,
+                        "right_padding": c.right_padding,
+                        "overlap_left": c.overlap_left,
+                        "overlap_right": c.overlap_right,
+                        "segmentation_owner": c.segmentation_owner.value,
+                        "internal_vad_allowed": c.internal_vad_allowed,
+                        "source_window_ids": list(c.source_window_ids),
+                        "status": "pending",
+                        "segment_count": 0,
+                        "speech_windows_count": 0,
+                        "speech_duration": 0.0,
+                        "error": None,
+                        "stats": {},
+                    }
+                    for c in chunk_plan
+                ],
+            )
+
+        def persist_repair_state(state: dict[str, Any]) -> None:
+            manifest["repair_policy_version"] = repair_coordinator.policy_version
+            manifest["repair_ledger_hash"] = state.get("ledger_hash", "")
+            manifest["repair_state_hash"] = state.get("state_hash", "")
+            manifest["repair_state"] = state
+            store.save(manifest)
+
+        repair_coordinator.set_state_callback(persist_repair_state)
+
+        try:
+            repair_executor = TranscriptionRepairExecutor(transcriber)
+            repair_stage = TranscriptionRepairStage(
+                runner=lambda: repair_executor.run(
+                    input_file=input_file,
+                    source_audio=source_audio,
+                    original_duration=original_duration,
+                    transcription_duration=transcription_duration,
+                    chunk_plan=chunk_plan,
+                    speech_plan=speech_plan,
+                    segmentation_report=segmentation_report,
+                    paths=paths,
+                    temp_root=temp_root,
+                    store=store,
+                    manifest=manifest,
+                    start_idx=start_idx,
+                    initial_segments=all_segments,
+                    initial_language=first_language,
+                    initial_language_probability=first_language_probability,
+                    initial_speech_windows_total=speech_windows_total,
+                    initial_speech_duration_total=speech_duration_total,
+                    initial_asr_inference_seconds_total=asr_inference_seconds_total,
+                    initial_chunk_telemetry=chunk_telemetry,
+                    prepared_audio_fingerprint=prepared_audio_fingerprint,
+                    model_identity=model_identity,
+                    effective_owner=effective_owner,
+                    speech_window_plan_hash=speech_window_plan_hash,
+                    chunk_plan_hash=chunk_plan_hash,
+                    audio_quality=audio_quality,
+                    audio_preparation=audio_preparation,
+                    repair_coordinator=repair_coordinator,
+                )
+            )
+            repair_implementation_identity = hash_value(
+                {
+                    "pipeline_helper": hash_value(inspect.getsource(TranscriptionRepairExecutor.run)),
+                    "orchestrator": hash_file(_source_path("core", "asr_orchestrator.py")),
+                    "micro_rescue": hash_file(_source_path("core", "micro_rescue.py")),
+                    "repair_policy": hash_file(_source_path("repair", "policy.py")),
+                    "repair_coordinator": hash_file(_source_path("repair", "coordinator.py")),
+                    "packages": package_versions(
+                        "faster-whisper",
+                        "ctranslate2",
+                        "numpy",
+                    ),
+                }
+            )
+            repair_execution = pipeline_executor.run(
+                repair_stage,
+                TranscriptionRepairInput(
+                    prepared_audio_fingerprint=prepared_audio_fingerprint,
+                    chunk_plan_hash=chunk_plan_hash,
+                    speech_window_plan_hash=speech_window_plan_hash,
+                    segmentation_owner=effective_owner.value,
+                    repair_policy_version=repair_coordinator.policy_version,
+                    implementation_identity=repair_implementation_identity,
+                    execution_plan_subset={
+                        key: execution_plan_to_dict(transcriber.execution_plan)[key]
+                        for key in ("model", "decoding", "repair")
+                    },
+                    evaluation_controls={
+                        "boundary_reconciliation_enabled": transcriber.evaluation_controls.boundary_reconciliation_enabled,
+                    },
+                ),
+            )
+            repair_artifact = repair_execution.value
+            if repair_execution.reused:
+                repair_coordinator.restore(repair_artifact.repair_state)
+                manifest["stage_cache"] = {
+                    "repair_reused": True,
+                    "repair_fingerprint": repair_execution.fingerprint,
+                    "source_execution_id": pipeline_executor.manifest["stages"]["repair"].get(
+                        "producer_execution_id"
+                    ),
+                }
+                for entry in manifest.get("chunks", []):
+                    entry["status"] = "done"
+                    entry["error"] = None
+                    entry["stats"] = {"stage_cache_reused": True}
+                manifest["repair_policy_version"] = repair_coordinator.policy_version
+                manifest["repair_ledger_hash"] = repair_artifact.repair_state.get("ledger_hash", "")
+                manifest["repair_state_hash"] = repair_artifact.repair_state.get("state_hash", "")
+                manifest["repair_state"] = repair_artifact.repair_state
+                store.save(manifest)
+
+            raw_transcript_path = paths.base_dir / "raw_transcript.json"
+            reconciled_transcript_path = paths.base_dir / "reconciled_transcript.json"
+            repaired_transcript_path = paths.base_dir / "repaired_transcript.json"
+            write_json(
+                raw_transcript_path,
+                {
+                    "version": 1,
+                    "stage": "transcription",
+                    "segments": segments_to_payload(repair_artifact.raw_segments),
+                },
+            )
+            write_json(
+                reconciled_transcript_path,
+                {
+                    "version": 1,
+                    "stage": "reconciliation",
+                    "segments": segments_to_payload(repair_artifact.reconciled_segments),
+                },
+            )
+            write_json(
+                repaired_transcript_path,
+                {
+                    "version": 1,
+                    "stage": "repair",
+                    "segments": segments_to_payload(repair_artifact.repaired_segments),
+                },
+            )
+
+            merged_segments = clone_segments(repair_artifact.repaired_segments)
+            first_language = repair_artifact.first_language
+            first_language_probability = repair_artifact.first_language_probability
+            speech_windows_total = repair_artifact.speech_windows_total
+            speech_duration_total = repair_artifact.speech_duration_total
+            asr_inference_seconds_total = (
+                0.0 if repair_execution.reused else repair_artifact.asr_inference_seconds_total
+            )
+            chunk_telemetry = repair_artifact.chunk_telemetry
+            retry_report = repair_artifact.retry_report
+            repair_report = repair_artifact.repair_report
+            micro_rescue_report = repair_artifact.micro_rescue_report
+            segmentation_report_payload = repair_artifact.segmentation_report
+            speed_state_payload = repair_artifact.speed_state
+            if not repair_execution.reused:
+                for timing_name, timing_value in repair_artifact.stage_timing_deltas.items():
+                    if hasattr(stage_timings, timing_name):
+                        setattr(
+                            stage_timings,
+                            timing_name,
+                            float(getattr(stage_timings, timing_name)) + float(timing_value),
+                        )
+            pipeline_executor.record_observed_stage(
+                stage_id="transcription",
+                stage_label="Decoding speech chunks",
+                stage_version="2",
+                fingerprint_payload={
+                    "repair_stage_fingerprint": repair_execution.fingerprint,
+                    "chunk_plan_hash": chunk_plan_hash,
+                    "model_identity": model_identity,
+                },
+                wall_seconds=0.0
+                if repair_execution.reused
+                else (
+                    float(repair_artifact.stage_timing_deltas.get("asr_primary_seconds", 0.0))
+                    + float(repair_artifact.stage_timing_deltas.get("asr_retry_seconds", 0.0))
+                ),
+                dependencies=("segmentation",),
+                metadata={
+                    "segment_count": len(repair_artifact.raw_segments),
+                    "cache_container": "repair",
+                },
+                reused=repair_execution.reused,
+            )
+            pipeline_executor.record_observed_stage(
+                stage_id="reconciliation",
+                stage_label="Reconciling chunk boundaries",
+                stage_version="2",
+                fingerprint_payload={
+                    "repair_stage_fingerprint": repair_execution.fingerprint,
+                    "segment_count": len(repair_artifact.reconciled_segments),
+                },
+                wall_seconds=0.0
+                if repair_execution.reused
+                else float(repair_artifact.stage_timing_deltas.get("postprocess_seconds", 0.0)),
+                dependencies=("transcription",),
+                metadata={
+                    "segment_count": len(repair_artifact.reconciled_segments),
+                    "cache_container": "repair",
+                },
+                reused=repair_execution.reused,
+            )
+
+            diarization_executor = DiarizationExecutor(transcriber)
+            diarization_identity = hash_value(
+                {
+                    "executor": inspect.getsource(DiarizationExecutor.run),
+                    "pyannote_wrapper": hash_file(_source_path("diarization", "pyannote_diarizer.py")),
+                    "speaker_assignment": hash_file(_source_path("diarization", "speaker_assignment.py")),
+                    "packages": package_versions("pyannote.audio", "torch"),
+                }
+            )
+            diarization_execution = pipeline_executor.run(
+                DiarizationStage(
+                    lambda: diarization_executor.run(
+                        source_audio=source_audio,
+                        segments=merged_segments,
+                    )
+                ),
+                DiarizationInput(
+                    segments=tuple(merged_segments),
+                    source_audio_fingerprint=prepared_audio_fingerprint,
+                    enabled=transcriber.execution_plan.enrichment.diarization,
+                    min_speakers=transcriber.execution_plan.enrichment.min_speakers,
+                    max_speakers=transcriber.execution_plan.enrichment.max_speakers,
+                    token_available=bool(transcriber.config.hf_token),
+                    implementation_identity=diarization_identity,
+                ),
+            )
+            merged_segments = clone_segments(diarization_execution.value.segments)
+            diarization_report = diarization_execution.value.report
+            stage_timings.diarization_seconds = diarization_execution.wall_seconds
+
+            alignment_executor = AlignmentExecutor(transcriber)
+            alignment_identity = hash_value(
+                {
+                    "executor": inspect.getsource(AlignmentExecutor.run),
+                    "whisperx_wrapper": hash_file(_source_path("alignment", "whisperx_aligner.py")),
+                    "packages": package_versions("whisperx", "torch", "torchaudio"),
+                }
+            )
+            alignment_execution = pipeline_executor.run(
+                AlignmentStage(
+                    lambda: alignment_executor.run(
+                        source_audio=source_audio,
+                        segments=merged_segments,
+                        language=first_language,
+                    )
+                ),
+                AlignmentInput(
+                    segments=tuple(merged_segments),
+                    source_audio_fingerprint=prepared_audio_fingerprint,
+                    enabled=transcriber.execution_plan.enrichment.whisperx_alignment,
+                    language=first_language,
+                    device=transcriber.runtime.device,
+                    implementation_identity=alignment_identity,
+                ),
+            )
+            merged_segments = clone_segments(alignment_execution.value.segments)
+            alignment_report = alignment_execution.value.report
+            stage_timings.alignment_seconds = alignment_execution.wall_seconds
+
+            assembly_execution = pipeline_executor.run(
+                TranscriptAssemblyStage(),
+                AssemblyInput(
+                    segments=tuple(merged_segments),
+                    audio_duration_seconds=transcription_duration,
+                ),
+            )
+            assembly_artifact = assembly_execution.value
+            assembled_transcript_path = paths.base_dir / "assembled_transcript.json"
+            write_json(
+                assembled_transcript_path,
+                {
+                    "version": 1,
+                    "stage": "assembly",
+                    "merge_count": assembly_artifact.merge_count,
+                    "removed_boundary_punctuation": assembly_artifact.removed_boundary_punctuation,
+                    "segments": segments_to_payload(assembly_artifact.assembled_segments),
+                },
+            )
+            correction_identity = (
+                hash_file(transcriber.config.correction_dict)
+                if transcriber.config.correction_dict is not None
+                and transcriber.config.correction_dict.is_file()
+                else "no-correction-dictionary"
+            )
+            postprocessing_implementation_identity = hash_value(
+                {
+                    "postprocess_helper": hash_value(
+                        inspect.getsource(type(transcriber)._postprocess_segments)
+                    ),
+                    "sentence_splitter": hash_file(_source_path("postprocess", "sentence_splitter.py")),
+                    "segment_refiner": hash_file(_source_path("postprocess", "segment_refiner.py")),
+                    "normalizer": hash_file(_source_path("postprocess", "text_normalizer.py")),
+                    "corrections": hash_file(_source_path("postprocess", "corrections.py")),
+                }
+            )
+            postprocessing_execution = pipeline_executor.run(
+                TranscriptPostprocessingStage(
+                    lambda segments: transcriber._postprocess_segments(
+                        segments,
+                        split_sentences=False,
+                        refine=False,
+                        respect_speaker=any(segment.speaker for segment in segments),
+                        apply_corrections=True,
+                        apply_quality=True,
+                    )
+                ),
+                PostprocessingInput(
+                    segments=tuple(assembly_artifact.assembled_segments),
+                    audio_duration_seconds=transcription_duration,
+                    correction_identity=correction_identity,
+                    implementation_identity=postprocessing_implementation_identity,
+                ),
+            )
+            merged_segments = postprocessing_execution.value.segments
+            final_transcript_path = paths.base_dir / "final_transcript.json"
+            write_json(
+                final_transcript_path,
+                {
+                    "version": 1,
+                    "stage": "postprocessing",
+                    "segments": segments_to_payload(merged_segments),
+                },
+            )
+            stage_timings.postprocess_seconds += (
+                assembly_execution.wall_seconds + postprocessing_execution.wall_seconds
+            )
+
+            summary_payload = None
+            if (
+                transcriber.execution_plan.enrichment.summary
+                or transcriber.execution_plan.enrichment.chapters
+                or transcriber.execution_plan.enrichment.action_items
+                or transcriber.execution_plan.enrichment.keywords
+            ):
+                summary_started = time.perf_counter()
+                transcriber._emit_event("summary", "Building summary, chapters, action items, or keywords.")
+                summary_payload = build_summary(
+                    merged_segments,
+                    need_chapters=transcriber.execution_plan.enrichment.chapters,
+                    need_actions=transcriber.execution_plan.enrichment.action_items,
+                    need_keywords=transcriber.execution_plan.enrichment.keywords,
+                )
+                stage_timings.summary_seconds = time.perf_counter() - summary_started
+
+            processing_seconds = time.perf_counter() - pipeline_started
+            pipeline_telemetry = PipelineTelemetry(
+                processing_seconds=round(processing_seconds, 4),
+                audio_duration_seconds=round(original_duration, 4),
+                transcription_duration_seconds=round(transcription_duration, 4),
+                asr_inference_seconds_total=round(asr_inference_seconds_total, 4),
+                rtf=round(processing_seconds / original_duration, 6) if original_duration > 0 else 0.0,
+                chunk_count=len(chunk_plan),
+                model_size=transcriber.runtime.model_size,
+                device=transcriber.runtime.device,
+                compute_type=transcriber.runtime.compute_type,
+                engine=transcriber.runtime.engine,
+                stage_timings=stage_timings.to_dict(),
+                retry_budget=repair_coordinator.budget.to_dict(),
+                speed_state=speed_state_payload,
+                micro_rescue=micro_rescue_report or {},
+                repair=repair_report,
+                alignment=alignment_report or {},
+            )
+
+            transcriber._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
+            quality_summary = result_quality_summary(
+                merged_segments,
+                audio_quality,
+                retry_report,
+                repair_report=repair_report,
+            )
+            result = TranscriptResult(
+                input_file=str(input_file),
+                source_stem=input_file.stem,
+                total_duration=original_duration,
+                detected_language=first_language or transcriber.runtime.language,
+                language_probability=first_language_probability,
+                profile_name=transcriber.runtime.profile_name,
+                model_size=transcriber.runtime.model_size,
+                device=transcriber.runtime.device,
+                compute_type=transcriber.runtime.compute_type,
+                segments=merged_segments,
+                settings=transcriber._settings_payload(
+                    speech_windows_total=speech_windows_total,
+                    speech_duration_total=speech_duration_total,
+                    quality_summary=quality_summary,
+                    manifest_path=paths.manifest_path,
+                    audio_preparation=audio_preparation,
+                    retry_report=retry_report,
+                    pipeline_telemetry=pipeline_telemetry,
+                    diarization_report=diarization_report,
+                    alignment_report=alignment_report,
+                    segmentation_report=segmentation_report_payload,
+                    micro_rescue_report=micro_rescue_report,
+                    repair_report=repair_report,
+                    pipeline_stage_metrics=pipeline_executor.stage_metrics(),
+                    pipeline_manifest_path=paths.base_dir / "pipeline_manifest.json",
+                ),
+                created_at_utc=now_utc_iso(),
+                audio_quality=audio_quality,
+                audio_preparation=audio_preparation,
+                prepared_audio_path=None
+                if audio_preparation is None
+                else audio_preparation.prepared_audio_path,
+                browser_media_path=None
+                if audio_preparation is None
+                else audio_preparation.browser_media_path,
+                summary=summary_payload,
+                pipeline_telemetry=pipeline_telemetry,
+                alignment_report=alignment_report,
+                adaptive_strategy=None
+                if transcriber.config.adaptive_strategy is None
+                else transcriber.config.adaptive_strategy.to_dict(),
+            )
+
+            def publish_exports() -> ExportArtifact:
+                transcriber._emit_event("exporting", "Writing transcript exports to disk.")
+                published = export_all(result, paths, transcriber.config)
+                segmentation_report_path = paths.manifest_path.with_name("segmentation_report.json")
+                write_json(segmentation_report_path, segmentation_report_payload)
+                published["segmentation_report"] = segmentation_report_path
+                repair_report_path = paths.manifest_path.with_name("repair_report.json")
+                write_json(repair_report_path, repair_report)
+                published["repair_report"] = repair_report_path
+                published["raw_transcript"] = raw_transcript_path
+                published["reconciled_transcript"] = reconciled_transcript_path
+                published["repaired_transcript"] = repaired_transcript_path
+                published["assembled_transcript"] = assembled_transcript_path
+                published["final_transcript"] = final_transcript_path
+                file_hashes = {key: hash_file(path) for key, path in published.items() if path.is_file()}
+                return ExportArtifact(
+                    files={key: str(path) for key, path in published.items()},
+                    file_hashes=file_hashes,
+                )
+
+            export_identity = hash_value(
+                {
+                    "exporters": hash_file(_source_path("export", "exporters.py")),
+                    "subtitle_cues": hash_file(_source_path("export", "subtitle_cues.py")),
+                    "time_format": hash_file(_source_path("export", "time_format.py")),
+                    "packages": package_versions("python-docx", "jinja2"),
+                }
+            )
+            export_execution = pipeline_executor.run(
+                ExportStage(publish_exports),
+                ExportInput(
+                    result_payload=result.to_dict(),
+                    output_directory=str(paths.base_dir),
+                    implementation_identity=export_identity,
+                ),
+            )
+            saved = {key: Path(raw_path) for key, raw_path in export_execution.value.files.items()}
+            stage_timings.export_seconds = export_execution.wall_seconds
+            pipeline_executor.complete_run()
+            lineage_path = paths.base_dir / "artifact_lineage.json"
+            write_json(
+                lineage_path,
+                {
+                    "version": 2,
+                    "pipeline_version": pipeline_executor.manifest.get("pipeline_version"),
+                    "execution_id": execution_id,
+                    "edges": list(pipeline_executor.manifest.get("lineage", [])),
+                },
+            )
+            saved["pipeline_manifest"] = paths.base_dir / "pipeline_manifest.json"
+            saved["artifact_lineage"] = lineage_path
+            if audio_preparation and audio_preparation.prepared_audio_path:
+                saved["prepared_audio"] = Path(audio_preparation.prepared_audio_path)
+            if audio_preparation and audio_preparation.browser_media_path:
+                saved["browser_media"] = Path(audio_preparation.browser_media_path)
+
+            manifest["status"] = "done"
+            manifest["last_error"] = None
+            manifest["final_files"] = {k: str(v) for k, v in saved.items()}
+            manifest["audio_preparation"] = None if audio_preparation is None else audio_preparation.to_dict()
+            manifest["retry_report"] = retry_report
+            manifest["repair_report"] = repair_report
+            manifest["repair_policy_version"] = repair_coordinator.policy_version
+            final_repair_state = repair_coordinator.state_dict()
+            manifest["repair_ledger_hash"] = final_repair_state["ledger_hash"]
+            manifest["repair_state_hash"] = final_repair_state["state_hash"]
+            manifest["repair_state"] = final_repair_state
+            manifest["pipeline_metrics"] = pipeline_telemetry.to_dict()
+            manifest["pipeline_manifest_path"] = str(paths.base_dir / "pipeline_manifest.json")
+            manifest["pipeline_stage_metrics"] = pipeline_executor.stage_metrics()
+            manifest["chunk_telemetry"] = chunk_telemetry
+            manifest["diarization_report"] = diarization_report
+            manifest["alignment_report"] = alignment_report
+            manifest["segmentation_report"] = segmentation_report_payload
+            manifest["micro_rescue_report"] = micro_rescue_report
+            manifest["adaptive_strategy"] = (
+                None
+                if transcriber.config.adaptive_strategy is None
+                else transcriber.config.adaptive_strategy.to_dict()
+            )
+            manifest["execution_deviations"] = [
+                {
+                    "stage": item.stage,
+                    "reason": item.reason,
+                    "original_value": item.original_value,
+                    "effective_value": item.effective_value,
+                }
+                for item in transcriber.execution_deviations
+            ]
+            store.save(manifest)
+            transcriber._emit_event("completed", "Pipeline completed and manifest saved.")
+            return result, saved
+        except Exception as exc:
+            pipeline_executor.fail_run(exc)
+            raise
+        finally:
+            remove_directory_silent(temp_root)
+            release_torch_memory(transcriber.logger, reason="pipeline_finished")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -18,7 +18,7 @@ def setup_logger(log_dir: Path, *, privacy_mode: bool = False) -> logging.Logger
         fmt="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    file_name = datetime.now(timezone.utc).strftime("transcriber_%Y%m%d_%H%M%S.log")
+    file_name = datetime.now(UTC).strftime("transcriber_%Y%m%d_%H%M%S.log")
     file_handler = logging.FileHandler(log_dir / file_name, encoding="utf-8")
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(formatter)

@@ -54,12 +54,18 @@ class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
         self.interval_seconds = max(0.05, interval_seconds)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._process: Any | None = None
         self.peak_rss_bytes: int | None = None
         self.peak_cpu_percent: float | None = None
         self.peak_gpu_allocated_bytes: int | None = None
 
     def __enter__(self) -> ResourceMonitor:
-        self._thread = threading.Thread(target=self._run, daemon=True, name="quality-lab-resource-monitor")
+        self._prime_process_cpu_sampler()
+        self._thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name="quality-lab-resource-monitor",
+        )
         self._thread.start()
         return self
 
@@ -73,15 +79,31 @@ class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
         while not self._stop.wait(self.interval_seconds):
             self._sample()
 
-    def _sample(self) -> None:
+    def _prime_process_cpu_sampler(self) -> None:
         try:
             import psutil  # type: ignore[import-untyped]
 
-            process = psutil.Process()
-            rss = int(process.memory_info().rss)
-            cpu = float(process.cpu_percent(interval=None))
-            self.peak_rss_bytes = rss if self.peak_rss_bytes is None else max(self.peak_rss_bytes, rss)
-            self.peak_cpu_percent = cpu if self.peak_cpu_percent is None else max(self.peak_cpu_percent, cpu)
+            self._process = psutil.Process()
+            self._process.cpu_percent(interval=None)
+        except Exception:
+            self._process = None
+
+    def _sample(self) -> None:
+        try:
+            if self._process is None:
+                self._prime_process_cpu_sampler()
+            process = self._process
+            if process is not None:
+                rss = int(process.memory_info().rss)
+                cpu = float(process.cpu_percent(interval=None))
+                self.peak_rss_bytes = (
+                    rss if self.peak_rss_bytes is None else max(self.peak_rss_bytes, rss)
+                )
+                self.peak_cpu_percent = (
+                    cpu
+                    if self.peak_cpu_percent is None
+                    else max(self.peak_cpu_percent, cpu)
+                )
         except Exception:
             pass
         try:
@@ -315,11 +337,14 @@ class QualityLabRunner:
     @staticmethod
     def _runtime_payload(result: TranscriptResult, elapsed: float, resources: ResourceMonitor) -> dict[str, Any]:
         telemetry = result.pipeline_telemetry.to_dict() if result.pipeline_telemetry is not None else {}
+        settings = result.settings if isinstance(result.settings, dict) else {}
         return {
             "processing_seconds": round(float(elapsed), 4),
             "audio_duration_seconds": float(result.total_duration),
             "rtf": (float(elapsed) / float(result.total_duration) if result.total_duration > 0 else 0.0),
             "pipeline_telemetry": telemetry,
+            "pipeline_stage_metrics": dict(settings.get("pipeline_stage_metrics", {})),
+            "pipeline_manifest_path": settings.get("pipeline_manifest_path"),
             "resources": resources.to_dict(),
         }
 

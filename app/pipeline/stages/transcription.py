@@ -1,0 +1,513 @@
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from app.core.asr_orchestrator import ASROrchestrator
+from app.core.micro_rescue import MicroRescueController
+from app.core.models import AudioPreparationReport, PipelineStageTimings, TranscriptSegment
+from app.export.exporters import export_txt, export_txt_with_timestamps
+from app.media.decoder import (
+    decode_audio_to_float32,
+    extract_audio_chunk,
+    human_duration,
+    remove_file_silent,
+    slice_audio_array,
+)
+from app.pipeline.context import PipelineContext
+from app.pipeline.serialization import segments_from_payload, segments_to_payload
+from app.pipeline.stage import JsonPipelineStage
+from app.pipeline.stages.artifacts import TranscriptionRepairArtifact
+from app.pipeline.validation import validate_segments
+from app.repair import RepairCoordinator
+from app.repair.report import validate_repair_report
+from app.segmentation import (
+    BoundaryReconciliationStats,
+    SegmentationOwner,
+    SegmentationReport,
+    reconcile_chunk_boundaries,
+)
+from app.storage.checkpoints import checkpoint_path, save_checkpoint
+from app.storage.manifest import ManifestStore
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptionRepairInput:
+    prepared_audio_fingerprint: str
+    chunk_plan_hash: str
+    speech_window_plan_hash: str
+    segmentation_owner: str
+    repair_policy_version: str
+    implementation_identity: str
+    execution_plan_subset: dict[str, Any]
+    evaluation_controls: dict[str, Any]
+
+
+class TranscriptionRepairStage(
+    JsonPipelineStage[TranscriptionRepairInput, TranscriptionRepairArtifact]
+):
+    stage_id = "repair"
+    stage_version = "2"
+    stage_label = "Transcribing and repairing speech chunks"
+    dependencies = ("segmentation",)
+
+    def __init__(self, runner: Callable[[], TranscriptionRepairArtifact]) -> None:
+        self._runner = runner
+
+    def fingerprint_payload(
+        self,
+        context: PipelineContext,
+        stage_input: TranscriptionRepairInput,
+    ) -> Any:
+        return {
+            "prepared_audio_fingerprint": stage_input.prepared_audio_fingerprint,
+            "chunk_plan_hash": stage_input.chunk_plan_hash,
+            "speech_window_plan_hash": stage_input.speech_window_plan_hash,
+            "segmentation_owner": stage_input.segmentation_owner,
+            "repair_policy_version": stage_input.repair_policy_version,
+            "implementation_identity": stage_input.implementation_identity,
+            "execution_plan_subset": stage_input.execution_plan_subset,
+            "evaluation_controls": stage_input.evaluation_controls,
+        }
+
+    def plan_fingerprint_payload(self, context: PipelineContext) -> Any:
+        return None
+
+    def execute(
+        self,
+        context: PipelineContext,
+        stage_input: TranscriptionRepairInput,
+    ) -> TranscriptionRepairArtifact:
+        return self._runner()
+
+    def validate(self, value: TranscriptionRepairArtifact) -> None:
+        validate_segments(value.raw_segments)
+        validate_segments(value.reconciled_segments)
+        validate_segments(value.repaired_segments)
+        if value.speech_windows_total < 0 or value.speech_duration_total < 0:
+            raise ValueError("Transcription speech counters cannot be negative.")
+        if value.asr_inference_seconds_total < 0:
+            raise ValueError("ASR inference duration cannot be negative.")
+
+    def encode(self, value: TranscriptionRepairArtifact) -> dict[str, Any]:
+        return {
+            "raw_segments": segments_to_payload(value.raw_segments),
+            "reconciled_segments": segments_to_payload(value.reconciled_segments),
+            "repaired_segments": segments_to_payload(value.repaired_segments),
+            "first_language": value.first_language,
+            "first_language_probability": value.first_language_probability,
+            "speech_windows_total": value.speech_windows_total,
+            "speech_duration_total": value.speech_duration_total,
+            "asr_inference_seconds_total": value.asr_inference_seconds_total,
+            "chunk_telemetry": value.chunk_telemetry,
+            "stage_timing_deltas": value.stage_timing_deltas,
+            "retry_report": value.retry_report,
+            "repair_report": value.repair_report,
+            "repair_state": value.repair_state,
+            "micro_rescue_report": value.micro_rescue_report,
+            "speed_state": value.speed_state,
+            "segmentation_report": value.segmentation_report,
+        }
+
+    def decode(self, payload: dict[str, Any]) -> TranscriptionRepairArtifact:
+        return TranscriptionRepairArtifact(
+            raw_segments=segments_from_payload(list(payload.get("raw_segments", []))),
+            reconciled_segments=segments_from_payload(list(payload.get("reconciled_segments", []))),
+            repaired_segments=segments_from_payload(list(payload.get("repaired_segments", []))),
+            first_language=payload.get("first_language"),
+            first_language_probability=(
+                None
+                if payload.get("first_language_probability") is None
+                else float(payload["first_language_probability"])
+            ),
+            speech_windows_total=int(payload.get("speech_windows_total", 0) or 0),
+            speech_duration_total=float(payload.get("speech_duration_total", 0.0) or 0.0),
+            asr_inference_seconds_total=float(
+                payload.get("asr_inference_seconds_total", 0.0) or 0.0
+            ),
+            chunk_telemetry=list(payload.get("chunk_telemetry", [])),
+            stage_timing_deltas={
+                str(key): float(value)
+                for key, value in dict(payload.get("stage_timing_deltas", {})).items()
+            },
+            retry_report=dict(payload.get("retry_report", {})),
+            repair_report=dict(payload.get("repair_report", {})),
+            repair_state=dict(payload.get("repair_state", {})),
+            micro_rescue_report=(
+                None
+                if payload.get("micro_rescue_report") is None
+                else dict(payload.get("micro_rescue_report", {}))
+            ),
+            speed_state=dict(payload.get("speed_state", {})),
+            segmentation_report=dict(payload.get("segmentation_report", {})),
+        )
+
+
+class TranscriptionRepairExecutor:
+    """Behavior-preserving executor for the expensive ASR/repair boundary."""
+
+    def __init__(self, transcriber: Any) -> None:
+        self.transcriber = transcriber
+
+    def run(
+        self,
+        *,
+        input_file: Path,
+        source_audio: Path,
+        original_duration: float,
+        transcription_duration: float,
+        chunk_plan: list[Any],
+        speech_plan: Any,
+        segmentation_report: SegmentationReport,
+        paths: Any,
+        temp_root: Path,
+        store: ManifestStore,
+        manifest: dict[str, Any],
+        start_idx: int,
+        initial_segments: list[TranscriptSegment],
+        initial_language: str | None,
+        initial_language_probability: float | None,
+        initial_speech_windows_total: int,
+        initial_speech_duration_total: float,
+        initial_asr_inference_seconds_total: float,
+        initial_chunk_telemetry: list[dict[str, Any]],
+        prepared_audio_fingerprint: str,
+        model_identity: str,
+        effective_owner: SegmentationOwner,
+        speech_window_plan_hash: str,
+        chunk_plan_hash: str,
+        audio_quality: Any,
+        audio_preparation: AudioPreparationReport | None,
+        repair_coordinator: RepairCoordinator,
+    ) -> TranscriptionRepairArtifact:
+        """Execute expensive ASR and repair work behind one cacheable stage boundary."""
+
+        transcriber = self.transcriber
+
+        if transcriber.engine is None:
+            transcriber._configure_runtime_and_engine(transcriber.config, runtime=transcriber.runtime)
+        transcriber._ensure_runtime_ready()
+        stage_timings = PipelineStageTimings()
+        all_segments = list(initial_segments)
+        first_language = initial_language
+        first_language_probability = initial_language_probability
+        speech_windows_total = initial_speech_windows_total
+        speech_duration_total = initial_speech_duration_total
+        asr_inference_seconds_total = initial_asr_inference_seconds_total
+        chunk_telemetry = list(initial_chunk_telemetry)
+        total_chunks = len(chunk_plan)
+        if total_chunks > 0:
+            transcriber._emit_event("transcribing", f"Transcribing started: total_chunks={total_chunks}.")
+
+        asr_orchestrator = ASROrchestrator(
+            engine=transcriber.engine,
+            runtime=transcriber.runtime,
+            config=transcriber.config,
+            logger=transcriber.logger,
+            base_initial_prompt=transcriber.initial_prompt,
+            event_callback=transcriber._emit_event,
+            execution_plan=transcriber.execution_plan,
+            repair_coordinator=repair_coordinator,
+        )
+
+        decoded_audio = None
+        in_memory_chunks_enabled = (
+            transcriber.execution_plan.segmentation.in_memory_chunks_enabled
+            and transcriber.execution_plan.model.selected_profile == "realtime_quality"
+            and total_chunks > 0
+        )
+        if in_memory_chunks_enabled:
+            try:
+                audio_decode_started = time.perf_counter()
+                transcriber._emit_event("audio", "Decoding transcription audio once for in-memory chunk slicing.")
+                decoded_audio = decode_audio_to_float32(
+                    source_audio,
+                    transcriber.execution_plan.preparation.target_sample_rate,
+                )
+                stage_timings.audio_decode_seconds = time.perf_counter() - audio_decode_started
+                transcriber.logger.info(
+                    "Realtime in-memory chunks enabled: samples=%d sample_rate=%d",
+                    int(decoded_audio.shape[0]),
+                    transcriber.execution_plan.preparation.target_sample_rate,
+                )
+            except Exception as exc:
+                decoded_audio = None
+                transcriber._emit_event(
+                    "audio",
+                    f"In-memory chunk slicing unavailable, falling back to FFmpeg chunks: {exc}",
+                )
+                transcriber.logger.warning(
+                    "In-memory chunk slicing unavailable, using FFmpeg chunk extraction: %s",
+                    exc,
+                )
+
+        for idx in range(start_idx, total_chunks):
+            if transcriber.cancellation_check is not None and transcriber.cancellation_check():
+                raise RuntimeError("Transcription cancelled before the next chunk.")
+            chunk = chunk_plan[idx]
+            chunk_file = temp_root / f"chunk_{chunk.index:04d}.wav"
+            transcriber.logger.info(
+                "Chunk %d/%d start=%s duration=%s",
+                idx + 1,
+                len(chunk_plan),
+                human_duration(chunk.start),
+                human_duration(chunk.duration),
+            )
+            transcriber._emit_event("progress", f"Progress: {idx + 1}/{total_chunks}")
+            transcriber._emit_event("transcribing", f"Transcribing chunk {idx + 1}/{total_chunks}.")
+            manifest["chunks"][idx]["status"] = "running"
+            store.save(manifest)
+
+            try:
+                if decoded_audio is not None:
+                    chunk_input = slice_audio_array(
+                        decoded_audio,
+                        start_seconds=chunk.start,
+                        duration_seconds=chunk.duration,
+                        sample_rate=transcriber.execution_plan.preparation.target_sample_rate,
+                    )
+                else:
+                    extract_audio_chunk(
+                        source_audio,
+                        chunk_file,
+                        chunk.start,
+                        chunk.duration,
+                        transcriber.execution_plan.preparation.target_sample_rate,
+                        audio_enhance=False,
+                        normalize_audio=False,
+                        remove_silence=False,
+                    )
+                    chunk_input = chunk_file
+
+                speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
+                chunk_result = asr_orchestrator.transcribe_chunk(
+                    chunk_input,
+                    chunk_start_seconds=chunk.start,
+                    chunk_duration=chunk.duration,
+                    drop_overlap_before=chunk.drop_overlap_before,
+                    speech_window_count=speech_count,
+                    speech_duration=speech_duration,
+                    chunk_index=idx,
+                    total_chunks=total_chunks,
+                    source=chunk.source.value,
+                    internal_vad_allowed=chunk.internal_vad_allowed,
+                )
+                segments = transcriber._postprocess_segments(
+                    chunk_result.segments,
+                    split_sentences=True,
+                    refine=True,
+                    respect_speaker=False,
+                )
+                detected_language = chunk_result.detected_language
+                language_probability = chunk_result.language_probability
+                stats = chunk_result.stats
+
+                asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
+                stage_timings.add_from_chunk_stats(stats)
+                chunk_telemetry.append({"index": chunk.index, **stats})
+                segmentation_report.register_chunk_stats(stats)
+
+                if detected_language and first_language is None:
+                    first_language = detected_language
+                    first_language_probability = language_probability
+                all_segments.extend(segments)
+                speech_windows_total += speech_count
+                speech_duration_total += speech_duration
+
+                repair_state = repair_coordinator.state_dict()
+                save_checkpoint(
+                    checkpoint_path(paths.checkpoints_dir, chunk.index),
+                    status="done",
+                    segments=segments,
+                    detected_language=detected_language,
+                    language_probability=language_probability,
+                    speech_windows_count=speech_count,
+                    speech_duration=speech_duration,
+                    plan_version=transcriber.execution_plan.plan_version,
+                    plan_hash=transcriber.execution_plan.plan_hash,
+                    input_fingerprint=transcriber.execution_plan.input_fingerprint,
+                    prepared_audio_fingerprint=prepared_audio_fingerprint,
+                    model_identity=model_identity,
+                    execution_id=transcriber.execution_id,
+                    segmentation_owner=effective_owner.value,
+                    speech_window_plan_hash=speech_window_plan_hash,
+                    chunk_plan_hash=chunk_plan_hash,
+                    repair_policy_version=repair_coordinator.policy_version,
+                    repair_ledger_hash=repair_state["ledger_hash"],
+                    repair_state_hash=repair_state["state_hash"],
+                    repair_state=repair_state,
+                )
+                entry = manifest["chunks"][idx]
+                entry.update(
+                    {
+                        "status": "done",
+                        "segment_count": len(segments),
+                        "speech_windows_count": speech_count,
+                        "speech_duration": round(speech_duration, 3),
+                        "error": None,
+                        "stats": stats,
+                    }
+                )
+                manifest["repair_policy_version"] = repair_coordinator.policy_version
+                manifest["repair_ledger_hash"] = repair_state["ledger_hash"]
+                manifest["repair_state_hash"] = repair_state["state_hash"]
+                manifest["repair_state"] = repair_state
+                store.save(manifest)
+                repair_coordinator.checkpoint_chunk(f"chunk:{idx:06d}")
+
+                partial = transcriber._build_partial_result(
+                    input_file,
+                    original_duration,
+                    all_segments,
+                    first_language,
+                    first_language_probability,
+                    audio_quality,
+                    audio_preparation,
+                    paths,
+                )
+                export_txt(partial, paths.partial_txt_path)
+                export_txt_with_timestamps(partial, paths.partial_txt_timestamps_path)
+                transcriber._emit_event(
+                    "chunk_done",
+                    f"Chunk done: {idx + 1}/{total_chunks}; segments={len(segments)}",
+                )
+            except Exception as exc:
+                manifest["chunks"][idx]["status"] = "failed"
+                manifest["chunks"][idx]["error"] = str(exc)
+                manifest["status"] = "failed"
+                manifest["last_error"] = str(exc)
+                store.save(manifest)
+                raise
+            finally:
+                remove_file_silent(chunk_file)
+
+        raw_segments = transcriber._deduplicate_segments(all_segments)
+        postprocess_started = time.perf_counter()
+        transcriber._emit_event(
+            "reconciliation",
+            "Reconciling chunk boundaries before semantic post-processing.",
+        )
+        if transcriber.evaluation_controls.boundary_reconciliation_enabled:
+            reconciled_segments, reconciliation_stats = reconcile_chunk_boundaries(
+                all_segments,
+                audio_duration_seconds=transcription_duration,
+            )
+        else:
+            reconciled_segments = sorted(all_segments, key=lambda item: (item.start, item.end, item.id))
+            reconciliation_stats = BoundaryReconciliationStats(
+                duplicate_segments_removed=0,
+                prefix_words_removed=0,
+                timestamp_repairs=0,
+            )
+            transcriber._emit_event(
+                "evaluation_ablation",
+                "Boundary reconciliation disabled by an injected quality-lab control.",
+            )
+        segmentation_report.boundary_duplicates_removed = reconciliation_stats.duplicate_segments_removed
+        segmentation_report.boundary_prefix_words_removed = reconciliation_stats.prefix_words_removed
+        segmentation_report.timestamp_repairs = reconciliation_stats.timestamp_repairs
+        segmentation_report.validate_runtime_invariants()
+        merged_segments = transcriber._postprocess_segments(
+            reconciled_segments,
+            split_sentences=True,
+            refine=True,
+            respect_speaker=False,
+        )
+        stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
+
+        micro_rescue_report: dict[str, Any] | None = None
+        micro_rescue_started = time.perf_counter()
+        repair = transcriber.execution_plan.repair
+        if transcriber.execution_plan.model.selected_profile == "realtime_quality" and repair.micro_rescue_enabled:
+            if decoded_audio is None:
+                transcriber._emit_event("micro_rescue", "Micro-rescue skipped: in-memory audio is not available.")
+                micro_rescue_report = {
+                    "enabled": False,
+                    "disabled_by": "in_memory_audio_unavailable",
+                    "attempted": 0,
+                    "replaced": 0,
+                    "dropped": 0,
+                    "rejected": 0,
+                    "items": [],
+                }
+            else:
+                transcriber._emit_event("micro_rescue", "Running selective language-drift micro-rescue.")
+                controller = MicroRescueController(
+                    engine=transcriber.engine,
+                    config=transcriber.config,
+                    logger=transcriber.logger,
+                    execution_plan=transcriber.execution_plan,
+                    repair_coordinator=repair_coordinator,
+                )
+                language_policy_snapshot = asr_orchestrator.current_language_policy()
+                merged_segments, micro_report = controller.run(
+                    audio=decoded_audio,
+                    sample_rate=transcriber.execution_plan.preparation.target_sample_rate,
+                    segments=merged_segments,
+                    file_language=(
+                        language_policy_snapshot.get("expected_language")
+                        or first_language
+                        or (None if transcriber.runtime.language == "auto" else transcriber.runtime.language)
+                    ),
+                    language_probability=first_language_probability,
+                    speed_state=asr_orchestrator.speed_state,
+                )
+                micro_report.target_language_policy["dynamic_language_policy"] = language_policy_snapshot
+                resolved_micro_rescue_report = micro_report.to_dict()
+                micro_rescue_report = resolved_micro_rescue_report
+                asr_inference_seconds_total += float(
+                    resolved_micro_rescue_report.get("inference_seconds", 0.0) or 0.0
+                )
+                transcriber._emit_event(
+                    "micro_rescue",
+                    "Micro-rescue done: "
+                    f"attempted={resolved_micro_rescue_report.get('attempted', 0)}, "
+                    f"replaced={resolved_micro_rescue_report.get('replaced', 0)}, "
+                    f"dropped={resolved_micro_rescue_report.get('dropped', 0)}.",
+                )
+                postprocess_started = time.perf_counter()
+                merged_segments = transcriber._postprocess_segments(
+                    merged_segments,
+                    split_sentences=True,
+                    refine=True,
+                    respect_speaker=False,
+                )
+                stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
+        stage_timings.micro_rescue_seconds = time.perf_counter() - micro_rescue_started
+
+        confidence_retry_started = time.perf_counter()
+        repair_report_obj = repair_coordinator.build_report()
+        validate_repair_report(repair_report_obj)
+        repair_report = repair_report_obj.to_dict()
+        retry_report = {
+            "enabled": True,
+            "mode": "unified_repair_engine",
+            "attempted": repair_report["extra_decode_attempts"],
+            "replaced": repair_report["accepted_repairs"],
+            "skipped": repair_report["budget_exhausted"],
+            "retry_improvement": None,
+            "policy_version": repair_report["policy_version"],
+            "ledger_hash": repair_report["ledger_hash"],
+        }
+        stage_timings.confidence_retry_seconds = time.perf_counter() - confidence_retry_started
+        return TranscriptionRepairArtifact(
+            raw_segments=raw_segments,
+            reconciled_segments=reconciled_segments,
+            repaired_segments=merged_segments,
+            first_language=first_language,
+            first_language_probability=first_language_probability,
+            speech_windows_total=speech_windows_total,
+            speech_duration_total=speech_duration_total,
+            asr_inference_seconds_total=asr_inference_seconds_total,
+            chunk_telemetry=chunk_telemetry,
+            stage_timing_deltas=stage_timings.to_dict(),
+            retry_report=retry_report,
+            repair_report=repair_report,
+            repair_state=repair_coordinator.state_dict(),
+            micro_rescue_report=micro_rescue_report,
+            speed_state=asr_orchestrator.speed_state.to_dict(),
+            segmentation_report=segmentation_report.to_dict(),
+        )

@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -77,15 +78,11 @@ def _parse_volume_detect(text: str) -> tuple[float | None, float | None]:
 
     for line in text.splitlines():
         if "mean_volume:" in line:
-            try:
+            with suppress(ValueError):
                 mean_volume = float(line.split("mean_volume:", 1)[1].split("dB", 1)[0].strip())
-            except ValueError:
-                pass
         if "max_volume:" in line:
-            try:
+            with suppress(ValueError):
                 max_volume = float(line.split("max_volume:", 1)[1].split("dB", 1)[0].strip())
-            except ValueError:
-                pass
 
     return mean_volume, max_volume
 
@@ -113,10 +110,8 @@ def _detect_silence_seconds(input_path: Path) -> float | None:
     total = 0.0
 
     for match in re.finditer(r"silence_duration:\s*([0-9.]+)", text):
-        try:
+        with suppress(ValueError):
             total += float(match.group(1))
-        except ValueError:
-            pass
 
     return round(total, 3)
 

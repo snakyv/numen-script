@@ -97,12 +97,17 @@ class AdaptiveProfileSelector:
             updates.setdefault("realtime_retry_only_danger", True)
             updates.setdefault("realtime_confidence_retry_budget", 0)
             updates.setdefault("realtime_compact_chunking", True)
-            reasons.append("Short low-risk file detected, using realtime quality cascade v2 with strict retry budget.")
+            reasons.append(
+                "Short low-risk file detected, using realtime quality cascade v2 with strict retry budget."
+            )
 
         if selected_profile == "long_cpu":
             updates.setdefault("chunk_length_seconds", 1200)
             updates.setdefault("chunk_overlap_seconds", 2)
-            updates.setdefault("confidence_retry_max_segments", 3 if high_audio_risk else config.confidence_retry_max_segments)
+            updates.setdefault(
+                "confidence_retry_max_segments",
+                3 if high_audio_risk else config.confidence_retry_max_segments,
+            )
             reasons.append("Long CPU job detected, using larger chunks and conservative retry limits.")
 
         if duration < self.thresholds.short_audio_seconds and high_audio_risk:
@@ -145,7 +150,9 @@ class AdaptiveProfileSelector:
                 reasons.append("Short file with high audio risk detected, selecting max_quality.")
                 return "max_quality"
             if realtime_clean:
-                reasons.append("Short clean low-risk file detected, selecting realtime_quality for strict-budget fast decoding.")
+                reasons.append(
+                    "Short clean low-risk file detected, selecting realtime_quality for strict-budget fast decoding."
+                )
                 return "realtime_quality"
             reasons.append("Short file is not clean enough for realtime auto mode, selecting balanced.")
             return "balanced"
@@ -165,7 +172,9 @@ class AdaptiveProfileSelector:
         reasons.append("General-purpose audio detected, selecting balanced.")
         return "balanced"
 
-    def _is_realtime_auto_candidate(self, audio_quality: AudioQualityReport, *, duration_seconds: float) -> bool:
+    def _is_realtime_auto_candidate(
+        self, audio_quality: AudioQualityReport, *, duration_seconds: float
+    ) -> bool:
         """Allow auto→realtime_quality only for clearly safe short audio.
 
         Realtime mode is a latency profile, not a universal quality profile.
@@ -182,25 +191,39 @@ class AdaptiveProfileSelector:
         speech_ratio = audio_quality.speech_ratio
         if speech_ratio is None:
             return False
-        if not (self.thresholds.realtime_min_speech_ratio <= speech_ratio <= self.thresholds.realtime_max_speech_ratio):
+        if not (
+            self.thresholds.realtime_min_speech_ratio
+            <= speech_ratio
+            <= self.thresholds.realtime_max_speech_ratio
+        ):
             return False
-        if audio_quality.estimated_snr_db is not None and audio_quality.estimated_snr_db < self.thresholds.realtime_min_snr_db:
+        if (
+            audio_quality.estimated_snr_db is not None
+            and audio_quality.estimated_snr_db < self.thresholds.realtime_min_snr_db
+        ):
             return False
-        if audio_quality.clipping_risk or audio_quality.low_volume_risk:
-            return False
-        return True
+        return not (audio_quality.clipping_risk or audio_quality.low_volume_risk)
 
     def _has_high_audio_risk(self, audio_quality: AudioQualityReport) -> bool:
         if audio_quality.risk_level in self.HIGH_RISK_LEVELS:
             return True
 
-        if audio_quality.silence_ratio is not None and audio_quality.silence_ratio >= self.thresholds.high_silence_ratio:
+        if (
+            audio_quality.silence_ratio is not None
+            and audio_quality.silence_ratio >= self.thresholds.high_silence_ratio
+        ):
             return True
 
-        if audio_quality.speech_ratio is not None and audio_quality.speech_ratio <= self.thresholds.low_speech_ratio:
+        if (
+            audio_quality.speech_ratio is not None
+            and audio_quality.speech_ratio <= self.thresholds.low_speech_ratio
+        ):
             return True
 
-        if audio_quality.estimated_snr_db is not None and audio_quality.estimated_snr_db < self.thresholds.low_snr_db:
+        if (
+            audio_quality.estimated_snr_db is not None
+            and audio_quality.estimated_snr_db < self.thresholds.low_snr_db
+        ):
             return True
 
         return bool(audio_quality.clipping_risk and audio_quality.low_volume_risk)
@@ -215,7 +238,10 @@ class AdaptiveProfileSelector:
         if audio_quality.silence_ratio is not None and audio_quality.silence_ratio >= 0.45:
             return True
 
-        if audio_quality.estimated_snr_db is not None and audio_quality.estimated_snr_db < self.thresholds.medium_snr_db:
+        if (
+            audio_quality.estimated_snr_db is not None
+            and audio_quality.estimated_snr_db < self.thresholds.medium_snr_db
+        ):
             return True
 
         return bool(audio_quality.clipping_risk or audio_quality.low_volume_risk)

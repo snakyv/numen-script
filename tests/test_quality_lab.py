@@ -556,3 +556,46 @@ def test_baseline_integrity_and_stability_analysis(tmp_path: Path) -> None:
 
     stability = analyze_run_stability([first_dir / "run.json", second_dir / "run.json"])
     assert stability["metrics"]["wer"]["observed_range"] == pytest.approx(0.02)
+
+
+def test_resource_monitor_reuses_primed_process_for_cpu_sampling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from app.evaluation.runner import ResourceMonitor
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.cpu_values = iter((0.0, 37.5, 62.0))
+            self.rss_values = iter((100, 200))
+
+        def cpu_percent(self, interval: None = None) -> float:
+            assert interval is None
+            return next(self.cpu_values)
+
+        def memory_info(self) -> SimpleNamespace:
+            return SimpleNamespace(rss=next(self.rss_values))
+
+    process = FakeProcess()
+    process_factory_calls: list[int] = []
+
+    def process_factory() -> FakeProcess:
+        process_factory_calls.append(1)
+        return process
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        SimpleNamespace(Process=process_factory),
+    )
+
+    monitor = ResourceMonitor()
+    monitor._prime_process_cpu_sampler()
+    monitor._sample()
+    monitor._sample()
+
+    assert len(process_factory_calls) == 1
+    assert monitor.peak_rss_bytes == 200
+    assert monitor.peak_cpu_percent == 62.0

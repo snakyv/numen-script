@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import gc
 import time
-from pathlib import Path
-from typing import Any
+from contextlib import suppress
 
 from app.audio.backends.base import AudioEnhancer, EnhancementRequest, EnhancementResult
 from app.audio.backends.ffmpeg_backend import FFmpegBackend
@@ -93,12 +92,14 @@ class DeepFilterBackend(AudioEnhancer):
                     source_quality=request.source_quality,
                 )
             )
-            try:
+            with suppress(Exception):
                 raw_output_path.unlink(missing_ok=True)
-            except Exception:
-                pass
 
-            success = ffmpeg_result.success and request.output_path.exists() and request.output_path.stat().st_size > 0
+            success = (
+                ffmpeg_result.success
+                and request.output_path.exists()
+                and request.output_path.stat().st_size > 0
+            )
             return EnhancementResult(
                 success=success,
                 backend_name=self.name,
@@ -106,7 +107,9 @@ class DeepFilterBackend(AudioEnhancer):
                 processing_seconds=time.perf_counter() - started,
                 filters=list(request.filters),
                 pre_snr=None if request.source_quality is None else request.source_quality.estimated_snr_db,
-                error=None if success else (ffmpeg_result.error or "DeepFilterNet did not produce an output file."),
+                error=None
+                if success
+                else (ffmpeg_result.error or "DeepFilterNet did not produce an output file."),
                 metadata={"sample_rate": request.sample_rate, "post_filter_backend": "ffmpeg"},
             )
         except Exception as exc:
@@ -121,16 +124,10 @@ class DeepFilterBackend(AudioEnhancer):
             )
         finally:
             # Important before Whisper model allocation/inference.
-            try:
+            with suppress(Exception):
                 del model  # type: ignore[name-defined]
-            except Exception:
-                pass
-            try:
+            with suppress(Exception):
                 del enhanced  # type: ignore[name-defined]
-            except Exception:
-                pass
-            try:
+            with suppress(Exception):
                 del audio  # type: ignore[name-defined]
-            except Exception:
-                pass
             _cleanup_accelerators()

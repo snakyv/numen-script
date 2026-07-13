@@ -6,6 +6,12 @@ import json
 from pathlib import Path
 
 from app.core.models import TranscriptResult, TranscriptSegment
+from app.export.subtitle_cues import (
+    SubtitleCue,
+    SubtitleTrack,
+    build_subtitle_track,
+    write_subtitle_track,
+)
 from app.export.time_format import format_ass_time, format_timestamp
 
 
@@ -17,45 +23,69 @@ def export_txt(result: TranscriptResult, output_path: Path) -> None:
     output_path.write_text(result.full_text(include_speakers=True) + "\n", encoding="utf-8")
 
 
-def export_txt_with_timestamps(result: TranscriptResult, output_path: Path) -> None:
+def _cue_speaker_prefix(cue: SubtitleCue) -> str:
+    return f"{cue.speaker}: " if cue.speaker else ""
+
+
+def _subtitle_track(result: TranscriptResult, track: SubtitleTrack | None) -> SubtitleTrack:
+    return track or build_subtitle_track(
+        result.segments,
+        audio_duration_seconds=result.total_duration,
+    )
+
+
+def export_txt_with_timestamps(
+    result: TranscriptResult,
+    output_path: Path,
+    *,
+    track: SubtitleTrack | None = None,
+) -> None:
     lines = []
-    for s in result.segments:
-        if not s.text.strip():
-            continue
-        flags = f" [{' '.join(s.quality_flags)}]" if s.quality_flags else ""
+    for cue in _subtitle_track(result, track).cues:
         lines.append(
-            f"[{format_timestamp(s.start)} --> {format_timestamp(s.end)}]{flags} {_speaker_prefix(s)}{s.text.strip()}"
+            f"[{format_timestamp(cue.start)} --> {format_timestamp(cue.end)}] "
+            f"{_cue_speaker_prefix(cue)}{cue.text.replace(chr(10), ' ')}"
         )
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def export_srt(result: TranscriptResult, output_path: Path) -> None:
+def export_srt(
+    result: TranscriptResult,
+    output_path: Path,
+    *,
+    track: SubtitleTrack | None = None,
+) -> None:
     blocks = []
-    index = 1
-    for s in result.segments:
-        text = s.text.strip()
-        if not text:
-            continue
-        start = format_timestamp(s.start, decimal_marker=",")
-        end = format_timestamp(s.end, decimal_marker=",")
-        blocks.append(f"{index}\n{start} --> {end}\n{_speaker_prefix(s)}{text}")
-        index += 1
+    for cue in _subtitle_track(result, track).cues:
+        start = format_timestamp(cue.start, decimal_marker=",")
+        end = format_timestamp(cue.end, decimal_marker=",")
+        blocks.append(
+            f"{cue.index}\n{start} --> {end}\n"
+            f"{_cue_speaker_prefix(cue)}{cue.text}"
+        )
     output_path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
 
-def export_vtt(result: TranscriptResult, output_path: Path) -> None:
+def export_vtt(
+    result: TranscriptResult,
+    output_path: Path,
+    *,
+    track: SubtitleTrack | None = None,
+) -> None:
     blocks = ["WEBVTT", ""]
-    for s in result.segments:
-        text = s.text.strip()
-        if not text:
-            continue
-        blocks.append(f"{format_timestamp(s.start)} --> {format_timestamp(s.end)}")
-        blocks.append(f"{_speaker_prefix(s)}{text}")
+    for cue in _subtitle_track(result, track).cues:
+        blocks.append(f"{format_timestamp(cue.start)} --> {format_timestamp(cue.end)}")
+        blocks.append(f"{_cue_speaker_prefix(cue)}{cue.text}")
         blocks.append("")
     output_path.write_text("\n".join(blocks), encoding="utf-8")
 
 
-def export_ass(result: TranscriptResult, output_path: Path) -> None:
+def export_ass(
+    result: TranscriptResult,
+    output_path: Path,
+    *,
+    track: SubtitleTrack | None = None,
+) -> None:
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1920
@@ -69,12 +99,13 @@ Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    for s in result.segments:
-        text = s.text.strip().replace("\n", "\\N")
-        if not text:
-            continue
-        name = s.speaker or ""
-        events.append(f"Dialogue: 0,{format_ass_time(s.start)},{format_ass_time(s.end)},Default,{name},0,0,0,,{text}")
+    for cue in _subtitle_track(result, track).cues:
+        text = cue.text.replace("\n", "\\N")
+        name = cue.speaker or ""
+        events.append(
+            f"Dialogue: 0,{format_ass_time(cue.start)},{format_ass_time(cue.end)},"
+            f"Default,{name},0,0,0,,{text}"
+        )
     output_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
@@ -171,12 +202,21 @@ document.querySelectorAll('.segment').forEach(s => s.addEventListener('click', (
     output_path.write_text(doc, encoding="utf-8")
 
 
-def export_lrc(result: TranscriptResult, output_path: Path) -> None:
+def export_lrc(
+    result: TranscriptResult,
+    output_path: Path,
+    *,
+    track: SubtitleTrack | None = None,
+) -> None:
     lines = []
-    for s in result.segments:
-        text = s.text.strip()
-        if text:
-            lines.append(f"[{format_timestamp(s.start, always_include_hours=False, decimal_marker='.')}]{_speaker_prefix(s)}{text}")
+    for cue in _subtitle_track(result, track).cues:
+        timestamp = format_timestamp(
+            cue.start,
+            always_include_hours=False,
+            decimal_marker=".",
+        )
+        text = cue.text.replace("\n", " ")
+        lines.append(f"[{timestamp}]{_cue_speaker_prefix(cue)}{text}")
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -204,22 +244,74 @@ def export_docx(result: TranscriptResult, output_path: Path) -> None:
 
 def export_all(result: TranscriptResult, paths, config) -> dict[str, Path]:
     saved: dict[str, Path] = {}
+    timed_export_enabled = any(
+        (
+            config.export_txt_timestamps,
+            config.export_srt,
+            config.export_vtt,
+            config.export_ass,
+            config.export_lrc,
+        )
+    )
+    subtitle_track = (
+        build_subtitle_track(
+            result.segments,
+            audio_duration_seconds=result.total_duration,
+        )
+        if timed_export_enabled
+        else None
+    )
+    if subtitle_track is not None:
+        subtitle_cues_path = paths.base_dir / "subtitle_cues.json"
+        write_subtitle_track(subtitle_track, subtitle_cues_path)
+        saved["subtitle_cues"] = subtitle_cues_path
+
     operations = [
-        (config.export_txt, "txt", paths.txt_path, export_txt),
-        (config.export_txt_timestamps, "txt_timestamps", paths.txt_timestamps_path, export_txt_with_timestamps),
-        (config.export_srt, "srt", paths.srt_path, export_srt),
-        (config.export_vtt, "vtt", paths.vtt_path, export_vtt),
-        (config.export_ass, "ass", paths.ass_path, export_ass),
-        (config.export_csv, "csv", paths.csv_path, export_csv),
-        (config.export_json, "json", paths.json_path, export_json),
-        (config.export_markdown, "markdown", paths.markdown_path, export_markdown),
-        (config.export_html, "html", paths.html_path, export_html),
-        (config.export_lrc, "lrc", paths.lrc_path, export_lrc),
-        (config.export_docx, "docx", paths.docx_path, export_docx),
+        (config.export_txt, "txt", paths.txt_path, lambda p: export_txt(result, p)),
+        (
+            config.export_txt_timestamps,
+            "txt_timestamps",
+            paths.txt_timestamps_path,
+            lambda p: export_txt_with_timestamps(result, p, track=subtitle_track),
+        ),
+        (
+            config.export_srt,
+            "srt",
+            paths.srt_path,
+            lambda p: export_srt(result, p, track=subtitle_track),
+        ),
+        (
+            config.export_vtt,
+            "vtt",
+            paths.vtt_path,
+            lambda p: export_vtt(result, p, track=subtitle_track),
+        ),
+        (
+            config.export_ass,
+            "ass",
+            paths.ass_path,
+            lambda p: export_ass(result, p, track=subtitle_track),
+        ),
+        (config.export_csv, "csv", paths.csv_path, lambda p: export_csv(result, p)),
+        (config.export_json, "json", paths.json_path, lambda p: export_json(result, p)),
+        (
+            config.export_markdown,
+            "markdown",
+            paths.markdown_path,
+            lambda p: export_markdown(result, p),
+        ),
+        (config.export_html, "html", paths.html_path, lambda p: export_html(result, p)),
+        (
+            config.export_lrc,
+            "lrc",
+            paths.lrc_path,
+            lambda p: export_lrc(result, p, track=subtitle_track),
+        ),
+        (config.export_docx, "docx", paths.docx_path, lambda p: export_docx(result, p)),
     ]
-    for enabled, key, path, func in operations:
+    for enabled, key, path, operation in operations:
         if not enabled:
             continue
-        func(result, path)
+        operation(path)
         saved[key] = path
     return saved

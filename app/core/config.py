@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import argparse
 import os
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -67,7 +68,6 @@ def _env_bool(name: str, default: bool) -> bool:
     if normalized in {"0", "false", "no", "n", "off"}:
         return False
     raise ValueError(f"Invalid boolean value for {name}: {value}")
-
 
 
 def _env_tuple(name: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
@@ -193,7 +193,6 @@ PROFILE_DEFINITIONS: dict[str, ProfileDefinition] = {
         word_timestamps=False,
         condition_on_previous_text=False,
     ),
-
     "realtime_quality": ProfileDefinition(
         name="realtime_quality",
         description=(
@@ -304,7 +303,9 @@ def get_profile_definition(profile_name: str) -> ProfileDefinition:
     try:
         return PROFILE_DEFINITIONS[profile_name]
     except KeyError as exc:
-        raise ValueError(f"Неизвестный профиль '{profile_name}'. Доступно: {', '.join(PROFILE_NAMES)}") from exc
+        raise ValueError(
+            f"Неизвестный профиль '{profile_name}'. Доступно: {', '.join(PROFILE_NAMES)}"
+        ) from exc
 
 
 def iter_profile_descriptions() -> Iterable[ProfileDefinition]:
@@ -338,7 +339,7 @@ class TranscriptionStrategy:
         explicit = set(self.explicit_overrides)
         return {key: value for key, value in self.updates.items() if key not in explicit}
 
-    def apply_to(self, config: "AppConfig") -> "AppConfig":
+    def apply_to(self, config: AppConfig) -> AppConfig:
         """Return a new AppConfig with this strategy applied."""
 
         updates: dict[str, Any] = {
@@ -464,7 +465,7 @@ class AppConfig:
     max_media_duration_seconds: int
 
     @classmethod
-    def from_env(cls) -> "AppConfig":
+    def from_env(cls) -> AppConfig:
         return cls(
             output_dir=Path(_env_str("OUTPUT_DIR", "output")),
             log_dir=Path(_env_str("LOG_DIR", "logs")),
@@ -539,8 +540,12 @@ class AppConfig:
             realtime_primary_best_of=_env_int("REALTIME_PRIMARY_BEST_OF", 1),
             realtime_escalation_beam_size=_env_int("REALTIME_ESCALATION_BEAM_SIZE", 4),
             realtime_escalation_best_of=_env_int("REALTIME_ESCALATION_BEST_OF", 1),
-            realtime_max_orchestrator_retries_per_chunk=_env_int("REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_CHUNK", 1),
-            realtime_max_orchestrator_retries_per_job=_env_int("REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_JOB", 2),
+            realtime_max_orchestrator_retries_per_chunk=_env_int(
+                "REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_CHUNK", 1
+            ),
+            realtime_max_orchestrator_retries_per_job=_env_int(
+                "REALTIME_MAX_ORCHESTRATOR_RETRIES_PER_JOB", 2
+            ),
             realtime_retry_only_danger=_env_bool("REALTIME_RETRY_ONLY_DANGER", True),
             realtime_rtf_governor_multiplier=_env_float("REALTIME_RTF_GOVERNOR_MULTIPLIER", 1.75),
             realtime_confidence_retry_budget=_env_int("REALTIME_CONFIDENCE_RETRY_BUDGET", 0),
@@ -550,15 +555,25 @@ class AppConfig:
             realtime_compact_min_chunk_seconds=_env_float("REALTIME_COMPACT_MIN_CHUNK_SECONDS", 1.0),
             realtime_micro_rescue=_env_bool("REALTIME_MICRO_RESCUE", True),
             realtime_max_micro_rescues_per_job=_env_int("REALTIME_MAX_MICRO_RESCUES_PER_JOB", 2),
-            realtime_max_micro_rescue_seconds_total=_env_float("REALTIME_MAX_MICRO_RESCUE_SECONDS_TOTAL", 8.0),
-            realtime_max_micro_rescue_segment_seconds=_env_float("REALTIME_MAX_MICRO_RESCUE_SEGMENT_SECONDS", 4.5),
+            realtime_max_micro_rescue_seconds_total=_env_float(
+                "REALTIME_MAX_MICRO_RESCUE_SECONDS_TOTAL", 8.0
+            ),
+            realtime_max_micro_rescue_segment_seconds=_env_float(
+                "REALTIME_MAX_MICRO_RESCUE_SEGMENT_SECONDS", 4.5
+            ),
             realtime_micro_rescue_max_wall_seconds=_env_float("REALTIME_MICRO_RESCUE_MAX_WALL_SECONDS", 15.0),
-            realtime_micro_rescue_padding_before_seconds=_env_float("REALTIME_MICRO_RESCUE_PADDING_BEFORE_SECONDS", 0.25),
-            realtime_micro_rescue_padding_after_seconds=_env_float("REALTIME_MICRO_RESCUE_PADDING_AFTER_SECONDS", 0.35),
+            realtime_micro_rescue_padding_before_seconds=_env_float(
+                "REALTIME_MICRO_RESCUE_PADDING_BEFORE_SECONDS", 0.25
+            ),
+            realtime_micro_rescue_padding_after_seconds=_env_float(
+                "REALTIME_MICRO_RESCUE_PADDING_AFTER_SECONDS", 0.35
+            ),
             realtime_micro_rescue_beam_size=_env_int("REALTIME_MICRO_RESCUE_BEAM_SIZE", 2),
             realtime_micro_rescue_best_of=_env_int("REALTIME_MICRO_RESCUE_BEST_OF", 1),
             realtime_micro_rescue_temperature=_env_float("REALTIME_MICRO_RESCUE_TEMPERATURE", 0.0),
-            realtime_micro_rescue_min_score_improvement=_env_int("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT", 8),
+            realtime_micro_rescue_min_score_improvement=_env_int(
+                "REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT", 8
+            ),
             dynamic_language_policy=_env_bool("DYNAMIC_LANGUAGE_POLICY", True),
             language_window_size=_env_int("LANGUAGE_WINDOW_SIZE", 5),
             language_window_min_probability=_env_float("LANGUAGE_WINDOW_MIN_PROBABILITY", 0.72),
@@ -568,8 +583,12 @@ class AppConfig:
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
-            benchmark_reference_path=None if _env_optional_str("BENCHMARK_REFERENCE_PATH") is None else Path(str(_env_optional_str("BENCHMARK_REFERENCE_PATH"))),
-            benchmark_output_path=None if _env_optional_str("BENCHMARK_OUTPUT_PATH") is None else Path(str(_env_optional_str("BENCHMARK_OUTPUT_PATH"))),
+            benchmark_reference_path=None
+            if _env_optional_str("BENCHMARK_REFERENCE_PATH") is None
+            else Path(str(_env_optional_str("BENCHMARK_REFERENCE_PATH"))),
+            benchmark_output_path=None
+            if _env_optional_str("BENCHMARK_OUTPUT_PATH") is None
+            else Path(str(_env_optional_str("BENCHMARK_OUTPUT_PATH"))),
             benchmark_profiles=_env_tuple("BENCHMARK_PROFILES", ()),
             benchmark_compare_prepared_audio=_env_bool("BENCHMARK_COMPARE_PREPARED_AUDIO", True),
             benchmark_compare_retry=_env_bool("BENCHMARK_COMPARE_RETRY", True),
@@ -579,7 +598,7 @@ class AppConfig:
             max_media_duration_seconds=_env_int("MAX_MEDIA_DURATION_SECONDS", 4 * 60 * 60),
         )
 
-    def merged_with_namespace(self, args: argparse.Namespace) -> "AppConfig":
+    def merged_with_namespace(self, args: argparse.Namespace) -> AppConfig:
         updates: dict[str, object] = {}
         explicit_override_fields = {
             "model_size",
@@ -672,9 +691,13 @@ class AppConfig:
         if "benchmark_profiles" in updates:
             raw_profiles = updates["benchmark_profiles"]
             if isinstance(raw_profiles, str):
-                updates["benchmark_profiles"] = tuple(item.strip() for item in raw_profiles.split(",") if item.strip())
+                updates["benchmark_profiles"] = tuple(
+                    item.strip() for item in raw_profiles.split(",") if item.strip()
+                )
             elif raw_profiles:
-                updates["benchmark_profiles"] = tuple(str(item).strip() for item in raw_profiles if str(item).strip())
+                updates["benchmark_profiles"] = tuple(
+                    str(item).strip() for item in raw_profiles if str(item).strip()
+                )
             else:
                 updates["benchmark_profiles"] = ()
         if "output_dir" in updates and updates["output_dir"]:
@@ -709,9 +732,12 @@ class AppConfig:
             raise ValueError("CHUNK_LENGTH_SECONDS must be >= 30.")
         if self.chunk_overlap_seconds is not None and self.chunk_overlap_seconds < 0:
             raise ValueError("CHUNK_OVERLAP_SECONDS must be >= 0.")
-        if self.chunk_length_seconds is not None and self.chunk_overlap_seconds is not None:
-            if self.chunk_overlap_seconds >= self.chunk_length_seconds:
-                raise ValueError("CHUNK_OVERLAP_SECONDS must be smaller than CHUNK_LENGTH_SECONDS.")
+        if (
+            self.chunk_length_seconds is not None
+            and self.chunk_overlap_seconds is not None
+            and self.chunk_overlap_seconds >= self.chunk_length_seconds
+        ):
+            raise ValueError("CHUNK_OVERLAP_SECONDS must be smaller than CHUNK_LENGTH_SECONDS.")
         if self.sample_rate not in {8000, 16000, 22050, 44100, 48000}:
             raise ValueError("SAMPLE_RATE must be a common ffmpeg-compatible value.")
         if self.audio_forensics_backend not in {"auto", "ffmpeg", "deepfilter", "none"}:

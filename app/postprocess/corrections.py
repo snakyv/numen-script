@@ -12,7 +12,7 @@ class CorrectionDictionary:
         self.replacements = replacements or {}
 
     @classmethod
-    def from_json(cls, path: Path | None) -> "CorrectionDictionary":
+    def from_json(cls, path: Path | None) -> CorrectionDictionary:
         if path is None:
             return cls({})
         if not path.exists():

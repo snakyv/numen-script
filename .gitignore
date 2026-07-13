@@ -71,3 +71,8 @@ Thumbs.db
 *.sqlite3.migration.lock
 *.sqlite.migration.lock
 *.db.migration.lock
+
+# Local Stage validation evidence
+stage7_*_run.log
+stage7_*_results.zip
+.stage7_*/

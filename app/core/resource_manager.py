@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import gc
 import logging
-from contextlib import contextmanager
-from typing import Iterator
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 
 
 def release_torch_memory(logger: logging.Logger | None = None, *, reason: str | None = None) -> None:
@@ -17,21 +17,17 @@ def release_torch_memory(logger: logging.Logger | None = None, *, reason: str | 
     ASR/diarization/alignment stages.
     """
 
-    try:
+    with suppress(Exception):
         gc.collect()
-    except Exception:
-        pass
 
     try:
         import torch  # type: ignore
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-            try:
+            # ipc_collect is not available/meaningful on all CUDA builds.
+            with suppress(Exception):
                 torch.cuda.ipc_collect()
-            except Exception:
-                # ipc_collect is not available/meaningful on all CUDA builds.
-                pass
     except Exception as exc:
         if logger is not None:
             suffix = f" ({reason})" if reason else ""
