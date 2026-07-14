@@ -38,6 +38,38 @@ def aggregate_samples(samples: Iterable[SampleEvaluationResult]) -> dict[str, An
     extra_attempts = sum(int(_nested(sample.metrics, "repair", "extra_decode_attempts") or 0) for sample in items)
     harmful = sum(int(_nested(sample.metrics, "repair", "harmful_repairs") or 0) for sample in items)
     accepted = sum(int(_nested(sample.metrics, "repair", "accepted_repairs") or 0) for sample in items)
+    primary_candidates = sum(
+        int(_nested(sample.metrics, "repair", "primary_candidates") or 0)
+        for sample in items
+    )
+    policy_triggered = sum(
+        int(_nested(sample.metrics, "repair", "policy_triggered_repairs") or 0)
+        for sample in items
+    )
+    policy_suppressed = sum(
+        int(_nested(sample.metrics, "repair", "policy_suppressed_repairs") or 0)
+        for sample in items
+    )
+    natural_suppressed = sum(
+        int(_nested(sample.metrics, "repair", "natural_repetition_suppressed") or 0)
+        for sample in items
+    )
+    shadow_disagreements = sum(
+        int(_nested(sample.metrics, "repair", "shadow_disagreements") or 0)
+        for sample in items
+    )
+    no_op_retries = sum(
+        int(_nested(sample.metrics, "repair", "no_op_retry_attempts") or 0)
+        for sample in items
+    )
+    equivalent_retries = sum(
+        int(_nested(sample.metrics, "repair", "equivalent_retry_candidates") or 0)
+        for sample in items
+    )
+    material_retries = sum(
+        int(_nested(sample.metrics, "repair", "material_retry_candidates") or 0)
+        for sample in items
+    )
     hallucinated = sum(int(_nested(sample.metrics, "silence", "hallucinated_words") or 0) for sample in items)
     silence_seconds = sum(float(_nested(sample.metrics, "silence", "silence_duration_seconds") or 0.0) for sample in items)
     short_counts = sum(int(_nested(sample.metrics, "boundary", "short_utterance_count") or 0) for sample in items)
@@ -66,6 +98,30 @@ def aggregate_samples(samples: Iterable[SampleEvaluationResult]) -> dict[str, An
         "harmful_repairs": harmful,
         "harmful_repair_rate": (harmful / accepted if accepted else None),
         "extra_decode_attempts": extra_attempts,
+        "repair_trigger_rate": (
+            policy_triggered / primary_candidates if primary_candidates else 0.0
+        ),
+        "extra_decode_rate": (
+            extra_attempts / primary_candidates if primary_candidates else 0.0
+        ),
+        "retry_acceptance_rate": (accepted / extra_attempts if extra_attempts else None),
+        "no_op_retry_rate": (no_op_retries / extra_attempts if extra_attempts else None),
+        "equivalent_candidate_rate": (
+            equivalent_retries / (equivalent_retries + material_retries)
+            if equivalent_retries + material_retries
+            else None
+        ),
+        "natural_repetition_false_positive_rate": (
+            natural_suppressed / policy_suppressed if policy_suppressed else None
+        ),
+        "policy_suppression_rate": (
+            policy_suppressed / (policy_triggered + policy_suppressed)
+            if policy_triggered + policy_suppressed
+            else 0.0
+        ),
+        "shadow_disagreement_rate": (
+            shadow_disagreements / primary_candidates if primary_candidates else 0.0
+        ),
         "hallucinated_words_per_silence_minute": (
             hallucinated / (silence_seconds / 60.0) if silence_seconds > 0.0 else 0.0
         ),

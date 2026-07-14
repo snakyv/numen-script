@@ -35,6 +35,12 @@ def render_run_markdown(run: dict[str, Any]) -> str:
         "rtf",
         "short_utterance_recall",
         "harmful_repair_rate",
+        "repair_trigger_rate",
+        "extra_decode_rate",
+        "retry_acceptance_rate",
+        "no_op_retry_rate",
+        "policy_suppression_rate",
+        "shadow_disagreement_rate",
         "hallucinated_words_per_silence_minute",
     ):
         lines.append(f"| {key} | {_format(aggregate.get(key))} |")

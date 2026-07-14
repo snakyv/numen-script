@@ -94,4 +94,23 @@ def build_repair_evaluation(
         review_required_count=int(repair_report.get("review_required", 0) or 0),
         budget_exhausted_count=int(repair_report.get("budget_exhausted", 0) or 0),
         decision_count=int(repair_report.get("primary_candidates", 0) or 0),
+        extra_decode_attempts=int(repair_report.get("extra_decode_attempts", 0) or 0),
+        accepted_repair_count=int(repair_report.get("accepted_repairs", 0) or 0),
+        policy_triggered_repairs=int(
+            repair_report.get("policy_triggered_repairs", 0) or 0
+        ),
+        policy_suppressed_repairs=int(
+            repair_report.get("policy_suppressed_repairs", 0) or 0
+        ),
+        natural_repetition_suppressed=int(
+            repair_report.get("natural_repetition_suppressed", 0) or 0
+        ),
+        shadow_disagreements=int(repair_report.get("shadow_disagreements", 0) or 0),
+        equivalent_retry_candidates=int(
+            repair_report.get("equivalent_retry_candidates", 0) or 0
+        ),
+        no_op_retry_attempts=int(repair_report.get("no_op_retry_attempts", 0) or 0),
+        material_retry_candidates=int(
+            repair_report.get("material_retry_candidates", 0) or 0
+        ),
     )

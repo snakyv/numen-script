@@ -48,6 +48,32 @@ class RepairReason(StrEnum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     CANCELLED = "cancelled"
     EXECUTION_FAILED = "execution_failed"
+    NATURAL_REPETITION = "natural_repetition"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    EXPECTED_UTILITY_TOO_LOW = "expected_utility_too_low"
+    EQUIVALENT_CANDIDATE = "equivalent_candidate"
+
+
+class RepairEvidenceCategory(StrEnum):
+    DECODER_LOOP = "decoder_loop"
+    ACOUSTIC_UNCERTAINTY = "acoustic_uncertainty"
+    POSSIBLE_DELETION = "possible_deletion"
+    BOUNDARY_DAMAGE = "boundary_damage"
+    LANGUAGE_INSTABILITY = "language_instability"
+    CONFIRMED_SILENCE = "confirmed_silence"
+    NATURAL_REPETITION = "natural_repetition"
+    PUNCTUATION_ONLY = "punctuation_only"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    HALLUCINATION_RISK = "hallucination_risk"
+
+
+class RepairDisposition(StrEnum):
+    ACCEPT_PRIMARY = "accept_primary"
+    REVIEW_ONLY = "review_only"
+    RETRY_CHUNK = "retry_chunk"
+    RETRY_SLICE = "retry_slice"
+    RETRY_LANGUAGE = "retry_language"
+    CONFIRM_SILENCE = "confirm_silence"
 
 
 class TranscriptQualityState(StrEnum):
@@ -76,6 +102,21 @@ class RepairEvidence:
     timestamp_flags: tuple[str, ...] = ()
     boundary_flags: tuple[str, ...] = ()
     quality_flags: tuple[str, ...] = ()
+    evidence_version: str = "repair-evidence-v2"
+    categories: tuple[str, ...] = ()
+    decoder_loop_score: float = 0.0
+    natural_repetition_score: float = 0.0
+    unigram_repetition_ratio: float = 0.0
+    repeated_ngram_ratio: float = 0.0
+    repeated_span_ratio: float = 0.0
+    context_progression_ratio: float = 0.0
+    lexical_diversity: float = 0.0
+    max_cycle_repetitions: int = 0
+    cycle_token_count: int = 0
+    repeated_cycle: tuple[str, ...] = ()
+    independent_signal_count: int = 0
+    supporting_signals: tuple[str, ...] = ()
+    opposing_signals: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,6 +140,36 @@ class RepairEvidence:
             timestamp_flags=tuple(str(item) for item in payload.get("timestamp_flags", ())),
             boundary_flags=tuple(str(item) for item in payload.get("boundary_flags", ())),
             quality_flags=tuple(str(item) for item in payload.get("quality_flags", ())),
+            evidence_version=str(payload.get("evidence_version", "repair-evidence-v1")),
+            categories=tuple(str(item) for item in payload.get("categories", ())),
+            decoder_loop_score=float(payload.get("decoder_loop_score", 0.0) or 0.0),
+            natural_repetition_score=float(
+                payload.get("natural_repetition_score", 0.0) or 0.0
+            ),
+            unigram_repetition_ratio=float(
+                payload.get("unigram_repetition_ratio", payload.get("repetition_ratio", 0.0))
+                or 0.0
+            ),
+            repeated_ngram_ratio=float(payload.get("repeated_ngram_ratio", 0.0) or 0.0),
+            repeated_span_ratio=float(payload.get("repeated_span_ratio", 0.0) or 0.0),
+            context_progression_ratio=float(
+                payload.get("context_progression_ratio", 0.0) or 0.0
+            ),
+            lexical_diversity=float(payload.get("lexical_diversity", 0.0) or 0.0),
+            max_cycle_repetitions=max(
+                0, int(payload.get("max_cycle_repetitions", 0) or 0)
+            ),
+            cycle_token_count=max(0, int(payload.get("cycle_token_count", 0) or 0)),
+            repeated_cycle=tuple(str(item) for item in payload.get("repeated_cycle", ())),
+            independent_signal_count=max(
+                0, int(payload.get("independent_signal_count", 0) or 0)
+            ),
+            supporting_signals=tuple(
+                str(item) for item in payload.get("supporting_signals", ())
+            ),
+            opposing_signals=tuple(
+                str(item) for item in payload.get("opposing_signals", ())
+            ),
         )
 
 
@@ -195,6 +266,9 @@ class RepairInstruction:
     initial_prompt: str | None = None
     vad_filter: bool | None = None
     language: str | None = None
+    expected_utility: float | None = None
+    policy_decision_id: str | None = None
+    authorization_explanation: str | None = None
 
     @property
     def audio_seconds(self) -> float:
@@ -212,6 +286,10 @@ class RepairInstruction:
             "audio_start": round(self.audio_start, 6),
             "audio_end": round(self.audio_end, 6),
             "decode_options": self.to_decode_options().to_dict(),
+            "policy_decision_id": self.policy_decision_id,
+            "expected_utility": (
+                None if self.expected_utility is None else round(self.expected_utility, 6)
+            ),
         }
         encoded = json.dumps(
             payload,
@@ -239,6 +317,37 @@ class RepairInstruction:
         payload["action"] = self.action.value
         payload["reason"] = self.reason.value
         payload["audio_seconds"] = round(self.audio_seconds, 4)
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class RepairPolicyDecision:
+    decision_id: str
+    policy_version: str
+    detector_version: str
+    chunk_id: str
+    candidate_id: str
+    effective_disposition: RepairDisposition
+    legacy_disposition: RepairDisposition
+    reason: RepairReason
+    categories: tuple[str, ...]
+    supporting_signals: tuple[str, ...]
+    opposing_signals: tuple[str, ...]
+    independent_signal_count: int
+    expected_quality_gain: float
+    expected_decode_cost: float
+    harmful_change_risk: float
+    opportunity_cost: float
+    expected_utility: float
+    authorized: bool
+    shadow_disagreement: bool
+    explanation: str
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["effective_disposition"] = self.effective_disposition.value
+        payload["legacy_disposition"] = self.legacy_disposition.value
+        payload["reason"] = self.reason.value
         return payload
 
 
@@ -336,6 +445,9 @@ class RepairSelection:
     candidates: tuple[RepairCandidate, ...]
     final_outcome: RepairOutcome
     explanation: str
+    candidate_equivalence: str = "exactly_equivalent"
+    material_improvement: bool = False
+    improvement_signals: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -359,6 +471,20 @@ class RepairReport:
     final_outcomes: dict[str, str] = field(default_factory=dict)
     candidate_summaries: list[dict[str, Any]] = field(default_factory=list)
     decisions: list[dict[str, Any]] = field(default_factory=list)
+    evidence_version: str = "repair-evidence-v2"
+    detector_version: str = "repair-repetition-detector-v2"
+    comparator_version: str = "repair-candidate-comparator-v2"
+    event_schema_version: int = 1
+    policy_decisions: list[dict[str, Any]] = field(default_factory=list)
+    repair_events: list[dict[str, Any]] = field(default_factory=list)
+    policy_triggered_repairs: int = 0
+    policy_suppressed_repairs: int = 0
+    natural_repetition_suppressed: int = 0
+    shadow_disagreements: int = 0
+    equivalent_retry_candidates: int = 0
+    no_op_retry_attempts: int = 0
+    material_retry_candidates: int = 0
+    expected_utility_blocks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

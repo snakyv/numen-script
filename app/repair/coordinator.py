@@ -14,16 +14,30 @@ from app.repair.contracts import (
     RepairAuthorization,
     RepairBudgetLimits,
     RepairCandidate,
+    RepairDisposition,
     RepairInstruction,
     RepairOutcome,
+    RepairPolicyDecision,
     RepairReason,
     RepairReport,
     RepairReservation,
     RepairSelection,
 )
-from app.repair.evidence import build_repair_evidence, classify_repair_outcome, infer_repair_reasons
+from app.repair.equivalence import (
+    COMPARATOR_VERSION,
+    CandidateEquivalence,
+    classify_candidate_difference,
+)
+from app.repair.evidence import (
+    EVIDENCE_VERSION,
+    build_repair_evidence,
+    classify_repair_outcome,
+    infer_repair_reasons,
+)
 from app.repair.ledger import RepairLedger
 from app.repair.policy import RepairPolicy
+from app.repair.repetition import DETECTOR_VERSION
+from app.repair.report import summarize_policy_decisions
 
 
 class RepairCancelledError(RuntimeError):
@@ -83,6 +97,8 @@ class RepairCoordinator:
         self._reservation_instruction_ids: dict[str, str] = {}
         self._primary_count = 0
         self._candidate_count = 0
+        self._policy_decisions: dict[str, RepairPolicyDecision] = {}
+        self._selection_diagnostics: dict[str, dict[str, Any]] = {}
 
     @property
     def policy_version(self) -> str:
@@ -143,9 +159,7 @@ class RepairCoordinator:
         existing = self._candidates.get(candidate.candidate_id)
         if existing is not None:
             if existing != candidate:
-                raise RuntimeError(
-                    f"Repair candidate hash collision for {candidate.candidate_id}."
-                )
+                raise RuntimeError(f"Repair candidate hash collision for {candidate.candidate_id}.")
             return existing
         if action in {RepairAction.PRIMARY_DECODE, RepairAction.BASELINE_EVALUATION}:
             self._register_completed_candidate(candidate)
@@ -188,14 +202,35 @@ class RepairCoordinator:
         retry_best_of: int,
         initial_prompt: str | None,
     ) -> tuple[RepairInstruction, ...]:
-        return self.policy.build_chunk_instructions(
+        existing = self._policy_decisions.get(candidate.chunk_id)
+        if existing is not None:
+            if existing.candidate_id != candidate.candidate_id:
+                raise RuntimeError(
+                    f"Repair policy decision for {candidate.chunk_id} references another candidate."
+                )
+            instruction = self.policy.instruction_for_decision(
+                candidate=candidate,
+                decision=existing,
+                internal_vad_allowed=internal_vad_allowed,
+                retry_beam_size=retry_beam_size,
+                retry_best_of=retry_best_of,
+                initial_prompt=initial_prompt,
+            )
+            return () if instruction is None else (instruction,)
+
+        decision, instructions = self.policy.build_chunk_plan(
             candidate,
             max_chunk_repairs=max(0, self.execution_plan.repair.max_chunk_retries_per_chunk),
             internal_vad_allowed=internal_vad_allowed,
             retry_beam_size=retry_beam_size,
             retry_best_of=retry_best_of,
             initial_prompt=initial_prompt,
+            remaining_job_retries=self.budget.remaining_job_retries,
+            max_job_retries=self.budget.limits.max_attempts_per_job,
         )
+        self._policy_decisions[candidate.chunk_id] = decision
+        self._notify_state_changed()
+        return instructions
 
     def authorize(
         self,
@@ -240,9 +275,9 @@ class RepairCoordinator:
             expected_wall_seconds=expected_wall_seconds,
         )
         if authorization.allowed and authorization.reservation is not None:
-            self._reservation_instruction_ids[
-                authorization.reservation.reservation_id
-            ] = instruction.instruction_id
+            self._reservation_instruction_ids[authorization.reservation.reservation_id] = (
+                instruction.instruction_id
+            )
         if not authorization.allowed:
             snapshot = self.budget.snapshot()
             self.ledger.append(
@@ -263,31 +298,42 @@ class RepairCoordinator:
     def authorize_slice(
         self,
         *,
-        chunk_id: str,
-        parent_candidate_id: str,
-        reason: RepairReason,
+        candidate: RepairCandidate,
         audio_start: float,
         audio_end: float,
-    ) -> tuple[RepairInstruction, RepairAuthorization]:
-        instruction = RepairInstruction(
-            chunk_id=chunk_id,
-            action=RepairAction.SLICE_REPAIR,
-            reason=reason,
-            strategy_name="slice_repair",
-            parent_candidate_id=parent_candidate_id,
+    ) -> tuple[RepairInstruction | None, RepairAuthorization]:
+        self.ensure_not_cancelled()
+        decision = self._policy_decisions.get(candidate.chunk_id)
+        if decision is None:
+            decision = self.policy.decide(
+                candidate,
+                remaining_job_retries=self.budget.remaining_job_retries,
+                max_job_retries=self.budget.limits.max_attempts_per_job,
+            )
+            self._policy_decisions[candidate.chunk_id] = decision
+            self._notify_state_changed()
+        elif decision.candidate_id != candidate.candidate_id:
+            raise RuntimeError(
+                f"Repair policy decision for {candidate.chunk_id} references another candidate."
+            )
+
+        instruction = self.policy.build_slice_instruction(
+            candidate=candidate,
+            decision=decision,
             audio_start=audio_start,
             audio_end=audio_end,
-            temperature=0.0,
             beam_size=self.execution_plan.repair.micro_rescue_beam_size,
             best_of=self.execution_plan.repair.micro_rescue_best_of,
-            patience=1.0,
-            condition_on_previous_text=False,
-            initial_prompt=None,
-            vad_filter=False,
-            language=None,
         )
-        authorization = self.authorize(instruction)
-        return instruction, authorization
+        if instruction is None:
+            return (
+                None,
+                RepairAuthorization(
+                    allowed=False,
+                    blocked_reason=f"policy_{decision.reason.value}",
+                ),
+            )
+        return instruction, self.authorize(instruction)
 
     def commit_attempt(
         self,
@@ -377,9 +423,7 @@ class RepairCoordinator:
                 self._candidates.get(accepted_candidate_id),
             )
             if accepted is None:
-                raise RuntimeError(
-                    f"Repair selection for {chunk_id!r} references a missing candidate."
-                )
+                raise RuntimeError(f"Repair selection for {chunk_id!r} references a missing candidate.")
             return RepairSelection(
                 selected=accepted,
                 candidates=tuple(candidates),
@@ -399,13 +443,25 @@ class RepairCoordinator:
         }:
             explanation = f"{explanation} Further repair was not justified; human review is required."
         elif final_outcome is RepairOutcome.BUDGET_EXHAUSTED:
-            explanation = f"{explanation} Global repair budget was exhausted before a terminal candidate was found."
+            explanation = (
+                f"{explanation} Global repair budget was exhausted before a terminal candidate was found."
+            )
         selection = RepairSelection(
             selected=provisional.selected,
             candidates=provisional.candidates,
             final_outcome=final_outcome,
             explanation=explanation,
+            candidate_equivalence=provisional.candidate_equivalence,
+            material_improvement=provisional.material_improvement,
+            improvement_signals=provisional.improvement_signals,
         )
+        self._selection_diagnostics[chunk_id] = {
+            "candidate_equivalence": selection.candidate_equivalence,
+            "material_improvement": selection.material_improvement,
+            "improvement_signals": list(selection.improvement_signals),
+            "selected_candidate_id": selection.selected.candidate_id,
+            "explanation": selection.explanation,
+        }
         self._accepted_candidates[chunk_id] = selection.selected.candidate_id
         self._accepted_outcomes[chunk_id] = final_outcome
         snapshot = self.budget.snapshot()
@@ -447,22 +503,21 @@ class RepairCoordinator:
             "budget": self.budget.snapshot().to_dict(),
             "completed_candidate_ids": sorted(self._completed_candidate_ids),
             "accepted_candidates": dict(sorted(self._accepted_candidates.items())),
-            "accepted_outcomes": {
-                key: value.value for key, value in sorted(self._accepted_outcomes.items())
-            },
-            "candidate_actions": {
-                key: value.value for key, value in sorted(self._candidate_actions.items())
-            },
+            "accepted_outcomes": {key: value.value for key, value in sorted(self._accepted_outcomes.items())},
+            "candidate_actions": {key: value.value for key, value in sorted(self._candidate_actions.items())},
             "candidates": {
-                key: value.to_dict(include_segments=True)
-                for key, value in sorted(self._candidates.items())
+                key: value.to_dict(include_segments=True) for key, value in sorted(self._candidates.items())
             },
-            "candidate_summaries": {
-                key: value for key, value in sorted(self._candidate_summaries.items())
-            },
+            "candidate_summaries": {key: value for key, value in sorted(self._candidate_summaries.items())},
             "instruction_results": dict(sorted(self._instruction_results.items())),
             "primary_count": self._primary_count,
             "candidate_count": self._candidate_count,
+            "policy_decisions": {
+                key: value.to_dict() for key, value in sorted(self._policy_decisions.items())
+            },
+            "selection_diagnostics": {
+                key: value for key, value in sorted(self._selection_diagnostics.items())
+            },
         }
 
     def restore(self, payload: dict[str, Any]) -> None:
@@ -489,12 +544,9 @@ class RepairCoordinator:
         if expected_ledger_hash is not None and expected_ledger_hash != restored_ledger.hash:
             raise RuntimeError("Repair ledger hash mismatch during resume.")
 
-        completed_candidate_ids = {
-            str(item) for item in state.get("completed_candidate_ids", [])
-        }
+        completed_candidate_ids = {str(item) for item in state.get("completed_candidate_ids", [])}
         accepted_candidates = {
-            str(key): str(value)
-            for key, value in dict(state.get("accepted_candidates", {})).items()
+            str(key): str(value) for key, value in dict(state.get("accepted_candidates", {})).items()
         }
         accepted_outcomes = {
             str(key): RepairOutcome(str(value))
@@ -509,15 +561,20 @@ class RepairCoordinator:
             for key, value in dict(state.get("candidates", {})).items()
         }
         candidate_summaries = {
-            str(key): dict(value)
-            for key, value in dict(state.get("candidate_summaries", {})).items()
+            str(key): dict(value) for key, value in dict(state.get("candidate_summaries", {})).items()
         }
         instruction_results = {
-            str(key): str(value)
-            for key, value in dict(state.get("instruction_results", {})).items()
+            str(key): str(value) for key, value in dict(state.get("instruction_results", {})).items()
         }
         primary_count = max(0, int(state.get("primary_count", 0) or 0))
         candidate_count = max(0, int(state.get("candidate_count", 0) or 0))
+        policy_decisions = {
+            str(key): _policy_decision_from_dict(dict(value))
+            for key, value in dict(state.get("policy_decisions", {})).items()
+        }
+        selection_diagnostics = {
+            str(key): dict(value) for key, value in dict(state.get("selection_diagnostics", {})).items()
+        }
 
         if not set(candidates).issubset(completed_candidate_ids):
             raise RuntimeError("Repair candidate cache contains unknown candidate IDs.")
@@ -544,6 +601,21 @@ class RepairCoordinator:
             ledger_budget = restored_ledger.entries[-1].budget_after.to_dict()
             if ledger_budget != restored_budget.snapshot().to_dict():
                 raise RuntimeError("Repair ledger budget snapshot does not match durable budget state.")
+        decision_ids: set[str] = set()
+        for chunk_id, decision in policy_decisions.items():
+            if decision.chunk_id != chunk_id:
+                raise RuntimeError("Repair policy decision is stored under the wrong chunk ID.")
+            if decision.candidate_id not in completed_candidate_ids:
+                raise RuntimeError("Repair policy decision references an incomplete candidate.")
+            if decision.decision_id in decision_ids:
+                raise RuntimeError("Repair policy decision IDs are not unique.")
+            decision_ids.add(decision.decision_id)
+        for chunk_id, diagnostic in selection_diagnostics.items():
+            selected_id = diagnostic.get("selected_candidate_id")
+            if selected_id is not None and str(selected_id) not in completed_candidate_ids:
+                raise RuntimeError("Repair selection diagnostics reference an incomplete candidate.")
+            if chunk_id in accepted_candidates and str(selected_id) != accepted_candidates[chunk_id]:
+                raise RuntimeError("Repair selection diagnostics disagree with the durable selection.")
 
         self.budget = restored_budget
         self.ledger = restored_ledger
@@ -557,6 +629,8 @@ class RepairCoordinator:
         self._reservation_instruction_ids.clear()
         self._primary_count = primary_count
         self._candidate_count = candidate_count
+        self._policy_decisions = policy_decisions
+        self._selection_diagnostics = selection_diagnostics
 
     def candidate_for_instruction(self, instruction: RepairInstruction) -> RepairCandidate | None:
         candidate_id = self._instruction_results.get(instruction.instruction_id)
@@ -601,15 +675,26 @@ class RepairCoordinator:
             RepairAction.SLICE_REPAIR,
         }
         accepted_repairs = sum(
-            1
-            for candidate_id in accepted_ids
-            if self._candidate_actions.get(candidate_id) in repair_actions
+            1 for candidate_id in accepted_ids if self._candidate_actions.get(candidate_id) in repair_actions
         )
         rejected_repairs = sum(
             1
             for candidate_id, action in self._candidate_actions.items()
             if action in repair_actions and candidate_id not in accepted_ids
         )
+
+        # Policy counters and event payloads must be derived from the same
+        # immutable snapshot.  Reading the mutable coordinator mapping in
+        # several independent comprehensions can produce a report whose
+        # subset counters disagree on a real production path.
+        policy_decision_items = tuple(sorted(self._policy_decisions.items()))
+        policy_decisions = tuple(value for _, value in policy_decision_items)
+        policy_decision_by_chunk = dict(policy_decision_items)
+        policy_counters = summarize_policy_decisions(policy_decisions)
+        repair_events = self._build_repair_events(
+            policy_decisions=policy_decision_by_chunk,
+        )
+
         report = RepairReport(
             policy_version=self.policy_version,
             primary_candidates=self._primary_count,
@@ -620,18 +705,13 @@ class RepairCoordinator:
             confirmed_silence=sum(
                 1
                 for chunk_id, outcome in self._accepted_outcomes.items()
-                if chunk_id.startswith("chunk:")
-                and outcome is RepairOutcome.CONFIRMED_SILENCE
+                if chunk_id.startswith("chunk:") and outcome is RepairOutcome.CONFIRMED_SILENCE
             ),
             review_required=sum(
-                1
-                for outcome in self._accepted_outcomes.values()
-                if outcome is RepairOutcome.REVIEW_REQUIRED
+                1 for outcome in self._accepted_outcomes.values() if outcome is RepairOutcome.REVIEW_REQUIRED
             ),
             budget_exhausted=sum(
-                1
-                for outcome in self._accepted_outcomes.values()
-                if outcome is RepairOutcome.BUDGET_EXHAUSTED
+                1 for outcome in self._accepted_outcomes.values() if outcome is RepairOutcome.BUDGET_EXHAUSTED
             ),
             accepted_repairs=accepted_repairs,
             rejected_repairs=rejected_repairs,
@@ -639,16 +719,152 @@ class RepairCoordinator:
             ledger_hash=self.ledger.hash,
             completed_candidate_ids=sorted(self._completed_candidate_ids),
             accepted_candidates=dict(sorted(self._accepted_candidates.items())),
-            final_outcomes={
-                key: value.value for key, value in sorted(self._accepted_outcomes.items())
-            },
-            candidate_summaries=[
-                value for _, value in sorted(self._candidate_summaries.items())
-            ],
+            final_outcomes={key: value.value for key, value in sorted(self._accepted_outcomes.items())},
+            candidate_summaries=[value for _, value in sorted(self._candidate_summaries.items())],
             decisions=[entry.to_dict() for entry in entries],
+            evidence_version=EVIDENCE_VERSION,
+            detector_version=DETECTOR_VERSION,
+            comparator_version=COMPARATOR_VERSION,
+            policy_decisions=[value.to_dict() for value in policy_decisions],
+            repair_events=repair_events,
+            policy_triggered_repairs=policy_counters.triggered,
+            policy_suppressed_repairs=policy_counters.suppressed,
+            natural_repetition_suppressed=(policy_counters.natural_repetition_suppressed),
+            shadow_disagreements=policy_counters.shadow_disagreements,
+            equivalent_retry_candidates=sum(
+                1
+                for item in self._selection_diagnostics.values()
+                if item.get("candidate_equivalence")
+                in {
+                    CandidateEquivalence.EXACT.value,
+                    CandidateEquivalence.TEXT_EQUIVALENT.value,
+                    CandidateEquivalence.PUNCTUATION_ONLY.value,
+                    CandidateEquivalence.NUMERICAL_FORMAT_ONLY.value,
+                    CandidateEquivalence.MINOR_NONMATERIAL.value,
+                }
+                and len(self._candidates_for_chunk_durable(item.get("selected_candidate_id"))) > 1
+            ),
+            no_op_retry_attempts=self._no_op_retry_attempts(repair_events),
+            material_retry_candidates=self._material_retry_candidates(repair_events),
+            expected_utility_blocks=policy_counters.expected_utility_blocks,
         )
         return report
 
+    def _build_repair_events(
+        self,
+        *,
+        policy_decisions: dict[str, RepairPolicyDecision] | None = None,
+    ) -> list[dict[str, Any]]:
+        decisions = self._policy_decisions if policy_decisions is None else policy_decisions
+        events: list[dict[str, Any]] = []
+        chunks = sorted(
+            set(decisions)
+            | set(self._accepted_candidates)
+            | {str(item.get("chunk_id", "")) for item in self._candidate_summaries.values()}
+        )
+        for chunk_id in chunks:
+            summaries = sorted(
+                [
+                    dict(item)
+                    for item in self._candidate_summaries.values()
+                    if str(item.get("chunk_id")) == chunk_id
+                ],
+                key=lambda item: int(item.get("attempt_index", 1) or 1),
+            )
+            primary = next(
+                (
+                    item
+                    for item in summaries
+                    if item.get("action") in {"primary_decode", "baseline_evaluation"}
+                ),
+                None,
+            )
+            retries = [
+                item
+                for item in summaries
+                if item.get("action") in {"chunk_retry", "language_retry", "slice_repair"}
+            ]
+            selected_id = self._accepted_candidates.get(chunk_id)
+            selected = next(
+                (item for item in summaries if item.get("candidate_id") == selected_id),
+                None,
+            )
+            decision = decisions.get(chunk_id)
+            events.append(
+                {
+                    "event_schema_version": 1,
+                    "event_id": _hash_payload(
+                        {
+                            "chunk_id": chunk_id,
+                            "primary_candidate_id": None if primary is None else primary.get("candidate_id"),
+                            "selected_candidate_id": selected_id,
+                            "policy_version": self.policy_version,
+                        }
+                    ),
+                    "chunk_id": chunk_id,
+                    "policy_version": self.policy_version,
+                    "detector_version": DETECTOR_VERSION,
+                    "comparator_version": COMPARATOR_VERSION,
+                    "primary_candidate": primary,
+                    "policy_decision": None if decision is None else decision.to_dict(),
+                    "retry_candidates": retries,
+                    "selected_candidate": selected,
+                    "selection": self._selection_diagnostics.get(chunk_id),
+                    "decode_cost_seconds": round(
+                        sum(float(item.get("processing_seconds", 0.0) or 0.0) for item in retries),
+                        4,
+                    ),
+                    "extra_audio_seconds": round(
+                        sum(float(item.get("extra_audio_seconds", 0.0) or 0.0) for item in retries),
+                        4,
+                    ),
+                    "human_label": None,
+                    "actual_quality_delta": None,
+                }
+            )
+        return events
+
+    def _no_op_retry_attempts(
+        self,
+        events: list[dict[str, Any]] | None = None,
+    ) -> int:
+        count = 0
+        source_events = self._build_repair_events() if events is None else events
+        for event in source_events:
+            primary = event.get("primary_candidate")
+            if not isinstance(primary, dict):
+                continue
+            primary_text = str(primary.get("text", ""))
+            for retry in event.get("retry_candidates", []):
+                difference = classify_candidate_difference(primary_text, str(retry.get("text", "")))
+                if not difference.material:
+                    count += 1
+        return count
+
+    def _material_retry_candidates(
+        self,
+        events: list[dict[str, Any]] | None = None,
+    ) -> int:
+        count = 0
+        source_events = self._build_repair_events() if events is None else events
+        for event in source_events:
+            primary = event.get("primary_candidate")
+            if not isinstance(primary, dict):
+                continue
+            primary_text = str(primary.get("text", ""))
+            for retry in event.get("retry_candidates", []):
+                if classify_candidate_difference(primary_text, str(retry.get("text", ""))).material:
+                    count += 1
+        return count
+
+    def _candidates_for_chunk_durable(self, candidate_id: object) -> list[dict[str, Any]]:
+        if candidate_id is None:
+            return []
+        selected = self._candidate_summaries.get(str(candidate_id))
+        if selected is None:
+            return []
+        chunk_id = selected.get("chunk_id")
+        return [item for item in self._candidate_summaries.values() if item.get("chunk_id") == chunk_id]
 
     @staticmethod
     def _candidate_summary(candidate: RepairCandidate) -> dict[str, Any]:
@@ -670,7 +886,6 @@ class RepairCoordinator:
             "evidence": candidate.evidence.to_dict(),
             "text": " ".join(segment.text.strip() for segment in candidate.segments if segment.text.strip()),
         }
-
 
     def set_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         self.state_callback = callback
@@ -698,15 +913,16 @@ class RepairCoordinator:
         return candidate
 
     def _resolve_final_outcome(self, candidate: RepairCandidate) -> RepairOutcome:
-        if candidate.outcome not in {
+        unresolved = {
             RepairOutcome.NEEDS_CHUNK_REPAIR,
             RepairOutcome.NEEDS_SLICE_REPAIR,
             RepairOutcome.NEEDS_LANGUAGE_RETRY,
-        }:
+            RepairOutcome.REVIEW_REQUIRED,
+        }
+        if candidate.outcome not in unresolved:
             return candidate.outcome
         if self.budget.exhausted or any(
-            entry.chunk_id == candidate.chunk_id
-            and entry.outcome is RepairOutcome.BUDGET_EXHAUSTED
+            entry.chunk_id == candidate.chunk_id and entry.outcome is RepairOutcome.BUDGET_EXHAUSTED
             for entry in self.ledger.entries
         ):
             return RepairOutcome.BUDGET_EXHAUSTED
@@ -721,6 +937,31 @@ class RepairCoordinator:
             raise RepairStatePersistenceError(
                 f"Failed to persist durable repair state: {type(exc).__name__}: {exc}"
             ) from exc
+
+
+def _policy_decision_from_dict(payload: dict[str, Any]) -> RepairPolicyDecision:
+    return RepairPolicyDecision(
+        decision_id=str(payload["decision_id"]),
+        policy_version=str(payload["policy_version"]),
+        detector_version=str(payload.get("detector_version", DETECTOR_VERSION)),
+        chunk_id=str(payload["chunk_id"]),
+        candidate_id=str(payload["candidate_id"]),
+        effective_disposition=RepairDisposition(str(payload["effective_disposition"])),
+        legacy_disposition=RepairDisposition(str(payload["legacy_disposition"])),
+        reason=RepairReason(str(payload["reason"])),
+        categories=tuple(str(item) for item in payload.get("categories", ())),
+        supporting_signals=tuple(str(item) for item in payload.get("supporting_signals", ())),
+        opposing_signals=tuple(str(item) for item in payload.get("opposing_signals", ())),
+        independent_signal_count=max(0, int(payload.get("independent_signal_count", 0) or 0)),
+        expected_quality_gain=float(payload.get("expected_quality_gain", 0.0) or 0.0),
+        expected_decode_cost=float(payload.get("expected_decode_cost", 0.0) or 0.0),
+        harmful_change_risk=float(payload.get("harmful_change_risk", 0.0) or 0.0),
+        opportunity_cost=float(payload.get("opportunity_cost", 0.0) or 0.0),
+        expected_utility=float(payload.get("expected_utility", 0.0) or 0.0),
+        authorized=bool(payload.get("authorized", False)),
+        shadow_disagreement=bool(payload.get("shadow_disagreement", False)),
+        explanation=str(payload.get("explanation", "")),
+    )
 
 
 def _candidate_id(
@@ -756,4 +997,3 @@ def _hash_payload(payload: dict[str, Any]) -> str:
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-

@@ -390,6 +390,30 @@ class QualityLabRunner:
             "accepted_repairs": int(repair.get("accepted_repairs", 0) or 0),
             "rejected_repairs": int(repair.get("rejected_repairs", 0) or 0),
             "harmful_repairs": int(repair.get("harmful_repairs", 0) or 0),
+            "policy_triggered_repairs": int(
+                repair.get("policy_triggered_repairs", 0) or 0
+            ),
+            "policy_suppressed_repairs": int(
+                repair.get("policy_suppressed_repairs", 0) or 0
+            ),
+            "natural_repetition_suppressed": int(
+                repair.get("natural_repetition_suppressed", 0) or 0
+            ),
+            "shadow_disagreements": int(
+                repair.get("shadow_disagreements", 0) or 0
+            ),
+            "equivalent_retry_candidates": int(
+                repair.get("equivalent_retry_candidates", 0) or 0
+            ),
+            "no_op_retry_attempts": int(
+                repair.get("no_op_retry_attempts", 0) or 0
+            ),
+            "material_retry_candidates": int(
+                repair.get("material_retry_candidates", 0) or 0
+            ),
+            "expected_utility_blocks": int(
+                repair.get("expected_utility_blocks", 0) or 0
+            ),
         }
         if isinstance(repair, dict):
             repair_metrics["reference_attribution"] = build_repair_evaluation(

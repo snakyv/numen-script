@@ -401,13 +401,19 @@ class MicroRescueController:
             language_probability=candidate.language_probability,
             source="merged_segment",
         )
-        original_decision = evaluate_chunk_quality([segment], features)
+        baseline_segment = replace(
+            segment,
+            quality_flags=list(
+                dict.fromkeys([*segment.quality_flags, "micro_rescue_candidate"])
+            ),
+        )
+        original_decision = evaluate_chunk_quality([baseline_segment], features)
         original_candidate = self.repair_coordinator.create_candidate(
             chunk_id=f"segment:{segment.id}",
             action=RepairAction.BASELINE_EVALUATION,
             parent_candidate_id=None,
             reason=RepairReason.LOCALIZED_DEFECT,
-            segments=[segment],
+            segments=[baseline_segment],
             decision=original_decision,
             features=features,
             language=candidate.detected_language,
@@ -418,19 +424,16 @@ class MicroRescueController:
             attempt_index=1,
             strategy_name="merged_segment_baseline",
         )
-        reason = self.repair_coordinator.policy.slice_reason(original_candidate)
-        if reason is None:
-            reason = RepairReason.LOCALIZED_DEFECT
         repair = self.execution_plan.repair if self.execution_plan is not None else None
         before = repair.micro_rescue_padding_before_seconds if repair is not None else 0.25
         after = repair.micro_rescue_padding_after_seconds if repair is not None else 0.35
         instruction, authorization = self.repair_coordinator.authorize_slice(
-            chunk_id=f"segment:{segment.id}",
-            parent_candidate_id=original_candidate.candidate_id,
-            reason=reason,
+            candidate=original_candidate,
             audio_start=max(0.0, segment.start - before),
             audio_end=segment.end + after,
         )
+        if instruction is None:
+            return None
         if (
             not authorization.allowed
             and authorization.blocked_reason == "already_completed"

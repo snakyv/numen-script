@@ -1,0 +1,117 @@
+{
+  "policy_version": "repair-policy-v1",
+  "accepted_candidates": {
+    "chunk:natural-1": "primary-1",
+    "chunk:natural-2": "primary-2"
+  },
+  "candidate_summaries": [
+    {
+      "candidate_id": "primary-1",
+      "parent_candidate_id": null,
+      "chunk_id": "chunk:natural-1",
+      "action": "primary_decode",
+      "reason": "repetition",
+      "outcome": "needs_chunk_repair",
+      "audio_start": 0.0,
+      "audio_end": 18.0,
+      "processing_seconds": 8.0,
+      "extra_audio_seconds": 0.0,
+      "attempt_index": 1,
+      "evidence": {
+        "speech_expected": true,
+        "text_present": true,
+        "avg_logprob": -0.24,
+        "no_speech_probability": 0.12,
+        "compression_ratio": 1.35,
+        "repetition_ratio": 0.27,
+        "language_probability": 1.0,
+        "token_count": 22,
+        "duration_seconds": 18.0,
+        "quality_score": 100,
+        "quality_flags": ["repetition_loop"]
+      },
+      "text": "We improve our soft skills, improve our creativity, and show our creativity to people."
+    },
+    {
+      "candidate_id": "retry-1",
+      "parent_candidate_id": "primary-1",
+      "chunk_id": "chunk:natural-1",
+      "action": "chunk_retry",
+      "reason": "repetition",
+      "outcome": "needs_chunk_repair",
+      "audio_start": 0.0,
+      "audio_end": 18.0,
+      "processing_seconds": 10.4,
+      "extra_audio_seconds": 18.0,
+      "attempt_index": 2,
+      "evidence": {
+        "speech_expected": true,
+        "text_present": true,
+        "avg_logprob": -0.28,
+        "no_speech_probability": 0.12,
+        "compression_ratio": 1.31,
+        "repetition_ratio": 0.27,
+        "language_probability": 1.0,
+        "token_count": 22,
+        "duration_seconds": 18.0,
+        "quality_score": 100,
+        "quality_flags": ["repetition_loop"]
+      },
+      "text": "We improve our soft skills, improve our creativity, and show our creativity to people."
+    },
+    {
+      "candidate_id": "primary-2",
+      "parent_candidate_id": null,
+      "chunk_id": "chunk:natural-2",
+      "action": "primary_decode",
+      "reason": "repetition",
+      "outcome": "needs_chunk_repair",
+      "audio_start": 20.0,
+      "audio_end": 38.0,
+      "processing_seconds": 8.2,
+      "extra_audio_seconds": 0.0,
+      "attempt_index": 1,
+      "evidence": {
+        "speech_expected": true,
+        "text_present": true,
+        "avg_logprob": -0.25,
+        "no_speech_probability": 0.11,
+        "compression_ratio": 1.42,
+        "repetition_ratio": 0.31,
+        "language_probability": 1.0,
+        "token_count": 23,
+        "duration_seconds": 18.0,
+        "quality_score": 100,
+        "quality_flags": ["repetition_loop"]
+      },
+      "text": "It is difficult to show what you want to show and share my experience, my experience with others."
+    },
+    {
+      "candidate_id": "retry-2",
+      "parent_candidate_id": "primary-2",
+      "chunk_id": "chunk:natural-2",
+      "action": "chunk_retry",
+      "reason": "repetition",
+      "outcome": "needs_chunk_repair",
+      "audio_start": 20.0,
+      "audio_end": 38.0,
+      "processing_seconds": 10.3,
+      "extra_audio_seconds": 18.0,
+      "attempt_index": 2,
+      "evidence": {
+        "speech_expected": true,
+        "text_present": true,
+        "avg_logprob": -0.27,
+        "no_speech_probability": 0.11,
+        "compression_ratio": 1.39,
+        "repetition_ratio": 0.31,
+        "language_probability": 1.0,
+        "token_count": 23,
+        "duration_seconds": 18.0,
+        "quality_score": 100,
+        "quality_flags": ["repetition_loop"]
+      },
+      "text": "It is difficult to show what you want to show, and share my experience, my experience with others."
+    }
+  ]
+}

@@ -44,6 +44,17 @@ class RepairEvaluationMetrics:
     repair_wall_seconds_per_audio_hour: float
     review_required_rate: float
     budget_exhaustion_rate: float
+    repair_trigger_rate: float
+    extra_decode_rate: float
+    retry_acceptance_rate: float | None
+    no_op_retry_rate: float | None
+    equivalent_candidate_rate: float | None
+    natural_repetition_false_positive_rate: float | None
+    repair_seconds_per_audio_minute: float
+    quality_gain_per_extra_decode_second: float | None
+    budget_starvation_rate: float
+    policy_suppression_rate: float
+    shadow_disagreement_rate: float
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -58,6 +69,15 @@ def calculate_repair_evaluation_metrics(
     review_required_count: int = 0,
     budget_exhausted_count: int = 0,
     decision_count: int | None = None,
+    extra_decode_attempts: int = 0,
+    accepted_repair_count: int = 0,
+    policy_triggered_repairs: int = 0,
+    policy_suppressed_repairs: int = 0,
+    natural_repetition_suppressed: int = 0,
+    shadow_disagreements: int = 0,
+    equivalent_retry_candidates: int = 0,
+    no_op_retry_attempts: int = 0,
+    material_retry_candidates: int = 0,
 ) -> RepairEvaluationMetrics:
     """Calculate deterministic repair quality and normalized compute metrics.
 
@@ -110,6 +130,15 @@ def calculate_repair_evaluation_metrics(
         int(decision_count if decision_count is not None else len(samples)),
     )
     duration_hours = max(0.0, float(audio_duration_seconds)) / 3600.0
+    duration_minutes = max(0.0, float(audio_duration_seconds)) / 60.0
+    attempts = max(0, int(extra_decode_attempts))
+    triggered = max(0, int(policy_triggered_repairs))
+    suppressed = max(0, int(policy_suppressed_repairs))
+    total_policy_opportunities = triggered + suppressed
+    total_retry_candidates = max(0, equivalent_retry_candidates) + max(
+        0, material_retry_candidates
+    )
+    measured_gain = -sum(delta for delta in wer_deltas + cer_deltas if delta < 0.0)
 
     return RepairEvaluationMetrics(
         evaluated_repairs=len(samples),
@@ -147,4 +176,39 @@ def calculate_repair_evaluation_metrics(
         ),
         review_required_rate=(review_required_count / total_decisions if total_decisions else 0.0),
         budget_exhaustion_rate=(budget_exhausted_count / total_decisions if total_decisions else 0.0),
+        repair_trigger_rate=(triggered / total_decisions if total_decisions else 0.0),
+        extra_decode_rate=(attempts / total_decisions if total_decisions else 0.0),
+        retry_acceptance_rate=(
+            accepted_repair_count / attempts if attempts > 0 else None
+        ),
+        no_op_retry_rate=(no_op_retry_attempts / attempts if attempts > 0 else None),
+        equivalent_candidate_rate=(
+            equivalent_retry_candidates / total_retry_candidates
+            if total_retry_candidates > 0
+            else None
+        ),
+        natural_repetition_false_positive_rate=(
+            natural_repetition_suppressed / suppressed if suppressed > 0 else None
+        ),
+        repair_seconds_per_audio_minute=(
+            max(0.0, float(repair_wall_seconds)) / duration_minutes
+            if duration_minutes > 0.0
+            else 0.0
+        ),
+        quality_gain_per_extra_decode_second=(
+            measured_gain / max(0.0, float(repair_wall_seconds))
+            if measured_gain > 0.0 and repair_wall_seconds > 0.0
+            else None
+        ),
+        budget_starvation_rate=(
+            budget_exhausted_count / total_decisions if total_decisions else 0.0
+        ),
+        policy_suppression_rate=(
+            suppressed / total_policy_opportunities
+            if total_policy_opportunities > 0
+            else 0.0
+        ),
+        shadow_disagreement_rate=(
+            shadow_disagreements / total_decisions if total_decisions else 0.0
+        ),
     )

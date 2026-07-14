@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 from app.repair.contracts import RepairCandidate, RepairOutcome, RepairSelection
+from app.repair.equivalence import (
+    COMPARATOR_VERSION,
+    CandidateEquivalence,
+    classify_candidate_difference,
+)
 
 
 class RepairCandidateComparator:
-    """Deterministic lexicographic candidate arbitration.
+    """Deterministic arbitration with a minimum material-improvement gate."""
 
-    Semantic validity is considered before confidence and compute cost. A
-    confirmed-silence candidate is terminal only when evidence independently
-    supports silence; it never competes as merely a low-scoring text candidate.
-    """
-
+    VERSION = COMPARATOR_VERSION
     _OUTCOME_PENALTY = {
         RepairOutcome.CONFIRMED_SILENCE: 0,
         RepairOutcome.ACCEPTED: 1,
@@ -23,17 +24,51 @@ class RepairCandidateComparator:
         RepairOutcome.FAILED: 9,
     }
 
-    def select(self, candidates: list[RepairCandidate] | tuple[RepairCandidate, ...]) -> RepairSelection:
+    def select(
+        self,
+        candidates: list[RepairCandidate] | tuple[RepairCandidate, ...],
+    ) -> RepairSelection:
         if not candidates:
             raise ValueError("At least one repair candidate is required.")
-        selected = min(candidates, key=self.rank)
         primary = min(candidates, key=lambda candidate: candidate.attempt_index)
-        explanation = self.explain(primary=primary, selected=selected)
+        ranked = min(candidates, key=self.rank)
+        if ranked.candidate_id == primary.candidate_id:
+            return RepairSelection(
+                selected=primary,
+                candidates=tuple(candidates),
+                final_outcome=primary.outcome,
+                explanation=self.explain(primary=primary, selected=primary),
+                candidate_equivalence=CandidateEquivalence.EXACT.value,
+                material_improvement=False,
+                improvement_signals=(),
+            )
+
+        difference = classify_candidate_difference(
+            _candidate_text(primary),
+            _candidate_text(ranked),
+        )
+        signals = self.material_improvement_signals(primary=primary, candidate=ranked)
+        terminal_silence = (
+            ranked.outcome is RepairOutcome.CONFIRMED_SILENCE
+            and primary.outcome is not RepairOutcome.CONFIRMED_SILENCE
+        )
+        material_improvement = terminal_silence or (difference.material and bool(signals))
+        selected = ranked if material_improvement else primary
+        if selected is primary:
+            explanation = (
+                "Primary candidate retained because retry was "
+                f"{difference.equivalence.value} and did not prove material acoustic improvement."
+            )
+        else:
+            explanation = self.explain(primary=primary, selected=ranked, signals=signals)
         return RepairSelection(
             selected=selected,
             candidates=tuple(candidates),
             final_outcome=selected.outcome,
             explanation=explanation,
+            candidate_equivalence=difference.equivalence.value,
+            material_improvement=material_improvement,
+            improvement_signals=signals,
         )
 
     def rank(self, candidate: RepairCandidate) -> tuple[object, ...]:
@@ -63,7 +98,7 @@ class RepairCandidateComparator:
             timestamp_penalty,
             hallucination_penalty,
             boundary_penalty,
-            round(evidence.repetition_ratio, 6),
+            round(evidence.decoder_loop_score, 6),
             language_mismatch_penalty,
             -evidence.quality_score,
             round(no_speech_penalty, 6),
@@ -75,29 +110,79 @@ class RepairCandidateComparator:
         )
 
     def is_better(self, candidate: RepairCandidate, baseline: RepairCandidate) -> bool:
-        return self.rank(candidate) < self.rank(baseline)
+        if self.rank(candidate) >= self.rank(baseline):
+            return False
+        difference = classify_candidate_difference(
+            _candidate_text(baseline),
+            _candidate_text(candidate),
+        )
+        return candidate.outcome is RepairOutcome.CONFIRMED_SILENCE or (
+            difference.material
+            and bool(self.material_improvement_signals(primary=baseline, candidate=candidate))
+        )
 
-    def explain(self, *, primary: RepairCandidate, selected: RepairCandidate) -> str:
-        if selected.candidate_id == primary.candidate_id:
-            if selected.outcome is RepairOutcome.CONFIRMED_SILENCE:
-                return "Primary result was accepted as independently confirmed silence."
-            return "Primary candidate remained best after deterministic repair arbitration."
+    @staticmethod
+    def material_improvement_signals(
+        *,
+        primary: RepairCandidate,
+        candidate: RepairCandidate,
+    ) -> tuple[str, ...]:
         before = primary.evidence
-        after = selected.evidence
-        changes: list[str] = []
+        after = candidate.evidence
+        signals: list[str] = []
+        if candidate.outcome is RepairOutcome.CONFIRMED_SILENCE:
+            signals.append("independently_confirmed_silence")
         if len(after.hallucination_flags) < len(before.hallucination_flags):
-            changes.append("fewer hallucination signals")
-        if after.repetition_ratio < before.repetition_ratio:
-            changes.append("lower repetition")
-        if after.quality_score > before.quality_score:
-            changes.append("higher quality score")
+            signals.append("fewer_hallucination_signals")
+        if before.decoder_loop_score - after.decoder_loop_score >= 0.18:
+            signals.append("decoder_loop_removed")
+        if len(after.timestamp_flags) < len(before.timestamp_flags):
+            signals.append("timestamp_anomaly_removed")
+        if len(after.boundary_flags) < len(before.boundary_flags):
+            signals.append("boundary_damage_removed")
         if (
             before.avg_logprob is not None
             and after.avg_logprob is not None
-            and after.avg_logprob > before.avg_logprob
+            and after.avg_logprob - before.avg_logprob >= 0.15
         ):
-            changes.append("stronger ASR confidence")
-        if after.token_count > before.token_count and before.speech_expected:
-            changes.append("better speech coverage")
-        reason = ", ".join(changes) if changes else "better lexicographic quality rank"
+            signals.append("material_confidence_gain")
+        if after.quality_score - before.quality_score >= 8:
+            signals.append("material_quality_score_gain")
+        if before.speech_expected and not before.text_present and after.text_present:
+            signals.append("missing_speech_recovered")
+        if before.token_count > 0 and after.token_count >= before.token_count:
+            token_growth = (after.token_count - before.token_count) / before.token_count
+            if 0.08 <= token_growth <= 0.50:
+                signals.append("plausible_speech_coverage_gain")
+        if (
+            primary.outcome in {
+                RepairOutcome.NEEDS_CHUNK_REPAIR,
+                RepairOutcome.NEEDS_LANGUAGE_RETRY,
+                RepairOutcome.NEEDS_SLICE_REPAIR,
+            }
+            and candidate.outcome is RepairOutcome.ACCEPTED
+            and (
+                after.independent_signal_count < before.independent_signal_count
+                or after.quality_score >= before.quality_score + 5
+            )
+        ):
+            signals.append("terminal_candidate_resolved_evidence")
+        return tuple(dict.fromkeys(signals))
+
+    def explain(
+        self,
+        *,
+        primary: RepairCandidate,
+        selected: RepairCandidate,
+        signals: tuple[str, ...] = (),
+    ) -> str:
+        if selected.candidate_id == primary.candidate_id:
+            if selected.outcome is RepairOutcome.CONFIRMED_SILENCE:
+                return "Primary result was accepted as independently confirmed silence."
+            return "Primary candidate remained best after material-improvement arbitration."
+        reason = ", ".join(signals) if signals else "material evidence improvement"
         return f"Selected {selected.strategy_name} over primary candidate because it had {reason}."
+
+
+def _candidate_text(candidate: RepairCandidate) -> str:
+    return " ".join(segment.text.strip() for segment in candidate.segments if segment.text.strip())

@@ -65,6 +65,7 @@ from app.planning import execution_plan_to_dict
 from app.planning.hashing import fingerprint_file
 from app.postprocess.quality_checker import result_quality_summary
 from app.postprocess.summarizer import build_summary
+from app.repair.events import write_repair_events_jsonl
 from app.segmentation import SegmentationOwner
 from app.storage.checkpoints import checkpoint_path, load_checkpoint
 from app.storage.manifest import ManifestStore, now_utc_iso, write_json
@@ -473,6 +474,10 @@ class TypedPipelineRunner:
                     "orchestrator": hash_file(_source_path("core", "asr_orchestrator.py")),
                     "micro_rescue": hash_file(_source_path("core", "micro_rescue.py")),
                     "repair_policy": hash_file(_source_path("repair", "policy.py")),
+                    "repair_evidence": hash_file(_source_path("repair", "evidence.py")),
+                    "repair_repetition": hash_file(_source_path("repair", "repetition.py")),
+                    "repair_comparator": hash_file(_source_path("repair", "comparator.py")),
+                    "repair_equivalence": hash_file(_source_path("repair", "equivalence.py")),
                     "repair_coordinator": hash_file(_source_path("repair", "coordinator.py")),
                     "packages": package_versions(
                         "faster-whisper",
@@ -834,6 +839,12 @@ class TypedPipelineRunner:
                 repair_report_path = paths.manifest_path.with_name("repair_report.json")
                 write_json(repair_report_path, repair_report)
                 published["repair_report"] = repair_report_path
+                repair_events_path = paths.manifest_path.with_name("repair_events.jsonl")
+                write_repair_events_jsonl(
+                    repair_events_path,
+                    repair_report.get("repair_events", []),
+                )
+                published["repair_events"] = repair_events_path
                 published["raw_transcript"] = raw_transcript_path
                 published["reconciled_transcript"] = reconciled_transcript_path
                 published["repaired_transcript"] = repaired_transcript_path
@@ -849,6 +860,7 @@ class TypedPipelineRunner:
                 {
                     "exporters": hash_file(_source_path("export", "exporters.py")),
                     "subtitle_cues": hash_file(_source_path("export", "subtitle_cues.py")),
+                    "repair_events": hash_file(_source_path("repair", "events.py")),
                     "time_format": hash_file(_source_path("export", "time_format.py")),
                     "packages": package_versions("python-docx", "jinja2"),
                 }

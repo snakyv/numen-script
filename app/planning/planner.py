@@ -183,7 +183,7 @@ class ExecutionPlanner:
                 language_window_min_probability=effective_config.language_window_min_probability,
             ),
             repair=RepairPlan(
-                repair_policy_version="repair-policy-v1",
+                repair_policy_version="repair-policy-v2",
                 confidence_retry_enabled=effective_config.confidence_retry,
                 confidence_retry_max_segments=effective_config.confidence_retry_max_segments,
                 confidence_retry_padding_seconds=effective_config.confidence_retry_padding_seconds,
