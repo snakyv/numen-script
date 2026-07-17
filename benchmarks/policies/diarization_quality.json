@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-diarization-quality",
+  "policy_version": "1.0.0",
+  "profile": "diarization_quality",
+  "release": false,
+  "description": "Component policy for reviewed multi-speaker diarization coverage.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {
+    "der": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "Diarization error rate over reviewed speaker time."
+    },
+    "jer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "Jaccard error rate over reviewed speakers."
+    }
+  },
+  "corpus_requirements": {},
+  "metadata": {
+    "purpose": "component-validation"
+  }
+}

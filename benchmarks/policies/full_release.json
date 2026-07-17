@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-full-release",
+  "policy_version": "1.0.0",
+  "profile": "full_release",
+  "release": true,
+  "description": "Fail-closed release policy requiring qualified text, boundary, silence, alignment, diarization, repair, and performance evidence.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {
+    "wer": {
+      "required": true,
+      "minimum_denominator": 2500,
+      "minimum_sample_count": 30,
+      "minimum_coverage_seconds": 5400,
+      "description": "Word error rate over the qualified release corpus."
+    },
+    "cer": {
+      "required": true,
+      "minimum_denominator": 2500,
+      "minimum_sample_count": 30,
+      "minimum_coverage_seconds": 5400,
+      "description": "Character error rate over the qualified release corpus."
+    },
+    "rtf": {
+      "required": true,
+      "minimum_denominator": 5400,
+      "minimum_sample_count": 30,
+      "minimum_coverage_seconds": 5400,
+      "description": "Real-time factor over at least ninety minutes of audio."
+    },
+    "short_utterance_recall": {
+      "required": true,
+      "minimum_denominator": 100,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Recall over at least one hundred reviewed short utterances."
+    },
+    "boundary_wer": {
+      "required": true,
+      "minimum_denominator": 200,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Boundary-aware WER over at least two hundred reviewed boundary events."
+    },
+    "hallucinated_words_per_silence_minute": {
+      "required": true,
+      "minimum_denominator": 10,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 600,
+      "description": "Hallucination rate over at least ten reviewed minutes of silence."
+    },
+    "alignment_word_timestamp_mae_seconds": {
+      "required": true,
+      "minimum_denominator": 2500,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Timestamp MAE over at least 2500 matched reviewed words."
+    },
+    "alignment_word_coverage": {
+      "required": true,
+      "minimum_denominator": 2500,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Alignment coverage over at least 2500 reviewed words."
+    },
+    "der": {
+      "required": true,
+      "minimum_denominator": 1200,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1200,
+      "description": "DER over at least twenty reviewed multi-speaker minutes."
+    },
+    "jer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1200,
+      "description": "JER over at least twenty reviewed multi-speaker minutes."
+    },
+    "harmful_repair_rate": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Reference-attributed harmful repair rate."
+    },
+    "repair_acceptance_precision": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Reference-attributed accepted repair precision."
+    }
+  },
+  "corpus_requirements": {
+    "minimum_recordings": 30,
+    "minimum_audio_seconds": 5400,
+    "minimum_short_utterances": 100,
+    "minimum_boundary_events": 200,
+    "minimum_silence_seconds": 600,
+    "minimum_reviewed_words": 2500,
+    "minimum_multi_speaker_seconds": 1200,
+    "minimum_recordings_per_split": 8,
+    "required_splits": [
+      "calibration",
+      "validation",
+      "test"
+    ],
+    "minimum_tier1_languages": 1,
+    "minimum_recordings_per_tier1_language": 10,
+    "minimum_audio_seconds_per_tier1_language": 1200,
+    "require_reviewed_text": true,
+    "require_segment_timings": true,
+    "require_speaker_groups": true,
+    "minimum_challenge_regions": {}
+  },
+  "metadata": {
+    "purpose": "release",
+    "fail_closed": true
+  }
+}

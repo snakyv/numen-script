@@ -26,6 +26,8 @@ benchmarks/results/
 benchmarks/samples/
 benchmarks/references/
 benchmarks/corpus.json
+benchmarks/*.local.json
+benchmarks/.benchmark-backups/
 
 # Keep benchmark directory documentation and placeholders
 !benchmarks/samples/.gitkeep

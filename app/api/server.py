@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app import __version__
 from app.core.config import AppConfig
 from app.storage.artifact_store import ArtifactStore
 from app.storage.database import database_maintenance_lock
@@ -61,7 +62,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Numen Script",
-        version="2.2.0",
+        version=__version__,
         description="Local-first speech intelligence web interface and API.",
         lifespan=lifespan,
     )

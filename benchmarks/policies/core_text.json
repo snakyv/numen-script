@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-core-text",
+  "policy_version": "1.0.0",
+  "profile": "core_text",
+  "release": false,
+  "description": "Smoke and development policy for WER, CER, and real-time-factor measurement.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {
+    "wer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Word error rate over reference words."
+    },
+    "cer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Character error rate over reference characters."
+    },
+    "rtf": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "Processing time divided by evaluated audio duration."
+    }
+  },
+  "corpus_requirements": {},
+  "metadata": {
+    "purpose": "public-smoke",
+    "release_blocking": false
+  }
+}

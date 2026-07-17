@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-boundary-safety",
+  "policy_version": "1.0.0",
+  "profile": "boundary_safety",
+  "release": false,
+  "description": "Component policy for short utterances and segment-boundary quality.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {
+    "short_utterance_recall": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Recall across reviewed short utterances."
+    },
+    "boundary_wer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Boundary-aware WER over reviewed reference segments."
+    }
+  },
+  "corpus_requirements": {},
+  "metadata": {
+    "purpose": "component-validation"
+  }
+}

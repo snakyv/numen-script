@@ -2,30 +2,52 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 import threading
 import time
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 from app.core.config import AppConfig
-from app.core.models import TranscriptResult
+from app.core.models import PipelineTelemetry, TranscriptResult, TranscriptSegment, TranscriptWord
 from app.core.pipeline import LocalTranscriber
 from app.evaluation.ablation import AblationSpec, get_ablation
 from app.evaluation.aggregation import aggregate_samples, build_buckets
 from app.evaluation.alignment_metrics import calculate_alignment_metrics
-from app.evaluation.artifacts import EvaluationArtifactStore
+from app.evaluation.artifacts import ArtifactIntegrityRecord, EvaluationArtifactStore
 from app.evaluation.corpus import BenchmarkReference, ResolvedBenchmarkSample, resolve_samples
 from app.evaluation.diarization_metrics import calculate_diarization_metrics
 from app.evaluation.environment import EnvironmentSnapshot, capture_environment
+from app.evaluation.identity import semantic_identity, sha256_file
 from app.evaluation.manifest import CorpusSplit, load_corpus_manifest
 from app.evaluation.metrics import calculate_boundary_quality_metrics, calculate_error_rates
+from app.evaluation.qualification import (
+    MetricAvailabilityStatus,
+    QualificationPolicy,
+    build_metric_availability,
+    load_qualification_policy,
+    metric_qualification_issues,
+    qualify_corpus,
+)
 from app.evaluation.repair_attribution import build_repair_evaluation
 from app.evaluation.results import QualityRunReport, SampleEvaluationResult
+from app.evaluation.run_state import QualityRunStateStore, SampleRunStatus
 from app.evaluation.silence_metrics import calculate_silence_metrics
 from app.evaluation.validation import validate_corpus_manifest
 from app.storage.manifest import now_utc_iso, read_json
+
+_QUALITY_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_run_id(run_id: str) -> str:
+    if not _QUALITY_RUN_ID_PATTERN.fullmatch(run_id):
+        raise ValueError(
+            "Quality run_id must be 1-128 characters and contain only letters, "
+            "digits, dots, underscores, and hyphens."
+        )
+    return run_id
 
 
 class TranscriberFactory(Protocol):
@@ -45,6 +67,11 @@ class QualityRunOptions:
     profile: str | None = None
     ablation: str = "full"
     fail_fast: bool = False
+    policy_path: Path | None = None
+    policy: QualificationPolicy | None = None
+    resume: bool = False
+    release: bool = False
+    stop_after_samples: int | None = None
 
 
 class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
@@ -81,7 +108,7 @@ class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
 
     def _prime_process_cpu_sampler(self) -> None:
         try:
-            import psutil  # type: ignore[import-untyped]
+            import psutil
 
             self._process = psutil.Process()
             self._process.cpu_percent(interval=None)
@@ -96,13 +123,9 @@ class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
             if process is not None:
                 rss = int(process.memory_info().rss)
                 cpu = float(process.cpu_percent(interval=None))
-                self.peak_rss_bytes = (
-                    rss if self.peak_rss_bytes is None else max(self.peak_rss_bytes, rss)
-                )
+                self.peak_rss_bytes = rss if self.peak_rss_bytes is None else max(self.peak_rss_bytes, rss)
                 self.peak_cpu_percent = (
-                    cpu
-                    if self.peak_cpu_percent is None
-                    else max(self.peak_cpu_percent, cpu)
+                    cpu if self.peak_cpu_percent is None else max(self.peak_cpu_percent, cpu)
                 )
         except Exception:
             pass
@@ -127,8 +150,110 @@ class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredResources:
+    payload: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.payload)
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, tuple | list | set | frozenset):
+        return [_jsonable(item) for item in value]
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return _jsonable(value.to_dict())
+    if isinstance(value, str | int | float | bool) or value is None:
+        return value
+    return str(value)
+
+
+def _transcript_result_from_dict(payload: dict[str, Any]) -> TranscriptResult:
+    segments: list[TranscriptSegment] = []
+    for index, raw_segment in enumerate(payload.get("segments", []), start=1):
+        if not isinstance(raw_segment, dict):
+            continue
+        words = [
+            TranscriptWord(
+                start=float(raw_word.get("start", 0.0)),
+                end=float(raw_word.get("end", 0.0)),
+                word=str(raw_word.get("word", "")),
+                probability=(None if raw_word.get("probability") is None else float(raw_word["probability"])),
+            )
+            for raw_word in raw_segment.get("words", [])
+            if isinstance(raw_word, dict)
+        ]
+        segments.append(
+            TranscriptSegment(
+                id=int(raw_segment.get("id", index)),
+                start=float(raw_segment.get("start", 0.0)),
+                end=float(raw_segment.get("end", 0.0)),
+                text=str(raw_segment.get("text", "")),
+                speaker=(None if raw_segment.get("speaker") is None else str(raw_segment["speaker"])),
+                avg_logprob=(
+                    None if raw_segment.get("avg_logprob") is None else float(raw_segment["avg_logprob"])
+                ),
+                no_speech_prob=(
+                    None
+                    if raw_segment.get("no_speech_prob") is None
+                    else float(raw_segment["no_speech_prob"])
+                ),
+                compression_ratio=(
+                    None
+                    if raw_segment.get("compression_ratio") is None
+                    else float(raw_segment["compression_ratio"])
+                ),
+                words=words,
+                quality_flags=[str(item) for item in raw_segment.get("quality_flags", [])],
+            )
+        )
+    telemetry_payload = payload.get("pipeline_telemetry")
+    telemetry: PipelineTelemetry | None = None
+    if isinstance(telemetry_payload, dict):
+        allowed = {item.name for item in fields(PipelineTelemetry)}
+        filtered = {key: value for key, value in telemetry_payload.items() if key in allowed}
+        try:
+            telemetry = PipelineTelemetry(**filtered)
+        except (TypeError, ValueError):
+            telemetry = None
+    return TranscriptResult(
+        input_file=str(payload.get("input_file", "")),
+        source_stem=str(payload.get("source_stem", "")),
+        total_duration=float(payload.get("total_duration", 0.0)),
+        detected_language=str(payload.get("detected_language", "auto")),
+        language_probability=(
+            None if payload.get("language_probability") is None else float(payload["language_probability"])
+        ),
+        profile_name=str(payload.get("profile_name", "")),
+        model_size=str(payload.get("model_size", "")),
+        device=str(payload.get("device", "")),
+        compute_type=str(payload.get("compute_type", "")),
+        segments=segments,
+        settings=dict(payload.get("settings", {})),
+        created_at_utc=str(payload.get("created_at_utc", "")),
+        prepared_audio_path=(
+            None if payload.get("prepared_audio_path") is None else str(payload["prepared_audio_path"])
+        ),
+        browser_media_path=(
+            None if payload.get("browser_media_path") is None else str(payload["browser_media_path"])
+        ),
+        summary=(dict(payload["summary"]) if isinstance(payload.get("summary"), dict) else None),
+        pipeline_telemetry=telemetry,
+        alignment_report=(
+            dict(payload["alignment_report"]) if isinstance(payload.get("alignment_report"), dict) else None
+        ),
+        adaptive_strategy=(
+            dict(payload["adaptive_strategy"]) if isinstance(payload.get("adaptive_strategy"), dict) else None
+        ),
+    )
+
+
 class QualityLabRunner:
-    """Evaluate the exact production LocalTranscriber against a versioned corpus."""
+    """Evaluate the production transcriber with qualified, resumable evidence."""
 
     def __init__(
         self,
@@ -143,70 +268,45 @@ class QualityLabRunner:
         self.transcriber_factory = transcriber_factory or LocalTranscriber
         self.environment = environment or capture_environment()
 
-    def run_manifest(
+    def _policy(self, options: QualityRunOptions) -> QualificationPolicy:
+        if options.policy is not None and options.policy_path is not None:
+            raise ValueError("Provide either QualityRunOptions.policy or policy_path, not both.")
+        if options.policy is not None:
+            return options.policy
+        if options.policy_path is not None:
+            return load_qualification_policy(options.policy_path)
+        return QualificationPolicy.exploratory()
+
+    def _configuration_payload(
         self,
-        manifest_path: Path | str,
         options: QualityRunOptions,
-    ) -> QualityRunReport:
-        path = Path(manifest_path).expanduser().resolve()
-        manifest = load_corpus_manifest(path)
-        validation = validate_corpus_manifest(manifest, path)
-        validation.raise_for_errors()
-        ablation = get_ablation(options.ablation)
-        output_root = options.output_dir.expanduser().resolve() / options.run_id
-        if output_root.exists() and any(output_root.iterdir()):
-            raise FileExistsError(f"Quality run directory already exists and is not empty: {output_root}")
-        store = EvaluationArtifactStore(output_root)
-        store.write_json("environment.json", self.environment.to_dict())
-        store.write_json("corpus_manifest.json", manifest.to_dict())
-
-        sample_results: list[SampleEvaluationResult] = []
-        for sample in resolve_samples(manifest, path):
-            if options.split is not None and sample.definition.split != options.split:
-                continue
-            try:
-                sample_results.append(self._run_sample(sample, store, options, ablation))
-            except Exception as exc:
-                self.logger.exception("Quality-lab sample failed: %s", sample.definition.sample_id)
-                sample_results.append(
-                    SampleEvaluationResult(
-                        sample_id=sample.definition.sample_id,
-                        status="failed",
-                        split=sample.definition.split.value,
-                        language=sample.definition.language,
-                        difficulty=sample.definition.difficulty.value,
-                        tags=sample.definition.tags,
-                        duration_seconds=sample.definition.duration_seconds,
-                        expected_speakers=sample.definition.expected_speakers,
-                        contains_music=sample.definition.contains_music,
-                        contains_code_switching=sample.definition.contains_code_switching,
-                        profile=options.profile or self.base_config.profile,
-                        model_size=None,
-                        device=None,
-                        compute_type=None,
-                        segmentation_owner=None,
-                        repair_used=False,
-                        metrics={},
-                        runtime={},
-                        artifacts={},
-                        error=f"{type(exc).__name__}: {exc}",
-                    )
-                )
-                if options.fail_fast:
-                    raise
-
-        if not sample_results:
-            raise ValueError("No corpus samples matched the requested split.")
-        aggregate = aggregate_samples(sample_results)
-        buckets = build_buckets(sample_results)
-        report = QualityRunReport(
-            run_id=options.run_id,
-            created_at_utc=now_utc_iso(),
-            corpus_id=manifest.corpus_id,
-            corpus_version=manifest.corpus_version,
-            corpus_identity=manifest.identity,
-            environment=self.environment.to_dict(),
-            configuration={
+        ablation: AblationSpec,
+        policy: QualificationPolicy,
+    ) -> dict[str, Any]:
+        config = asdict(self.base_config)
+        for path_field in ("output_dir", "temp_dir", "log_dir", "job_db_path"):
+            config.pop(path_field, None)
+        config.pop("resume", None)
+        hf_token = config.pop("hf_token", None)
+        config["hf_token_configured"] = bool(hf_token)
+        initial_prompt = config.pop("initial_prompt", None)
+        config["initial_prompt_sha256"] = (
+            None if not initial_prompt else semantic_identity({"initial_prompt": str(initial_prompt)})
+        )
+        vocabulary_files = config.pop("vocabulary_files", []) or []
+        config["vocabulary_file_sha256"] = [
+            sha256_file(path) for value in vocabulary_files if (path := Path(value).expanduser()).is_file()
+        ]
+        correction_dictionary = config.pop("correction_dict", None)
+        correction_path = None if correction_dictionary is None else Path(correction_dictionary).expanduser()
+        config["correction_dictionary_sha256"] = (
+            sha256_file(correction_path)
+            if correction_path is not None and correction_path.is_file()
+            else None
+        )
+        return _jsonable(
+            {
+                "transcriber": config,
                 "profile": options.profile or self.base_config.profile,
                 "ablation": ablation.name,
                 "ablation_overrides": ablation.overrides,
@@ -216,17 +316,447 @@ class QualityLabRunner:
                     )
                 },
                 "split": None if options.split is None else options.split.value,
-            },
-            aggregate=aggregate,
-            buckets=buckets,
-            samples=tuple(sample_results),
-            metadata={"validation_warnings": [item.message for item in validation.warnings]},
+                "qualification_profile": policy.profile,
+            }
         )
+
+    def _identities(
+        self,
+        sample: ResolvedBenchmarkSample,
+        *,
+        configuration_identity: str,
+        policy: QualificationPolicy,
+    ) -> tuple[str, str, str]:
+        source_identity = self.environment.source_identity or self.environment.environment_fingerprint
+        dependency_identity = self.environment.dependency_identity or semantic_identity(
+            self.environment.packages
+        )
+        model_identity = self.environment.model_identity or semantic_identity(
+            {
+                "faster-whisper": self.environment.packages.get("faster-whisper"),
+                "ctranslate2": self.environment.packages.get("ctranslate2"),
+            }
+        )
+        actual_audio_sha = sha256_file(sample.audio_path)
+        actual_reference_sha = sha256_file(sample.reference_path)
+        transcription_identity = semantic_identity(
+            {
+                "sample_id": sample.definition.sample_id,
+                "audio_sha256": actual_audio_sha,
+                "language": sample.definition.language,
+                "configuration_identity": configuration_identity,
+                "source_identity": source_identity,
+                "dependency_identity": dependency_identity,
+                "model_identity": model_identity,
+            }
+        )
+        evaluation_identity = semantic_identity(
+            {
+                "transcription_identity": transcription_identity,
+                "reference_sha256": actual_reference_sha,
+                "reference_schema_version": sample.reference.schema_version,
+                "evaluation_policy_identity": policy.identity,
+            }
+        )
+        return transcription_identity, evaluation_identity, actual_reference_sha
+
+    def run_manifest(
+        self,
+        manifest_path: Path | str,
+        options: QualityRunOptions,
+    ) -> QualityRunReport:
+        run_id = _validate_run_id(options.run_id)
+        path = Path(manifest_path).expanduser().resolve()
+        manifest = load_corpus_manifest(path)
+        validation = validate_corpus_manifest(manifest, path)
+        validation.raise_for_errors()
+        policy = self._policy(options)
+        if options.release and not policy.release:
+            raise ValueError("Release mode requires a release qualification policy.")
+        corpus_qualification = qualify_corpus(manifest, path, policy)
+        if options.release and not corpus_qualification.release_eligible:
+            raise ValueError(
+                "Corpus does not satisfy the release policy:\n- " + "\n- ".join(corpus_qualification.issues)
+            )
+        if options.release and (
+            self.environment.source_clean is not True
+            or self.environment.git_dirty is not False
+            or not self.environment.model_identity_complete
+        ):
+            raise ValueError(
+                "Release mode requires clean Git source and an explicitly pinned model revision."
+            )
+
+        ablation = get_ablation(options.ablation)
+        configuration = self._configuration_payload(options, ablation, policy)
+        configuration_identity = semantic_identity(
+            {
+                key: value
+                for key, value in configuration.items()
+                if key not in {"split", "qualification_profile"}
+            }
+        )
+        resolved = [
+            sample
+            for sample in resolve_samples(manifest, path)
+            if options.split is None or sample.definition.split == options.split
+        ]
+        if not resolved:
+            raise ValueError("No corpus samples matched the requested split.")
+        identities = {
+            sample.definition.sample_id: self._identities(
+                sample,
+                configuration_identity=configuration_identity,
+                policy=policy,
+            )
+            for sample in resolved
+        }
+
+        output_base = options.output_dir.expanduser().resolve()
+        output_root = (output_base / run_id).resolve()
+        try:
+            output_root.relative_to(output_base)
+        except ValueError as exc:
+            raise ValueError("Quality run directory escapes output_root.") from exc
+        if output_root.exists() and any(output_root.iterdir()) and not options.resume:
+            raise FileExistsError(f"Quality run directory already exists and is not empty: {output_root}")
+        store = EvaluationArtifactStore(output_root)
+        state_store = QualityRunStateStore(output_root)
+        source_identity = self.environment.source_identity or self.environment.environment_fingerprint
+        state_identities = {sample_id: (values[0], values[1]) for sample_id, values in identities.items()}
+        if options.resume:
+            if not state_store.exists():
+                raise FileNotFoundError(f"Cannot resume; run_state.json is missing: {output_root}")
+            state = state_store.load()
+            if state.run_id != options.run_id:
+                raise ValueError("Run-state run_id does not match the requested run_id.")
+            state = state_store.prepare_resume(
+                state,
+                corpus_identity=manifest.identity,
+                evaluation_policy_identity=policy.identity,
+                source_identity=source_identity,
+                configuration_identity=configuration_identity,
+                samples=state_identities,
+            )
+        else:
+            state = state_store.create(
+                run_id=options.run_id,
+                corpus_identity=manifest.identity,
+                evaluation_policy_identity=policy.identity,
+                source_identity=source_identity,
+                configuration_identity=configuration_identity,
+                samples=state_identities,
+            )
+
+        store.write_json("environment.json", self.environment.to_dict())
+        store.write_json("corpus_manifest.json", manifest.to_dict())
+        store.write_json("evaluation_policy.json", policy.to_dict())
+        store.write_json("corpus_qualification.json", corpus_qualification.to_dict())
+
+        sample_results: list[SampleEvaluationResult] = []
+        processed_this_invocation = 0
+        for sample in resolved:
+            sample_id = sample.definition.sample_id
+            transcription_identity, evaluation_identity, reference_sha = identities[sample_id]
+            sample_state = state.samples[sample_id]
+            reusable_result = self._try_resume_sample(
+                sample,
+                sample_state,
+                state_store,
+                store,
+                transcription_identity=transcription_identity,
+                evaluation_identity=evaluation_identity,
+                reference_sha256=reference_sha,
+            )
+            if reusable_result is not None:
+                sample_results.append(reusable_result[0])
+                state = state_store.update_sample(
+                    state,
+                    sample_id,
+                    status=SampleRunStatus.COMPLETED,
+                    artifacts=reusable_result[1],
+                    error=None,
+                )
+                processed_this_invocation += 1
+                if (
+                    options.stop_after_samples is not None
+                    and processed_this_invocation >= options.stop_after_samples
+                    and len(sample_results) < len(resolved)
+                ):
+                    raise InterruptedError(
+                        "Quality run intentionally interrupted after the requested sample count."
+                    )
+                continue
+
+            sample_dir = output_root / "samples" / sample_id
+            if sample_state.attempts > 0 and sample_dir.exists():
+                state_store.quarantine_paths(
+                    sample_id,
+                    [f"samples/{sample_id}"],
+                    reason="Sample requires a new production transcription attempt.",
+                )
+            state = state_store.update_sample(
+                state,
+                sample_id,
+                status=SampleRunStatus.RUNNING,
+                error=None,
+                increment_attempt=True,
+            )
+            try:
+                result, records = self._run_sample(
+                    sample,
+                    store,
+                    options,
+                    ablation,
+                    transcription_identity=transcription_identity,
+                    evaluation_identity=evaluation_identity,
+                    reference_sha256=reference_sha,
+                )
+                sample_results.append(result)
+                state = state_store.update_sample(
+                    state,
+                    sample_id,
+                    status=SampleRunStatus.COMPLETED,
+                    artifacts=records,
+                    error=None,
+                )
+            except Exception as exc:
+                self.logger.exception("Quality-lab sample failed: %s", sample_id)
+                error = f"{type(exc).__name__}: {exc}"
+                state = state_store.update_sample(
+                    state,
+                    sample_id,
+                    status=SampleRunStatus.FAILED,
+                    error=error,
+                )
+                sample_results.append(
+                    self._failed_result(
+                        sample,
+                        options,
+                        error,
+                        transcription_identity,
+                        evaluation_identity,
+                        reference_sha,
+                    )
+                )
+                if options.fail_fast:
+                    raise
+            else:
+                processed_this_invocation += 1
+                if (
+                    options.stop_after_samples is not None
+                    and processed_this_invocation >= options.stop_after_samples
+                    and len(sample_results) < len(resolved)
+                ):
+                    raise InterruptedError(
+                        "Quality run intentionally interrupted after the requested sample count."
+                    )
+
+        aggregate = aggregate_samples(sample_results)
+        envelopes = build_metric_availability(sample_results, policy)
+        availability = {name: envelope.to_dict() for name, envelope in envelopes.items()}
+        for name, envelope in envelopes.items():
+            if name in aggregate or envelope.policy_decision.value == "required":
+                aggregate[name] = (
+                    envelope.value if envelope.status is MetricAvailabilityStatus.MEASURED else None
+                )
+        aggregate["metric_availability"] = availability
+        buckets = build_buckets(sample_results)
+
+        qualification_issues = list(corpus_qualification.issues)
+        qualification_issues.extend(metric_qualification_issues(envelopes))
+        failed_count = int(aggregate.get("failed_sample_count", 0) or 0)
+        if failed_count:
+            qualification_issues.append(f"{failed_count} samples failed.")
+        if self.environment.source_clean is not True or self.environment.git_dirty is not False:
+            qualification_issues.append("Source is dirty or its clean state cannot be verified.")
+        if not self.environment.model_identity_complete:
+            qualification_issues.append("Model revision identity is not explicitly pinned.")
+        final_qualification = {
+            **corpus_qualification.to_dict(),
+            "qualified": policy.release and not qualification_issues,
+            "release_eligible": policy.release and not qualification_issues,
+            "issues": qualification_issues,
+            "required_metrics_measured": not metric_qualification_issues(envelopes),
+            "source_clean": self.environment.source_clean is True and self.environment.git_dirty is False,
+            "model_identity_complete": self.environment.model_identity_complete,
+        }
         store.write_json("aggregate.json", aggregate)
         store.write_json("buckets.json", buckets)
-        store.write_json("per_sample.json", {"samples": [item.to_dict() for item in sample_results]})
+        store.write_json(
+            "per_sample.json",
+            {"samples": [item.to_dict() for item in sample_results]},
+        )
+        store.write_json("qualification.json", final_qualification)
+
+        manifest_records: list[ArtifactIntegrityRecord] = []
+        for sample_state in state.samples.values():
+            manifest_records.extend(sample_state.artifacts)
+        for relative in (
+            "environment.json",
+            "corpus_manifest.json",
+            "evaluation_policy.json",
+            "corpus_qualification.json",
+            "qualification.json",
+            "aggregate.json",
+            "buckets.json",
+            "per_sample.json",
+            "run_state.json",
+        ):
+            manifest_records.append(store.record(relative, kind="run"))
+        artifact_manifest = store.write_integrity_manifest(manifest_records)
+        artifact_manifest_sha = sha256_file(artifact_manifest)
+        dependency_identity = self.environment.dependency_identity or semantic_identity(
+            self.environment.packages
+        )
+        model_identity = self.environment.model_identity or semantic_identity(
+            {
+                "faster-whisper": self.environment.packages.get("faster-whisper"),
+                "ctranslate2": self.environment.packages.get("ctranslate2"),
+            }
+        )
+        report = QualityRunReport(
+            run_id=options.run_id,
+            created_at_utc=now_utc_iso(),
+            corpus_id=manifest.corpus_id,
+            corpus_version=manifest.corpus_version,
+            corpus_identity=manifest.identity,
+            evaluation_policy_identity=policy.identity,
+            source_identity=source_identity,
+            dependency_identity=dependency_identity,
+            model_identity=model_identity,
+            environment=self.environment.to_dict(),
+            configuration={**configuration, "configuration_identity": configuration_identity},
+            aggregate=aggregate,
+            metric_availability=availability,
+            qualification=final_qualification,
+            buckets=buckets,
+            samples=tuple(sample_results),
+            metadata={
+                "validation_warnings": [item.message for item in validation.warnings],
+                "resume_count": state.resume_count,
+                "legacy_corpus": manifest.is_legacy,
+            },
+            artifact_manifest_sha256=artifact_manifest_sha,
+        )
         store.write_json("run.json", report.to_dict())
         return report
+
+    def _try_resume_sample(
+        self,
+        sample: ResolvedBenchmarkSample,
+        sample_state: Any,
+        state_store: QualityRunStateStore,
+        store: EvaluationArtifactStore,
+        *,
+        transcription_identity: str,
+        evaluation_identity: str,
+        reference_sha256: str,
+    ) -> tuple[SampleEvaluationResult, tuple[ArtifactIntegrityRecord, ...]] | None:
+        records = sample_state.artifacts
+        transcription_records = tuple(item for item in records if item.kind == "transcription")
+        evaluation_records = tuple(item for item in records if item.kind != "transcription")
+        failed_records = tuple(item for item in records if not store.verify(item))
+        transcription_valid = bool(transcription_records) and all(
+            store.verify(item) for item in transcription_records
+        )
+        all_valid = bool(records) and not failed_records
+        if sample_state.status is SampleRunStatus.COMPLETED and all_valid:
+            evaluation_path = store.root / "samples" / sample.definition.sample_id / "evaluation_result.json"
+            payload = read_json(evaluation_path)
+            loaded = SampleEvaluationResult.from_dict(payload)
+            return (
+                replace(
+                    loaded,
+                    reused=True,
+                    transcription_identity=transcription_identity,
+                    evaluation_identity=evaluation_identity,
+                    reference_sha256=reference_sha256,
+                    artifact_integrity=tuple(item.to_dict() for item in records),
+                ),
+                records,
+            )
+        evaluation_only_invalidation = (
+            sample_state.status is SampleRunStatus.INVALIDATED
+            and sample_state.error == "Evaluation identity changed."
+        )
+        corrupt_evaluation_only = (
+            sample_state.status is SampleRunStatus.COMPLETED
+            and bool(records)
+            and transcription_valid
+            and bool(failed_records)
+            and all(item.kind != "transcription" for item in failed_records)
+        )
+        if transcription_valid and (evaluation_only_invalidation or corrupt_evaluation_only):
+            state_store.quarantine_paths(
+                sample.definition.sample_id,
+                [item.path for item in evaluation_records],
+                reason=(
+                    "Evaluation identity changed."
+                    if evaluation_only_invalidation
+                    else "Evaluation artifact integrity verification failed."
+                ),
+            )
+            return self._reevaluate_sample(
+                sample,
+                store,
+                transcription_records=transcription_records,
+                transcription_identity=transcription_identity,
+                evaluation_identity=evaluation_identity,
+                reference_sha256=reference_sha256,
+            )
+        return None
+
+    def _reevaluate_sample(
+        self,
+        sample: ResolvedBenchmarkSample,
+        store: EvaluationArtifactStore,
+        *,
+        transcription_records: tuple[ArtifactIntegrityRecord, ...],
+        transcription_identity: str,
+        evaluation_identity: str,
+        reference_sha256: str,
+    ) -> tuple[SampleEvaluationResult, tuple[ArtifactIntegrityRecord, ...]]:
+        sample_id = sample.definition.sample_id
+        result_payload = store.read_json(Path("samples") / sample_id / "result.json")
+        runtime_payload = store.read_json(Path("samples") / sample_id / "runtime.json")
+        result = _transcript_result_from_dict(result_payload)
+        elapsed = float(runtime_payload.get("processing_seconds", 0.0) or 0.0)
+        resources = _StoredResources(dict(runtime_payload.get("resources", {})))
+        metrics = self._build_metrics(sample.reference, result, elapsed, resources)
+        store.write_json(Path("samples") / sample_id / "sample.json", sample.definition.to_dict())
+        store.write_json(Path("samples") / sample_id / "reference.json", sample.reference.to_dict())
+        store.write_json(Path("samples") / sample_id / "metrics.json", metrics)
+        artifacts = {
+            "result": f"samples/{sample_id}/result.json",
+            "metrics": f"samples/{sample_id}/metrics.json",
+            "runtime": f"samples/{sample_id}/runtime.json",
+        }
+        evaluated = self._completed_result(
+            sample,
+            result,
+            metrics,
+            runtime_payload,
+            artifacts,
+            transcription_identity=transcription_identity,
+            evaluation_identity=evaluation_identity,
+            reference_sha256=reference_sha256,
+            reused=True,
+        )
+        evaluation_result_path = Path("samples") / sample_id / "evaluation_result.json"
+        store.write_json(evaluation_result_path, evaluated.to_dict())
+        evaluation_paths = (
+            Path("samples") / sample_id / "sample.json",
+            Path("samples") / sample_id / "reference.json",
+            Path("samples") / sample_id / "metrics.json",
+            evaluation_result_path,
+        )
+        evaluation_records = tuple(store.record(path, kind="evaluation") for path in evaluation_paths)
+        records = transcription_records + evaluation_records
+        return replace(
+            evaluated,
+            artifact_integrity=tuple(item.to_dict() for item in records),
+        ), records
 
     def _run_sample(
         self,
@@ -234,11 +764,17 @@ class QualityLabRunner:
         store: EvaluationArtifactStore,
         options: QualityRunOptions,
         ablation: AblationSpec,
-    ) -> SampleEvaluationResult:
+        *,
+        transcription_identity: str,
+        evaluation_identity: str,
+        reference_sha256: str,
+    ) -> tuple[SampleEvaluationResult, tuple[ArtifactIntegrityRecord, ...]]:
         sample_id = sample.definition.sample_id
         sample_root = store.sample_dir(sample_id)
-        store.write_json(Path("samples") / sample_id / "sample.json", sample.definition.to_dict())
-        store.write_json(Path("samples") / sample_id / "reference.json", sample.reference.to_dict())
+        sample_path = Path("samples") / sample_id / "sample.json"
+        reference_path = Path("samples") / sample_id / "reference.json"
+        store.write_json(sample_path, sample.definition.to_dict())
+        store.write_json(reference_path, sample.reference.to_dict())
         profile = options.profile or self.base_config.profile
         sample_config = replace(
             self.base_config,
@@ -252,12 +788,9 @@ class QualityLabRunner:
         sample_config = ablation.apply(sample_config)
         sample_config.validate()
         factory_signature = inspect.signature(self.transcriber_factory)
-        supports_controls = (
-            "evaluation_controls" in factory_signature.parameters
-            or any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD
-                for parameter in factory_signature.parameters.values()
-            )
+        supports_controls = "evaluation_controls" in factory_signature.parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in factory_signature.parameters.values()
         )
         if supports_controls:
             transcriber = self.transcriber_factory(
@@ -273,44 +806,88 @@ class QualityLabRunner:
         elapsed = time.perf_counter() - started
 
         metrics = self._build_metrics(sample.reference, result, elapsed, resources)
-        result_payload = result.to_dict()
-        store.write_json(Path("samples") / sample_id / "result.json", result_payload)
-        store.write_json(Path("samples") / sample_id / "metrics.json", metrics)
+        result_path = Path("samples") / sample_id / "result.json"
+        metrics_path = Path("samples") / sample_id / "metrics.json"
+        runtime_path = Path("samples") / sample_id / "runtime.json"
+        store.write_json(result_path, result.to_dict())
+        store.write_json(metrics_path, metrics)
         runtime_payload = self._runtime_payload(result, elapsed, resources)
-        store.write_json(Path("samples") / sample_id / "runtime.json", runtime_payload)
+        store.write_json(runtime_path, runtime_payload)
 
         settings = result.settings if isinstance(result.settings, dict) else {}
         artifacts: dict[str, str] = {}
+        transcription_paths: list[Path] = [result_path, runtime_path]
         for key in ("execution_plan", "segmentation_report", "repair_report"):
             payload = settings.get(key)
             if isinstance(payload, dict):
-                path = store.write_json(Path("samples") / sample_id / f"{key}.json", payload)
-                artifacts[key] = str(path.relative_to(store.root).as_posix())
+                relative = Path("samples") / sample_id / f"{key}.json"
+                destination = store.write_json(relative, payload)
+                artifacts[key] = destination.relative_to(store.root).as_posix()
+                transcription_paths.append(relative)
         manifest_path = settings.get("manifest_path")
         if isinstance(manifest_path, str) and Path(manifest_path).is_file():
             manifest_payload = read_json(Path(manifest_path))
             if isinstance(manifest_payload.get("execution_plan"), dict):
-                path = store.write_json(
-                    Path("samples") / sample_id / "execution_plan.json",
-                    manifest_payload["execution_plan"],
-                )
-                artifacts["execution_plan"] = str(path.relative_to(store.root).as_posix())
+                relative = Path("samples") / sample_id / "execution_plan.json"
+                destination = store.write_json(relative, manifest_payload["execution_plan"])
+                artifacts["execution_plan"] = destination.relative_to(store.root).as_posix()
+                transcription_paths.append(relative)
         for kind, source in saved_files.items():
             source_path = Path(source)
             if source_path.is_file():
-                destination = store.copy_file(
-                    source_path,
-                    Path("samples") / sample_id / "exports" / source_path.name,
-                )
-                artifacts[f"export_{kind}"] = str(destination.relative_to(store.root).as_posix())
-        artifacts["result"] = f"samples/{sample_id}/result.json"
-        artifacts["metrics"] = f"samples/{sample_id}/metrics.json"
-        artifacts["runtime"] = f"samples/{sample_id}/runtime.json"
+                relative = Path("samples") / sample_id / "exports" / source_path.name
+                destination = store.copy_file(source_path, relative)
+                artifacts[f"export_{kind}"] = destination.relative_to(store.root).as_posix()
+                transcription_paths.append(relative)
+        artifacts["result"] = result_path.as_posix()
+        artifacts["metrics"] = metrics_path.as_posix()
+        artifacts["runtime"] = runtime_path.as_posix()
 
+        evaluated = self._completed_result(
+            sample,
+            result,
+            metrics,
+            runtime_payload,
+            artifacts,
+            transcription_identity=transcription_identity,
+            evaluation_identity=evaluation_identity,
+            reference_sha256=reference_sha256,
+            reused=False,
+        )
+        evaluation_result_path = Path("samples") / sample_id / "evaluation_result.json"
+        store.write_json(evaluation_result_path, evaluated.to_dict())
+        transcription_records = tuple(
+            store.record(path, kind="transcription")
+            for path in sorted(set(transcription_paths), key=lambda item: item.as_posix())
+        )
+        evaluation_records = tuple(
+            store.record(path, kind="evaluation")
+            for path in (sample_path, reference_path, metrics_path, evaluation_result_path)
+        )
+        records = transcription_records + evaluation_records
+        return replace(
+            evaluated,
+            artifact_integrity=tuple(item.to_dict() for item in records),
+        ), records
+
+    def _completed_result(
+        self,
+        sample: ResolvedBenchmarkSample,
+        result: TranscriptResult,
+        metrics: dict[str, Any],
+        runtime_payload: dict[str, Any],
+        artifacts: dict[str, str],
+        *,
+        transcription_identity: str,
+        evaluation_identity: str,
+        reference_sha256: str,
+        reused: bool,
+    ) -> SampleEvaluationResult:
+        settings = result.settings if isinstance(result.settings, dict) else {}
         segmentation = settings.get("segmentation_report", {})
         repair = settings.get("repair_report", {})
         return SampleEvaluationResult(
-            sample_id=sample_id,
+            sample_id=sample.definition.sample_id,
             status="completed",
             split=sample.definition.split.value,
             language=sample.definition.language,
@@ -325,23 +902,70 @@ class QualityLabRunner:
             device=result.device,
             compute_type=result.compute_type,
             segmentation_owner=(
-                str(segmentation.get("effective_owner")) if isinstance(segmentation, dict) and segmentation.get("effective_owner") else None
+                str(segmentation.get("effective_owner"))
+                if isinstance(segmentation, dict) and segmentation.get("effective_owner")
+                else None
             ),
-            repair_used=bool(isinstance(repair, dict) and int(repair.get("extra_decode_attempts", 0) or 0) > 0),
+            repair_used=bool(
+                isinstance(repair, dict) and int(repair.get("extra_decode_attempts", 0) or 0) > 0
+            ),
             metrics=metrics,
             runtime=runtime_payload,
             artifacts=artifacts,
             hypothesis_text=result.full_text(include_speakers=False),
+            transcription_identity=transcription_identity,
+            evaluation_identity=evaluation_identity,
+            reference_sha256=reference_sha256,
+            reused=reused,
+        )
+
+    def _failed_result(
+        self,
+        sample: ResolvedBenchmarkSample,
+        options: QualityRunOptions,
+        error: str,
+        transcription_identity: str,
+        evaluation_identity: str,
+        reference_sha256: str,
+    ) -> SampleEvaluationResult:
+        return SampleEvaluationResult(
+            sample_id=sample.definition.sample_id,
+            status="failed",
+            split=sample.definition.split.value,
+            language=sample.definition.language,
+            difficulty=sample.definition.difficulty.value,
+            tags=sample.definition.tags,
+            duration_seconds=sample.definition.duration_seconds,
+            expected_speakers=sample.definition.expected_speakers,
+            contains_music=sample.definition.contains_music,
+            contains_code_switching=sample.definition.contains_code_switching,
+            profile=options.profile or self.base_config.profile,
+            model_size=None,
+            device=None,
+            compute_type=None,
+            segmentation_owner=None,
+            repair_used=False,
+            metrics={},
+            runtime={},
+            artifacts={},
+            error=error,
+            transcription_identity=transcription_identity,
+            evaluation_identity=evaluation_identity,
+            reference_sha256=reference_sha256,
         )
 
     @staticmethod
-    def _runtime_payload(result: TranscriptResult, elapsed: float, resources: ResourceMonitor) -> dict[str, Any]:
+    def _runtime_payload(
+        result: TranscriptResult,
+        elapsed: float,
+        resources: ResourceMonitor,
+    ) -> dict[str, Any]:
         telemetry = result.pipeline_telemetry.to_dict() if result.pipeline_telemetry is not None else {}
         settings = result.settings if isinstance(result.settings, dict) else {}
         return {
             "processing_seconds": round(float(elapsed), 4),
             "audio_duration_seconds": float(result.total_duration),
-            "rtf": (float(elapsed) / float(result.total_duration) if result.total_duration > 0 else 0.0),
+            "rtf": (float(elapsed) / float(result.total_duration) if result.total_duration > 0 else None),
             "pipeline_telemetry": telemetry,
             "pipeline_stage_metrics": dict(settings.get("pipeline_stage_metrics", {})),
             "pipeline_manifest_path": settings.get("pipeline_manifest_path"),
@@ -353,7 +977,7 @@ class QualityLabRunner:
         reference: BenchmarkReference,
         result: TranscriptResult,
         elapsed: float,
-        resources: ResourceMonitor,
+        resources: Any,
     ) -> dict[str, Any]:
         hypothesis = result.full_text(include_speakers=False)
         text_metrics = calculate_error_rates(reference.text, hypothesis)
@@ -363,7 +987,7 @@ class QualityLabRunner:
             audio_duration_seconds=result.total_duration,
         )
         silence = calculate_silence_metrics(result.segments, reference.silence_regions)
-        reference_words = reference.words or tuple(word for segment in reference.segments for word in segment.words)
+        reference_words = reference.all_words
         hypothesis_words = tuple(word for segment in result.segments for word in segment.words)
         alignment = calculate_alignment_metrics(
             reference_words,
@@ -390,30 +1014,14 @@ class QualityLabRunner:
             "accepted_repairs": int(repair.get("accepted_repairs", 0) or 0),
             "rejected_repairs": int(repair.get("rejected_repairs", 0) or 0),
             "harmful_repairs": int(repair.get("harmful_repairs", 0) or 0),
-            "policy_triggered_repairs": int(
-                repair.get("policy_triggered_repairs", 0) or 0
-            ),
-            "policy_suppressed_repairs": int(
-                repair.get("policy_suppressed_repairs", 0) or 0
-            ),
-            "natural_repetition_suppressed": int(
-                repair.get("natural_repetition_suppressed", 0) or 0
-            ),
-            "shadow_disagreements": int(
-                repair.get("shadow_disagreements", 0) or 0
-            ),
-            "equivalent_retry_candidates": int(
-                repair.get("equivalent_retry_candidates", 0) or 0
-            ),
-            "no_op_retry_attempts": int(
-                repair.get("no_op_retry_attempts", 0) or 0
-            ),
-            "material_retry_candidates": int(
-                repair.get("material_retry_candidates", 0) or 0
-            ),
-            "expected_utility_blocks": int(
-                repair.get("expected_utility_blocks", 0) or 0
-            ),
+            "policy_triggered_repairs": int(repair.get("policy_triggered_repairs", 0) or 0),
+            "policy_suppressed_repairs": int(repair.get("policy_suppressed_repairs", 0) or 0),
+            "natural_repetition_suppressed": int(repair.get("natural_repetition_suppressed", 0) or 0),
+            "shadow_disagreements": int(repair.get("shadow_disagreements", 0) or 0),
+            "equivalent_retry_candidates": int(repair.get("equivalent_retry_candidates", 0) or 0),
+            "no_op_retry_attempts": int(repair.get("no_op_retry_attempts", 0) or 0),
+            "material_retry_candidates": int(repair.get("material_retry_candidates", 0) or 0),
+            "expected_utility_blocks": int(repair.get("expected_utility_blocks", 0) or 0),
         }
         if isinstance(repair, dict):
             repair_metrics["reference_attribution"] = build_repair_evaluation(
@@ -431,7 +1039,10 @@ class QualityLabRunner:
             "performance": {
                 "processing_seconds": round(float(elapsed), 4),
                 "audio_duration_seconds": float(result.total_duration),
-                "rtf": float(elapsed) / float(result.total_duration) if result.total_duration > 0 else 0.0,
+                "rtf": (float(elapsed) / float(result.total_duration) if result.total_duration > 0 else None),
                 **resources.to_dict(),
             },
         }
+
+
+__all__ = ["QualityLabRunner", "QualityRunOptions", "ResourceMonitor"]

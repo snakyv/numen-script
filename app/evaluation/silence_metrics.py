@@ -28,7 +28,7 @@ class TimedRegion(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class SilenceMetrics:
-    hallucinated_words_per_silence_minute: float
+    hallucinated_words_per_silence_minute: float | None
     false_silence_rate: float | None
     speech_deletion_seconds: float
     silence_duration_seconds: float
@@ -53,8 +53,7 @@ def calculate_silence_metrics(
     for hypothesis in hypotheses:
         duration = max(1e-9, float(hypothesis.end) - float(hypothesis.start))
         silence_overlap = sum(
-            _overlap(float(hypothesis.start), float(hypothesis.end), region)
-            for region in silence_regions
+            _overlap(float(hypothesis.start), float(hypothesis.end), region) for region in silence_regions
         )
         if silence_overlap / duration >= 0.5:
             hallucinated_words += word_count(hypothesis.text)
@@ -64,7 +63,7 @@ def calculate_silence_metrics(
     total_marked = len(speech_regions_marked_silent)
     return SilenceMetrics(
         hallucinated_words_per_silence_minute=(
-            hallucinated_words / (silence_seconds / 60.0) if silence_seconds > 0.0 else 0.0
+            hallucinated_words / (silence_seconds / 60.0) if silence_seconds > 0.0 else None
         ),
         false_silence_rate=(1.0 if total_marked else None),
         speech_deletion_seconds=deletion_seconds,

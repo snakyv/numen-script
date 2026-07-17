@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from app.evaluation.identity import semantic_identity, sha256_file
 from app.storage.manifest import now_utc_iso, write_json
 
-CORPUS_SCHEMA_VERSION = 1
+LEGACY_CORPUS_SCHEMA_VERSION = 1
+CORPUS_SCHEMA_VERSION = 2
+SUPPORTED_CORPUS_SCHEMA_VERSIONS = frozenset({LEGACY_CORPUS_SCHEMA_VERSION, CORPUS_SCHEMA_VERSION})
 
 
 class CorpusSplit(StrEnum):
@@ -23,6 +25,111 @@ class SampleDifficulty(StrEnum):
     MEDIUM = "medium"
     HARD = "hard"
     EXTREME = "extreme"
+
+
+class CorpusState(StrEnum):
+    DRAFT = "draft"
+    FROZEN = "frozen"
+
+
+class AnnotationState(StrEnum):
+    DRAFT = "draft"
+    REVIEWED = "reviewed"
+    FROZEN = "frozen"
+
+
+def _reject_unknown(payload: dict[str, Any], allowed: set[str], context: str) -> None:
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        raise ValueError(f"Unknown {context} fields: {unknown}")
+
+
+def _require_fields(payload: dict[str, Any], required: set[str], context: str) -> None:
+    missing = sorted(required - set(payload))
+    if missing:
+        raise ValueError(f"Missing required {context} fields: {missing}")
+
+
+@dataclass(frozen=True, slots=True)
+class AnnotationRecord:
+    state: AnnotationState = AnnotationState.DRAFT
+    annotator_id: str | None = None
+    reviewer_id: str | None = None
+    adjudicator_id: str | None = None
+    annotated_at_utc: str | None = None
+    reviewed_at_utc: str | None = None
+    frozen_at_utc: str | None = None
+    tool_name: str | None = None
+    tool_version: str | None = None
+    policy_version: str = ""
+    notes: str = ""
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any], *, strict: bool = True) -> AnnotationRecord:
+        if strict:
+            _reject_unknown(
+                payload,
+                {
+                    "state",
+                    "annotator_id",
+                    "reviewer_id",
+                    "adjudicator_id",
+                    "annotated_at_utc",
+                    "reviewed_at_utc",
+                    "frozen_at_utc",
+                    "tool_name",
+                    "tool_version",
+                    "policy_version",
+                    "notes",
+                },
+                "annotation",
+            )
+        return cls(
+            state=AnnotationState(str(payload.get("state", AnnotationState.DRAFT.value))),
+            annotator_id=_optional_string(payload.get("annotator_id")),
+            reviewer_id=_optional_string(payload.get("reviewer_id")),
+            adjudicator_id=_optional_string(payload.get("adjudicator_id")),
+            annotated_at_utc=_optional_string(payload.get("annotated_at_utc")),
+            reviewed_at_utc=_optional_string(payload.get("reviewed_at_utc")),
+            frozen_at_utc=_optional_string(payload.get("frozen_at_utc")),
+            tool_name=_optional_string(payload.get("tool_name")),
+            tool_version=_optional_string(payload.get("tool_version")),
+            policy_version=str(payload.get("policy_version", "")),
+            notes=str(payload.get("notes", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state.value,
+            "annotator_id": self.annotator_id,
+            "reviewer_id": self.reviewer_id,
+            "adjudicator_id": self.adjudicator_id,
+            "annotated_at_utc": self.annotated_at_utc,
+            "reviewed_at_utc": self.reviewed_at_utc,
+            "frozen_at_utc": self.frozen_at_utc,
+            "tool_name": self.tool_name,
+            "tool_version": self.tool_version,
+            "policy_version": self.policy_version,
+            "notes": self.notes,
+        }
+
+    def semantic_dict(self) -> dict[str, Any]:
+        """Exclude wall-clock timestamps while retaining review provenance."""
+
+        return {
+            "state": self.state.value,
+            "annotator_id": self.annotator_id,
+            "reviewer_id": self.reviewer_id,
+            "adjudicator_id": self.adjudicator_id,
+            "tool_name": self.tool_name,
+            "tool_version": self.tool_version,
+            "policy_version": self.policy_version,
+            "notes": self.notes,
+        }
+
+
+def _optional_string(value: Any) -> str | None:
+    return None if value is None else str(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,9 +147,67 @@ class BenchmarkSample:
     contains_code_switching: bool = False
     difficulty: SampleDifficulty = SampleDifficulty.MEDIUM
     metadata: dict[str, Any] = field(default_factory=dict)
+    reference_sha256: str | None = None
+    reference_schema_version: int | None = None
+    source_group_id: str | None = None
+    speaker_group_ids: tuple[str, ...] = ()
+    annotation: AnnotationRecord | None = None
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> BenchmarkSample:
+    def from_dict(
+        cls,
+        payload: dict[str, Any],
+        *,
+        schema_version: int = LEGACY_CORPUS_SCHEMA_VERSION,
+    ) -> BenchmarkSample:
+        if schema_version == CORPUS_SCHEMA_VERSION:
+            _require_fields(
+                payload,
+                {
+                    "sample_id",
+                    "audio_path",
+                    "reference_path",
+                    "audio_sha256",
+                    "reference_sha256",
+                    "reference_schema_version",
+                    "language",
+                    "duration_seconds",
+                    "split",
+                    "source_group_id",
+                    "speaker_group_ids",
+                    "annotation",
+                },
+                "corpus sample",
+            )
+            _reject_unknown(
+                payload,
+                {
+                    "sample_id",
+                    "audio_path",
+                    "reference_path",
+                    "audio_sha256",
+                    "reference_sha256",
+                    "reference_schema_version",
+                    "language",
+                    "duration_seconds",
+                    "split",
+                    "source_group_id",
+                    "speaker_group_ids",
+                    "tags",
+                    "expected_speakers",
+                    "contains_music",
+                    "contains_code_switching",
+                    "difficulty",
+                    "annotation",
+                    "metadata",
+                },
+                "corpus sample",
+            )
+        annotation_payload = payload.get("annotation")
+        if annotation_payload is not None and not isinstance(annotation_payload, dict):
+            raise ValueError("Corpus sample field 'annotation' must be an object or null.")
+        if schema_version == CORPUS_SCHEMA_VERSION and annotation_payload is None:
+            raise ValueError("Corpus schema v2 requires an annotation object for every sample.")
         return cls(
             sample_id=str(payload["sample_id"]),
             audio_path=str(payload["audio_path"]),
@@ -59,14 +224,86 @@ class BenchmarkSample:
             contains_code_switching=bool(payload.get("contains_code_switching", False)),
             difficulty=SampleDifficulty(str(payload.get("difficulty", SampleDifficulty.MEDIUM.value))),
             metadata=dict(payload.get("metadata", {})),
+            reference_sha256=(
+                None if payload.get("reference_sha256") is None else str(payload["reference_sha256"]).lower()
+            ),
+            reference_schema_version=(
+                None
+                if payload.get("reference_schema_version") is None
+                else int(payload["reference_schema_version"])
+            ),
+            source_group_id=_optional_string(payload.get("source_group_id")),
+            speaker_group_ids=tuple(sorted({str(item) for item in payload.get("speaker_group_ids", [])})),
+            annotation=(
+                None
+                if annotation_payload is None
+                else AnnotationRecord.from_dict(
+                    annotation_payload,
+                    strict=schema_version == CORPUS_SCHEMA_VERSION,
+                )
+            ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["split"] = self.split.value
-        payload["difficulty"] = self.difficulty.value
-        payload["tags"] = list(self.tags)
+    def to_dict(self, *, schema_version: int | None = None) -> dict[str, Any]:
+        version = schema_version or (
+            CORPUS_SCHEMA_VERSION if self.reference_sha256 is not None else LEGACY_CORPUS_SCHEMA_VERSION
+        )
+        payload: dict[str, Any] = {
+            "sample_id": self.sample_id,
+            "audio_path": self.audio_path,
+            "reference_path": self.reference_path,
+            "audio_sha256": self.audio_sha256,
+            "language": self.language,
+            "duration_seconds": self.duration_seconds,
+            "split": self.split.value,
+            "tags": list(self.tags),
+            "expected_speakers": self.expected_speakers,
+            "contains_music": self.contains_music,
+            "contains_code_switching": self.contains_code_switching,
+            "difficulty": self.difficulty.value,
+            "metadata": self.metadata,
+        }
+        if version == CORPUS_SCHEMA_VERSION:
+            payload.update(
+                {
+                    "reference_sha256": self.reference_sha256,
+                    "reference_schema_version": self.reference_schema_version,
+                    "source_group_id": self.source_group_id,
+                    "speaker_group_ids": list(self.speaker_group_ids),
+                    "annotation": None if self.annotation is None else self.annotation.to_dict(),
+                }
+            )
         return payload
+
+    def semantic_dict(
+        self,
+        *,
+        schema_version: int,
+        actual_audio_sha256: str | None = None,
+        actual_reference_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        if schema_version == LEGACY_CORPUS_SCHEMA_VERSION:
+            return self.to_dict(schema_version=schema_version)
+        return {
+            "sample_id": self.sample_id,
+            "audio_path": self.audio_path,
+            "reference_path": self.reference_path,
+            "audio_sha256": actual_audio_sha256 or self.audio_sha256,
+            "reference_sha256": actual_reference_sha256 or self.reference_sha256,
+            "reference_schema_version": self.reference_schema_version,
+            "language": self.language,
+            "duration_seconds": self.duration_seconds,
+            "split": self.split.value,
+            "source_group_id": self.source_group_id,
+            "speaker_group_ids": list(self.speaker_group_ids),
+            "tags": list(self.tags),
+            "expected_speakers": self.expected_speakers,
+            "contains_music": self.contains_music,
+            "contains_code_switching": self.contains_code_switching,
+            "difficulty": self.difficulty.value,
+            "annotation": None if self.annotation is None else self.annotation.semantic_dict(),
+            "metadata": self.metadata,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,61 +311,154 @@ class CorpusManifest:
     corpus_id: str
     corpus_version: str
     samples: tuple[BenchmarkSample, ...]
-    schema_version: int = CORPUS_SCHEMA_VERSION
+    # Direct construction remains legacy-compatible. New builders explicitly emit v2.
+    schema_version: int = LEGACY_CORPUS_SCHEMA_VERSION
     created_at_utc: str = field(default_factory=now_utc_iso)
     description: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    annotation_policy_version: str = ""
+    normalization_policy_version: str = ""
+    state: CorpusState = CorpusState.DRAFT
+    tier1_languages: tuple[str, ...] = ()
+    _manifest_path: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> CorpusManifest:
         schema_version = int(payload.get("schema_version", 0))
-        if schema_version != CORPUS_SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported corpus schema version: {schema_version}; expected {CORPUS_SCHEMA_VERSION}."
+        if schema_version not in SUPPORTED_CORPUS_SCHEMA_VERSIONS:
+            supported = ", ".join(str(item) for item in sorted(SUPPORTED_CORPUS_SCHEMA_VERSIONS))
+            raise ValueError(f"Unsupported corpus schema version: {schema_version}; supported: {supported}.")
+        if schema_version == CORPUS_SCHEMA_VERSION:
+            _require_fields(
+                payload,
+                {
+                    "schema_version",
+                    "corpus_id",
+                    "corpus_version",
+                    "annotation_policy_version",
+                    "normalization_policy_version",
+                    "state",
+                    "samples",
+                },
+                "corpus manifest",
+            )
+            _reject_unknown(
+                payload,
+                {
+                    "schema_version",
+                    "corpus_id",
+                    "corpus_version",
+                    "created_at_utc",
+                    "description",
+                    "metadata",
+                    "annotation_policy_version",
+                    "normalization_policy_version",
+                    "state",
+                    "tier1_languages",
+                    "samples",
+                },
+                "corpus manifest",
             )
         raw_samples = payload.get("samples", [])
         if not isinstance(raw_samples, list):
             raise ValueError("Corpus manifest field 'samples' must be a list.")
+        if not all(isinstance(item, dict) for item in raw_samples):
+            raise ValueError("Every corpus sample must be a JSON object.")
         return cls(
             corpus_id=str(payload["corpus_id"]),
             corpus_version=str(payload["corpus_version"]),
-            samples=tuple(BenchmarkSample.from_dict(item) for item in raw_samples),
+            samples=tuple(
+                BenchmarkSample.from_dict(item, schema_version=schema_version) for item in raw_samples
+            ),
             schema_version=schema_version,
             created_at_utc=str(payload.get("created_at_utc") or now_utc_iso()),
             description=str(payload.get("description", "")),
             metadata=dict(payload.get("metadata", {})),
+            annotation_policy_version=str(payload.get("annotation_policy_version", "")),
+            normalization_policy_version=str(payload.get("normalization_policy_version", "")),
+            state=CorpusState(str(payload.get("state", CorpusState.DRAFT.value))),
+            tier1_languages=tuple(sorted({str(item) for item in payload.get("tier1_languages", [])})),
         )
 
+    @property
+    def is_legacy(self) -> bool:
+        return self.schema_version == LEGACY_CORPUS_SCHEMA_VERSION
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "corpus_id": self.corpus_id,
             "corpus_version": self.corpus_version,
             "created_at_utc": self.created_at_utc,
             "description": self.description,
             "metadata": self.metadata,
-            "samples": [sample.to_dict() for sample in self.samples],
+            "samples": [sample.to_dict(schema_version=self.schema_version) for sample in self.samples],
         }
+        if self.schema_version == CORPUS_SCHEMA_VERSION:
+            payload.update(
+                {
+                    "annotation_policy_version": self.annotation_policy_version,
+                    "normalization_policy_version": self.normalization_policy_version,
+                    "state": self.state.value,
+                    "tier1_languages": list(self.tier1_languages),
+                }
+            )
+        return payload
 
-    @property
-    def identity(self) -> str:
-        semantic_payload = {
+    def _semantic_payload(self, *, use_actual_files: bool) -> dict[str, Any]:
+        if self.schema_version == LEGACY_CORPUS_SCHEMA_VERSION:
+            return {
+                "schema_version": self.schema_version,
+                "corpus_id": self.corpus_id,
+                "corpus_version": self.corpus_version,
+                "metadata": self.metadata,
+                "samples": [
+                    sample.semantic_dict(schema_version=self.schema_version)
+                    for sample in sorted(self.samples, key=lambda item: item.sample_id)
+                ],
+            }
+        root = None
+        if use_actual_files and self._manifest_path:
+            root = Path(self._manifest_path).expanduser().resolve().parent
+        samples: list[dict[str, Any]] = []
+        for sample in sorted(self.samples, key=lambda item: item.sample_id):
+            actual_audio: str | None = None
+            actual_reference: str | None = None
+            if root is not None:
+                audio = (root / sample.audio_path).resolve()
+                reference = (root / sample.reference_path).resolve()
+                if audio.is_file():
+                    actual_audio = sha256_file(audio)
+                if reference.is_file():
+                    actual_reference = sha256_file(reference)
+            samples.append(
+                sample.semantic_dict(
+                    schema_version=self.schema_version,
+                    actual_audio_sha256=actual_audio,
+                    actual_reference_sha256=actual_reference,
+                )
+            )
+        return {
             "schema_version": self.schema_version,
             "corpus_id": self.corpus_id,
             "corpus_version": self.corpus_version,
+            "annotation_policy_version": self.annotation_policy_version,
+            "normalization_policy_version": self.normalization_policy_version,
+            "state": self.state.value,
+            "tier1_languages": list(self.tier1_languages),
             "metadata": self.metadata,
-            "samples": [
-                sample.to_dict()
-                for sample in sorted(self.samples, key=lambda item: item.sample_id)
-            ],
+            "samples": samples,
         }
-        encoded = json.dumps(
-            semantic_payload,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @property
+    def declared_identity(self) -> str:
+        return semantic_identity(self._semantic_payload(use_actual_files=False))
+
+    @property
+    def identity(self) -> str:
+        """Content-aware for v2 manifests loaded from disk; semantic for legacy data."""
+
+        return semantic_identity(self._semantic_payload(use_actual_files=True))
 
 
 def load_corpus_manifest(path: Path | str) -> CorpusManifest:
@@ -136,18 +466,29 @@ def load_corpus_manifest(path: Path | str) -> CorpusManifest:
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Corpus manifest root must be a JSON object.")
-    return CorpusManifest.from_dict(payload)
+    manifest = CorpusManifest.from_dict(payload)
+    object.__setattr__(manifest, "_manifest_path", str(manifest_path))
+    return manifest
 
 
 def save_corpus_manifest(path: Path | str, manifest: CorpusManifest) -> Path:
     destination = Path(path).expanduser().resolve()
     write_json(destination, manifest.to_dict())
+    object.__setattr__(manifest, "_manifest_path", str(destination))
     return destination
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+__all__ = [
+    "AnnotationRecord",
+    "AnnotationState",
+    "BenchmarkSample",
+    "CORPUS_SCHEMA_VERSION",
+    "CorpusManifest",
+    "CorpusSplit",
+    "CorpusState",
+    "LEGACY_CORPUS_SCHEMA_VERSION",
+    "SampleDifficulty",
+    "load_corpus_manifest",
+    "save_corpus_manifest",
+    "sha256_file",
+]

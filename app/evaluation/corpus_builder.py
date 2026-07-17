@@ -5,13 +5,18 @@ import wave
 from pathlib import Path
 
 from app.evaluation.manifest import (
+    CORPUS_SCHEMA_VERSION,
+    AnnotationRecord,
+    AnnotationState,
     BenchmarkSample,
     CorpusManifest,
     CorpusSplit,
+    CorpusState,
     SampleDifficulty,
     save_corpus_manifest,
     sha256_file,
 )
+from app.evaluation.reference_schema import load_benchmark_reference
 from app.media.file_utils import iter_media_files
 
 _SAMPLE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -52,7 +57,11 @@ def build_corpus_manifest(
     split: CorpusSplit,
     language: str = "auto",
     recursive: bool = True,
+    annotation_policy_version: str = "numen-annotation-v1",
+    normalization_policy_version: str = "numen-text-v1",
 ) -> CorpusManifest:
+    """Create a v2 authoring manifest; indexing never claims human review."""
+
     output = Path(output_path).expanduser().resolve()
     root = output.parent
     samples_root = Path(samples_dir).expanduser().resolve()
@@ -69,27 +78,37 @@ def build_corpus_manifest(
         reference = next(
             (
                 candidate
-                for suffix in (".json", ".txt")
+                for suffix in (".v2.json", ".json", ".txt")
                 if (candidate := references_root / f"{media.stem}{suffix}").is_file()
             ),
             None,
         )
         if reference is None:
             continue
+        parsed_reference = load_benchmark_reference(reference)
+        sample_id = _sample_id(media, used_ids)
         samples.append(
             BenchmarkSample(
-                sample_id=_sample_id(media, used_ids),
+                sample_id=sample_id,
                 audio_path=media.relative_to(root).as_posix(),
                 reference_path=reference.relative_to(root).as_posix(),
                 audio_sha256=sha256_file(media),
+                reference_sha256=sha256_file(reference),
+                reference_schema_version=parsed_reference.schema_version,
                 language=language,
                 duration_seconds=round(_duration(media), 6),
                 split=split,
+                source_group_id=f"source:{sample_id}",
+                speaker_group_ids=(),
                 tags=(),
                 expected_speakers=None,
                 contains_music=False,
                 contains_code_switching=False,
                 difficulty=SampleDifficulty.MEDIUM,
+                annotation=AnnotationRecord(
+                    state=AnnotationState.DRAFT,
+                    policy_version=annotation_policy_version,
+                ),
                 metadata={"scaffolded": True},
             )
         )
@@ -97,8 +116,15 @@ def build_corpus_manifest(
         corpus_id=corpus_id,
         corpus_version=corpus_version,
         samples=tuple(samples),
-        description="Scaffolded corpus manifest; review tags and annotations before release use.",
+        schema_version=CORPUS_SCHEMA_VERSION,
+        description="Draft corpus manifest; human review is required before freeze.",
         metadata={"scaffolded": True},
+        annotation_policy_version=annotation_policy_version,
+        normalization_policy_version=normalization_policy_version,
+        state=CorpusState.DRAFT,
     )
     save_corpus_manifest(output, manifest)
     return manifest
+
+
+__all__ = ["build_corpus_manifest"]

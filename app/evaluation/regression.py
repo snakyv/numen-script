@@ -21,6 +21,10 @@ class RegressionRules:
     require_reference_metrics: bool = True
     critical_buckets: tuple[str, ...] = ()
     max_critical_bucket_wer_delta: float = 0.0
+    required_metrics: tuple[str, ...] = ()
+    require_qualified_runs: bool = False
+    fail_closed: bool = True
+    allow_source_change: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -38,12 +42,17 @@ class RegressionRules:
             require_reference_metrics=bool(payload.get("require_reference_metrics", True)),
             critical_buckets=tuple(str(item) for item in payload.get("critical_buckets", [])),
             max_critical_bucket_wer_delta=float(payload.get("max_critical_bucket_wer_delta", 0.0)),
+            required_metrics=tuple(str(item) for item in payload.get("required_metrics", [])),
+            require_qualified_runs=bool(payload.get("require_qualified_runs", False)),
+            fail_closed=bool(payload.get("fail_closed", True)),
+            allow_source_change=bool(payload.get("allow_source_change", False)),
             metadata=dict(payload.get("metadata", {})),
         )
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["critical_buckets"] = list(self.critical_buckets)
+        payload["required_metrics"] = list(self.required_metrics)
         return payload
 
 
@@ -75,11 +84,33 @@ def evaluate_regression_gate(
 ) -> RegressionGateResult:
     from app.storage.manifest import read_json
 
-    comparison = compare_runs(baseline_path, candidate_path)
+    comparison = compare_runs(
+        baseline_path,
+        candidate_path,
+        allow_source_change=rules.allow_source_change,
+    )
     baseline = read_json(Path(baseline_path))
     candidate = read_json(Path(candidate_path))
     deltas = comparison["aggregate_deltas"]
     violations: list[str] = []
+
+    if rules.require_qualified_runs:
+        for label, run in (("Baseline", baseline), ("Candidate", candidate)):
+            qualification = run.get("qualification", {})
+            if not isinstance(qualification, dict) or not qualification.get("release_eligible"):
+                violations.append(f"{label} run is not release-qualified.")
+
+    for metric in rules.required_metrics:
+        for label, run in (("Baseline", baseline), ("Candidate", candidate)):
+            envelope = run.get("metric_availability", {}).get(metric, {})
+            if isinstance(envelope, dict) and envelope.get("status") == "measured":
+                continue
+            if int(run.get("schema_version", 1) or 1) < 2:
+                value = run.get("aggregate", {}).get(metric)
+                if isinstance(value, int | float):
+                    continue
+            status = envelope.get("status", "missing") if isinstance(envelope, dict) else "missing"
+            violations.append(f"{label} required metric {metric!r} is {status}.")
 
     if rules.require_reference_metrics:
         if deltas.get("wer") is None:
@@ -111,6 +142,8 @@ def evaluate_regression_gate(
     )
     for name, value, limit, mode in checks:
         if value is None:
+            if rules.fail_closed:
+                violations.append(f"{name} comparison is unavailable.")
             continue
         if mode == "max" and float(value) > limit:
             violations.append(f"{name} delta {float(value):.6f} exceeds {limit:.6f}.")
@@ -123,6 +156,8 @@ def evaluate_regression_gate(
         ratio = float(candidate_rtf) / float(baseline_rtf)
         if ratio > rules.max_rtf_ratio:
             violations.append(f"RTF ratio {ratio:.4f} exceeds {rules.max_rtf_ratio:.4f}.")
+    elif rules.fail_closed:
+        violations.append("RTF comparison is unavailable.")
 
     failed = int(candidate.get("aggregate", {}).get("failed_sample_count", 0) or 0)
     if failed > rules.max_failed_samples:
@@ -145,6 +180,8 @@ def evaluate_regression_gate(
                     f"Critical bucket {bucket_path} WER delta {delta:.6f} exceeds "
                     f"{rules.max_critical_bucket_wer_delta:.6f}."
                 )
+        elif rules.fail_closed:
+            violations.append(f"Critical bucket {bucket_path} WER comparison is unavailable.")
 
     return RegressionGateResult(not violations, tuple(violations), comparison)
 

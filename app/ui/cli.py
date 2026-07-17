@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from app.api.server import run_server
@@ -8,6 +9,7 @@ from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig, iter_profile
 from app.core.pipeline import LocalTranscriber
 from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
 from app.evaluation.cli import add_evaluate_parser, run_evaluate_command
+from app.evaluation.qualification import QualificationPolicyError
 from app.media.file_utils import iter_media_files, validate_input_file
 from app.media.probe import inspect_media
 from app.storage.retention import cleanup_old_outputs, cleanup_old_temp_files
@@ -310,7 +312,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "evaluate":
-        return run_evaluate_command(args)
+        try:
+            return run_evaluate_command(args)
+        except QualificationPolicyError as exc:
+            print(f"Evaluation policy error: {exc}", file=sys.stderr)
+            return 2
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Evaluation input error: {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "profiles":
         print("Доступные профили:")

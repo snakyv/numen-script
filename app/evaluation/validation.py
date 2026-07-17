@@ -3,15 +3,23 @@ from __future__ import annotations
 import re
 import wave
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from app.evaluation.corpus import BenchmarkReference, load_benchmark_reference
-from app.evaluation.manifest import CorpusManifest, CorpusSplit, sha256_file
+from app.evaluation.manifest import (
+    CORPUS_SCHEMA_VERSION,
+    AnnotationState,
+    CorpusManifest,
+    CorpusSplit,
+    CorpusState,
+    sha256_file,
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _LANGUAGE_RE = re.compile(r"^(auto|[a-z]{2,3}(?:-[A-Z]{2})?)$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +34,7 @@ class CorpusValidationIssue:
 class CorpusValidationReport:
     issues: tuple[CorpusValidationIssue, ...]
     sample_count: int
+    schema_version: int
 
     @property
     def errors(self) -> tuple[CorpusValidationIssue, ...]:
@@ -42,17 +51,43 @@ class CorpusValidationReport:
     def raise_for_errors(self) -> None:
         if self.valid:
             return
-        lines = [f"[{item.code}] {item.message}" for item in self.errors]
+        lines = [
+            f"[{item.code}]" + (f" ({item.sample_id})" if item.sample_id else "") + f" {item.message}"
+            for item in self.errors
+        ]
         raise ValueError("Invalid benchmark corpus:\n" + "\n".join(lines))
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "schema_version": self.schema_version,
+            "sample_count": self.sample_count,
+            "errors": [asdict(item) for item in self.errors],
+            "warnings": [asdict(item) for item in self.warnings],
+        }
 
-def _validate_intervals(reference: BenchmarkReference, duration: float, sample_id: str) -> list[CorpusValidationIssue]:
+
+def _inside(root: Path, path: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_intervals(
+    reference: BenchmarkReference,
+    duration: float,
+    sample_id: str,
+) -> list[CorpusValidationIssue]:
     issues: list[CorpusValidationIssue] = []
+    words = reference.all_words
     groups: tuple[tuple[str, Sequence[Any]], ...] = (
         ("segments", reference.segments),
-        ("words", reference.words),
+        ("words", words),
         ("silence_regions", reference.silence_regions),
         ("boundary_events", reference.boundary_events),
+        ("challenge_labels", reference.challenge_labels),
     )
     for group_name, items in groups:
         previous_start = -1.0
@@ -64,7 +99,8 @@ def _validate_intervals(reference: BenchmarkReference, duration: float, sample_i
                     CorpusValidationIssue(
                         "error",
                         "invalid_interval",
-                        f"{group_name}[{index}] has invalid interval {start:.3f}..{end:.3f} for duration {duration:.3f}.",
+                        f"{group_name}[{index}] has interval {start:.3f}..{end:.3f} "
+                        f"outside duration {duration:.3f}.",
                         sample_id,
                     )
                 )
@@ -78,8 +114,18 @@ def _validate_intervals(reference: BenchmarkReference, duration: float, sample_i
                     )
                 )
             previous_start = start
+    for index, segment in enumerate(reference.segments):
+        for word_index, word in enumerate(segment.words):
+            if word.start < segment.start - 1e-6 or word.end > segment.end + 1e-6:
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "word_outside_segment",
+                        f"segments[{index}].words[{word_index}] is outside its segment.",
+                        sample_id,
+                    )
+                )
     return issues
-
 
 
 def _probe_duration(path: Path) -> float | None:
@@ -97,49 +143,213 @@ def _probe_duration(path: Path) -> float | None:
     except Exception:
         return None
 
-def validate_corpus_manifest(manifest: CorpusManifest, manifest_path: Path | str) -> CorpusValidationReport:
+
+def _check_identifier(
+    value: str | None,
+    *,
+    name: str,
+    sample_id: str | None = None,
+) -> CorpusValidationIssue | None:
+    if value is None or not _IDENTIFIER_RE.fullmatch(value):
+        return CorpusValidationIssue(
+            "error",
+            "invalid_identifier",
+            f"{name} must match {_IDENTIFIER_RE.pattern!r}.",
+            sample_id,
+        )
+    return None
+
+
+def validate_corpus_manifest(
+    manifest: CorpusManifest,
+    manifest_path: Path | str,
+) -> CorpusValidationReport:
     root = Path(manifest_path).expanduser().resolve().parent
     issues: list[CorpusValidationIssue] = []
     seen_ids: set[str] = set()
-    sha_splits: dict[str, set[CorpusSplit]] = {}
+    audio_splits: dict[str, set[CorpusSplit]] = {}
+    source_splits: dict[str, set[CorpusSplit]] = {}
+    speaker_splits: dict[str, set[CorpusSplit]] = {}
 
+    corpus_id_issue = _check_identifier(manifest.corpus_id, name="corpus_id")
+    if corpus_id_issue:
+        issues.append(corpus_id_issue)
     if not manifest.samples:
         issues.append(CorpusValidationIssue("warning", "empty_corpus", "Corpus contains no samples."))
+    if manifest.schema_version < CORPUS_SCHEMA_VERSION:
+        issues.append(
+            CorpusValidationIssue(
+                "warning",
+                "legacy_unqualified",
+                "Corpus schema v1 is readable only in exploratory mode and cannot qualify a release.",
+            )
+        )
+    else:
+        if not manifest.annotation_policy_version:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "missing_annotation_policy",
+                    "Corpus v2 requires annotation_policy_version.",
+                )
+            )
+        if not manifest.normalization_policy_version:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "missing_normalization_policy",
+                    "Corpus v2 requires normalization_policy_version.",
+                )
+            )
+        if manifest.state is not CorpusState.FROZEN:
+            issues.append(
+                CorpusValidationIssue(
+                    "warning",
+                    "corpus_not_frozen",
+                    "Draft corpus is valid for authoring but not release-qualified.",
+                )
+            )
+
+    if bool(manifest.metadata.get("scaffolded")):
+        issues.append(
+            CorpusValidationIssue(
+                "warning",
+                "scaffolded_corpus",
+                "Scaffolded corpus requires human review before qualification.",
+            )
+        )
 
     for sample in manifest.samples:
         if sample.sample_id in seen_ids:
             issues.append(
-                CorpusValidationIssue("error", "duplicate_sample_id", "Duplicate sample_id.", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "duplicate_sample_id",
+                    "Duplicate sample_id.",
+                    sample.sample_id,
+                )
             )
         seen_ids.add(sample.sample_id)
+        identifier_issue = _check_identifier(
+            sample.sample_id,
+            name="sample_id",
+            sample_id=sample.sample_id,
+        )
+        if identifier_issue:
+            issues.append(identifier_issue)
 
         if not _SHA256_RE.fullmatch(sample.audio_sha256):
             issues.append(
-                CorpusValidationIssue("error", "invalid_sha256", "audio_sha256 must contain 64 lowercase hex characters.", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_audio_sha256",
+                    "audio_sha256 must contain 64 lowercase hex characters.",
+                    sample.sample_id,
+                )
             )
         if not _LANGUAGE_RE.fullmatch(sample.language):
             issues.append(
-                CorpusValidationIssue("error", "invalid_language", f"Unsupported language code: {sample.language}", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_language",
+                    f"Unsupported language code: {sample.language}",
+                    sample.sample_id,
+                )
             )
         if sample.duration_seconds <= 0.0:
             issues.append(
-                CorpusValidationIssue("error", "invalid_duration", "duration_seconds must be > 0.", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_duration",
+                    "duration_seconds must be > 0.",
+                    sample.sample_id,
+                )
             )
         if sample.expected_speakers is not None and sample.expected_speakers <= 0:
             issues.append(
-                CorpusValidationIssue("error", "invalid_speaker_count", "expected_speakers must be > 0.", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_speaker_count",
+                    "expected_speakers must be > 0.",
+                    sample.sample_id,
+                )
             )
+
+        if manifest.schema_version == CORPUS_SCHEMA_VERSION:
+            if sample.reference_sha256 is None or not _SHA256_RE.fullmatch(sample.reference_sha256):
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "invalid_reference_sha256",
+                        "Corpus v2 sample requires a lowercase SHA-256 reference hash.",
+                        sample.sample_id,
+                    )
+                )
+            if sample.reference_schema_version != 2:
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "invalid_reference_schema",
+                        "Corpus v2 sample must declare reference_schema_version=2.",
+                        sample.sample_id,
+                    )
+                )
+            source_issue = _check_identifier(
+                sample.source_group_id,
+                name="source_group_id",
+                sample_id=sample.sample_id,
+            )
+            if source_issue:
+                issues.append(source_issue)
+            if sample.annotation is None:
+                issues.append(
+                    CorpusValidationIssue(
+                        "warning",
+                        "missing_annotation_record",
+                        "Sample has no annotation lifecycle record and cannot qualify.",
+                        sample.sample_id,
+                    )
+                )
+            else:
+                if sample.annotation.policy_version != manifest.annotation_policy_version:
+                    issues.append(
+                        CorpusValidationIssue(
+                            "error",
+                            "annotation_policy_mismatch",
+                            "Sample annotation policy does not match the corpus policy.",
+                            sample.sample_id,
+                        )
+                    )
+                if sample.annotation.state is AnnotationState.DRAFT:
+                    issues.append(
+                        CorpusValidationIssue(
+                            "warning",
+                            "draft_annotation",
+                            "Draft annotation cannot qualify a release.",
+                            sample.sample_id,
+                        )
+                    )
 
         audio_path = (root / sample.audio_path).resolve()
         reference_path = (root / sample.reference_path).resolve()
-        if root not in audio_path.parents or root not in reference_path.parents:
+        if not _inside(root, audio_path) or not _inside(root, reference_path):
             issues.append(
-                CorpusValidationIssue("error", "path_escape", "Audio/reference path escapes corpus directory.", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "path_escape",
+                    "Audio/reference path escapes corpus directory.",
+                    sample.sample_id,
+                )
             )
             continue
         if not audio_path.is_file():
             issues.append(
-                CorpusValidationIssue("error", "missing_audio", f"Audio file does not exist: {sample.audio_path}", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "missing_audio",
+                    f"Audio file does not exist: {sample.audio_path}",
+                    sample.sample_id,
+                )
             )
         else:
             actual_sha = sha256_file(audio_path)
@@ -176,38 +386,118 @@ def validate_corpus_manifest(manifest: CorpusManifest, manifest_path: Path | str
                     )
         if not reference_path.is_file():
             issues.append(
-                CorpusValidationIssue("error", "missing_reference", f"Reference does not exist: {sample.reference_path}", sample.sample_id)
+                CorpusValidationIssue(
+                    "error",
+                    "missing_reference",
+                    f"Reference does not exist: {sample.reference_path}",
+                    sample.sample_id,
+                )
             )
         else:
-            try:
-                reference = load_benchmark_reference(reference_path)
-                issues.extend(_validate_intervals(reference, sample.duration_seconds, sample.sample_id))
-                if not reference.text and not reference.silence_regions:
+            if sample.reference_sha256 is not None:
+                actual_reference_sha = sha256_file(reference_path)
+                if actual_reference_sha != sample.reference_sha256:
                     issues.append(
                         CorpusValidationIssue(
                             "error",
-                            "empty_reference",
-                            "Reference must contain text or explicitly labelled silence regions.",
+                            "reference_hash_mismatch",
+                            f"Expected {sample.reference_sha256}, got {actual_reference_sha}.",
                             sample.sample_id,
                         )
                     )
+            try:
+                reference = load_benchmark_reference(
+                    reference_path,
+                    expected_schema_version=(
+                        sample.reference_schema_version
+                        if manifest.schema_version == CORPUS_SCHEMA_VERSION
+                        else None
+                    ),
+                )
+                issues.extend(_validate_intervals(reference, sample.duration_seconds, sample.sample_id))
+                if reference.provenance is not None:
+                    if reference.provenance.annotation_policy_version != manifest.annotation_policy_version:
+                        issues.append(
+                            CorpusValidationIssue(
+                                "error",
+                                "reference_annotation_policy_mismatch",
+                                "Reference provenance annotation policy does not match corpus.",
+                                sample.sample_id,
+                            )
+                        )
+                    if (
+                        reference.provenance.normalization_policy_version
+                        != manifest.normalization_policy_version
+                    ):
+                        issues.append(
+                            CorpusValidationIssue(
+                                "error",
+                                "reference_normalization_policy_mismatch",
+                                "Reference provenance normalization policy does not match corpus.",
+                                sample.sample_id,
+                            )
+                        )
             except Exception as exc:
                 issues.append(
-                    CorpusValidationIssue("error", "invalid_reference", str(exc), sample.sample_id)
+                    CorpusValidationIssue(
+                        "error",
+                        "invalid_reference",
+                        str(exc),
+                        sample.sample_id,
+                    )
                 )
 
-        sha_splits.setdefault(sample.audio_sha256, set()).add(sample.split)
+        audio_splits.setdefault(sample.audio_sha256, set()).add(sample.split)
+        if sample.source_group_id:
+            source_splits.setdefault(sample.source_group_id, set()).add(sample.split)
+        for speaker_group in sample.speaker_group_ids:
+            speaker_splits.setdefault(speaker_group, set()).add(sample.split)
+        if bool(sample.metadata.get("scaffolded")):
+            issues.append(
+                CorpusValidationIssue(
+                    "warning",
+                    "scaffolded_sample",
+                    "Scaffolded sample cannot qualify a release.",
+                    sample.sample_id,
+                )
+            )
 
-    for digest, splits in sha_splits.items():
-        if CorpusSplit.CALIBRATION in splits and (
-            CorpusSplit.VALIDATION in splits or CorpusSplit.TEST in splits
-        ):
+    for digest, splits in audio_splits.items():
+        if len(splits) > 1:
             issues.append(
                 CorpusValidationIssue(
                     "error",
                     "split_leakage",
-                    f"Audio hash {digest[:12]} appears in calibration and validation/test splits.",
+                    f"Audio hash {digest[:12]} appears in multiple splits: "
+                    f"{sorted(item.value for item in splits)}.",
+                )
+            )
+    for group, splits in source_splits.items():
+        if len(splits) > 1:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "source_group_split_leakage",
+                    f"Source group {group!r} appears in multiple splits: "
+                    f"{sorted(item.value for item in splits)}.",
+                )
+            )
+    for group, splits in speaker_splits.items():
+        if len(splits) > 1:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "speaker_group_split_leakage",
+                    f"Speaker group {group!r} appears in multiple splits: "
+                    f"{sorted(item.value for item in splits)}.",
                 )
             )
 
-    return CorpusValidationReport(tuple(issues), len(manifest.samples))
+    return CorpusValidationReport(tuple(issues), len(manifest.samples), manifest.schema_version)
+
+
+__all__ = [
+    "CorpusValidationIssue",
+    "CorpusValidationReport",
+    "validate_corpus_manifest",
+]

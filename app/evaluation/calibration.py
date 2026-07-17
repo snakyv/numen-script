@@ -69,9 +69,7 @@ class CalibrationResult:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        payload["rejected_trials"] = {
-            key: list(value) for key, value in self.rejected_trials.items()
-        }
+        payload["rejected_trials"] = {key: list(value) for key, value in self.rejected_trials.items()}
         return payload
 
 
@@ -98,6 +96,12 @@ def calibrate_trials(
         cer = _metric(trial, "cer")
         if wer is None or cer is None or rtf is None:
             reasons.append("WER, CER, and RTF are required.")
+        if harmful is None:
+            reasons.append("harmful_repair_rate is required for fail-closed calibration.")
+        if false_silence is None:
+            reasons.append("false_silence_rate is required for fail-closed calibration.")
+        if short_recall is None:
+            reasons.append("short_utterance_recall is required for fail-closed calibration.")
         if harmful is not None and harmful > constraints.max_harmful_repair_rate:
             reasons.append("harmful_repair_rate exceeds constraint.")
         if rtf is not None and rtf > constraints.max_rtf:
@@ -110,11 +114,7 @@ def calibrate_trials(
             rejected[trial.trial_id] = tuple(reasons)
             continue
         assert wer is not None and cer is not None and rtf is not None
-        objective = (
-            constraints.wer_weight * wer
-            + constraints.cer_weight * cer
-            + constraints.rtf_weight * rtf
-        )
+        objective = constraints.wer_weight * wer + constraints.cer_weight * cer + constraints.rtf_weight * rtf
         eligible.append((objective, trial))
 
     if not eligible:

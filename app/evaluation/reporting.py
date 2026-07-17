@@ -20,7 +20,11 @@ def render_run_markdown(run: dict[str, Any]) -> str:
         f"# Quality run: {run.get('run_id', 'unknown')}",
         "",
         f"Corpus: `{run.get('corpus_id')}` / `{run.get('corpus_version')}`",
+        f"Corpus identity: `{run.get('corpus_identity', 'unknown')}`",
+        f"Evaluation policy: `{run.get('evaluation_policy_identity', 'legacy')}`",
+        f"Source identity: `{run.get('source_identity', 'legacy')}`",
         f"Environment: `{run.get('environment', {}).get('environment_fingerprint', 'unknown')}`",
+        f"Release eligible: `{bool(run.get('qualification', {}).get('release_eligible', False))}`",
         "",
         "## Aggregate",
         "",
@@ -44,6 +48,35 @@ def render_run_markdown(run: dict[str, Any]) -> str:
         "hallucinated_words_per_silence_minute",
     ):
         lines.append(f"| {key} | {_format(aggregate.get(key))} |")
+    lines.extend(
+        [
+            "",
+            "## Metric availability",
+            "",
+            "| Metric | Policy | Status | Value | Numerator | Denominator | Coverage | Reason |",
+            "|---|---|---|---:|---:|---:|---:|---|",
+        ]
+    )
+    for name, envelope in sorted(run.get("metric_availability", {}).items()):
+        lines.append(
+            "| {name} | {policy} | {status} | {value} | {numerator} | {denominator} | "
+            "{coverage}s | {reason} |".format(
+                name=name,
+                policy=envelope.get("policy_decision", "informational"),
+                status=envelope.get("status", "unknown"),
+                value=_format(envelope.get("value")),
+                numerator=_format(envelope.get("numerator")),
+                denominator=_format(envelope.get("denominator")),
+                coverage=_format(envelope.get("coverage_seconds"), 2),
+                reason=str(envelope.get("reason") or "").replace("|", "\\|"),
+            )
+        )
+    qualification_issues = run.get("qualification", {}).get("issues", [])
+    lines.extend(["", "## Qualification", ""])
+    if qualification_issues:
+        lines.extend(f"- {item}" for item in qualification_issues)
+    else:
+        lines.append("All qualification requirements passed.")
     lines.extend(["", "## Samples", "", "| Sample | Status | WER | CER | RTF |", "|---|---|---:|---:|---:|"])
     for sample in run.get("samples", []):
         metrics = sample.get("metrics", {})
@@ -73,7 +106,9 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
     ]
     for key, value in comparison.get("aggregate_deltas", {}).items():
         lines.append(f"| {key} | {_format(value)} |")
-    lines.extend(["", "## Per sample", "", "| Sample | Verdict | ΔWER | ΔCER | ΔRTF |", "|---|---|---:|---:|---:|"])
+    lines.extend(
+        ["", "## Per sample", "", "| Sample | Verdict | ΔWER | ΔCER | ΔRTF |", "|---|---|---:|---:|---:|"]
+    )
     for sample in comparison.get("samples", []):
         lines.append(
             f"| {sample.get('sample_id')} | {sample.get('verdict')} | "

@@ -8,7 +8,7 @@
 
 - локальная транскрибация аудио и видео через `faster-whisper`;
 - автоматический выбор CPU/CUDA через CTranslate2;
-- профили `draft`, `balanced`, `balanced_batch`, `long_cpu`, `max_quality`;
+- профили `draft`, `balanced`, `balanced_batch`, `long_cpu`, `realtime_quality`, `max_quality`;
 - обработка длинных файлов чанками;
 - resume через manifest/checkpoints;
 - VAD-настройки;
@@ -81,7 +81,7 @@ python main.py batch input_folder --profile balanced --recursive
 Словарь терминов и исправления:
 
 ```bash
-python main.py transcribe lecture.mp4 --vocabulary vocabulary/project_terms.txt --correction-dict corrections/ru.json
+python main.py transcribe lecture.mp4 --vocabulary-files vocabulary/project_terms.txt --correction-dict corrections/ru.json
 ```
 
 Privacy mode:
@@ -102,11 +102,66 @@ Server:
 python main.py server --host 127.0.0.1 --port 8000
 ```
 
-Benchmark:
+Benchmark одного файла:
 
 ```bash
-python main.py benchmark benchmarks/samples --references benchmarks/references
+python main.py benchmark sample.wav --reference reference.txt
 ```
+
+## Quality Lab и публичный smoke benchmark
+
+Подготовленный `test-clean.tar.gz` импортируется безопасной PowerShell-командой:
+
+```powershell
+.\scripts\prepare_benchmark_data.ps1 `
+  -TestCleanArchive "C:\Users\v0303\Downloads\test-clean.tar.gz" `
+  -ClipsPerSplit 12 `
+  -Offline
+```
+
+Импорт создаёт локальный draft-корпус из 36 файлов: по 12 записей в
+`calibration`, `validation` и `test`. Draft и scaffolded предупреждения ожидаемы:
+автоматический импорт никогда не подменяет независимую human review.
+
+Посмотреть доступные qualification policies:
+
+```powershell
+python main.py evaluate policies
+```
+
+Рекомендуемый первый запуск выполняется одной командой:
+
+```powershell
+.\scripts\run_public_benchmark_smoke.ps1
+```
+
+CPU-only вариант:
+
+```powershell
+.\scripts\run_public_benchmark_smoke.ps1 `
+  -Device cpu `
+  -ComputeType int8
+```
+
+Эквивалентный ручной запуск:
+
+```powershell
+python main.py evaluate run `
+  benchmarks/corpus.public-smoke.local.json `
+  --run-id public-seed-validation-01 `
+  --output-root benchmarks/runs `
+  --policy core_text `
+  --profile draft `
+  --split validation `
+  --fail-fast
+```
+
+`core_text` измеряет WER, CER и RTF, но не может дать release verdict. Политика
+`full_release` предназначена только для frozen-корпуса с независимо проверенными
+аннотациями и полным coverage. Не используйте `--release` для публичного smoke seed.
+
+Подробности находятся в `benchmarks/README.md`, `benchmarks/DATASET_CARD.md` и
+`benchmarks/ANNOTATION_GUIDE.md`.
 
 ## Результаты
 

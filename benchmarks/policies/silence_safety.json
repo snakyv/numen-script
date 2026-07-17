@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-silence-safety",
+  "policy_version": "1.0.0",
+  "profile": "silence_safety",
+  "release": false,
+  "description": "Component policy for hallucination measurement in reviewed silence regions.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {
+    "hallucinated_words_per_silence_minute": {
+      "required": true,
+      "minimum_denominator": 0.0166666667,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "Hallucinated words per annotated minute of silence."
+    }
+  },
+  "corpus_requirements": {},
+  "metadata": {
+    "purpose": "component-validation"
+  }
+}

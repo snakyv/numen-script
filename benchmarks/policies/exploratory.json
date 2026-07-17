@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-exploratory",
+  "policy_version": "1.0.0",
+  "profile": "exploratory",
+  "release": false,
+  "description": "Development-only evaluation with no required metric coverage and no release verdict.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {},
+  "corpus_requirements": {},
+  "metadata": {
+    "purpose": "development"
+  }
+}
