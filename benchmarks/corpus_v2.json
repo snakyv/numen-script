@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "corpus_id": "numen-product-challenge",
+  "corpus_version": "1.0.0-draft",
+  "created_at_utc": "2026-07-20T00:00:00Z",
+  "description": "PCQ-v1 authoring scaffold. This manifest is deliberately empty and unfrozen until licensed, consented, independently reviewed recordings are supplied.",
+  "metadata": {
+    "scaffolded": true,
+    "release_evidence": false,
+    "warning": "Do not mark this corpus frozen or use it for release claims until the dataset card and annotation guide requirements are satisfied."
+  },
+  "annotation_policy_version": "numen-annotation-v1",
+  "normalization_policy_version": "numen-text-v1",
+  "state": "draft",
+  "tier1_languages": [
+    "en",
+    "es",
+    "pl",
+    "ru",
+    "uk"
+  ],
+  "corpus_revision": "draft-unfrozen",
+  "frozen_at_utc": null,
+  "annotation_guide_path": "ANNOTATION_GUIDE.md",
+  "annotation_guide_digest": "421bb47d2c3ed747761fba9ea104dc4261a53bfebabf9550574847e7c95f3673",
+  "normalization_policy_path": "NORMALIZATION_V1.json",
+  "normalization_policy_digest": "d7a0ce3f52e401a129d5cbbd8c2bc274d83677fc66304544f1170adfb406d600",
+  "data_governance_path": "DATA_GOVERNANCE_TEMPLATE.json",
+  "data_governance_digest": "1ce7aac7712078fad042e103e9c41851a9c1cf86acadb1be930ace5f24b766bf",
+  "samples": []
+}

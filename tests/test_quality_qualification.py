@@ -4,10 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from app.evaluation.artifacts import EvaluationArtifactStore, verify_quality_run_integrity
+from app.evaluation.artifacts import verify_quality_run_integrity
 from app.evaluation.baseline import create_baseline, verify_baseline
 from app.evaluation.evidence import build_evidence_bundle, verify_evidence_bundle
-from app.evaluation.identity import sha256_file
 from app.evaluation.qualification import (
     MetricAvailabilityStatus,
     MetricRequirement,
@@ -18,6 +17,7 @@ from app.evaluation.regression import RegressionRules, evaluate_regression_gate
 from app.evaluation.results import SampleEvaluationResult
 from app.evaluation.silence_metrics import calculate_silence_metrics
 from app.storage.manifest import read_json, write_json
+from tests.pcq_fixtures import write_qualified_run
 
 
 def _sample() -> SampleEvaluationResult:
@@ -156,83 +156,7 @@ def test_stage9_baseline_rejects_dirty_source_before_copy(tmp_path: Path) -> Non
 
 
 def _qualified_run(root: Path) -> None:
-    store = EvaluationArtifactStore(root)
-    measured = {
-        "status": "measured",
-        "value": 0.0,
-        "numerator": 0,
-        "denominator": 1,
-        "sample_count": 1,
-        "coverage_seconds": 1.0,
-        "reason": None,
-        "policy_decision": "required",
-    }
-    environment = {
-        "source_clean": True,
-        "git_dirty": False,
-        "model_identity_complete": True,
-        "source_identity": "b" * 64,
-        "dependency_identity": "d" * 64,
-        "model_identity": "e" * 64,
-    }
-    aggregate = {
-        "sample_count": 1,
-        "failed_sample_count": 0,
-        "metric_availability": {"wer": measured},
-    }
-    qualification = {"release_eligible": True, "issues": []}
-    configuration = {"configuration_identity": "f" * 64}
-    store.write_json("payload.json", {"ok": True})
-    store.write_json("environment.json", environment)
-    store.write_json("aggregate.json", aggregate)
-    store.write_json("buckets.json", {})
-    store.write_json("qualification.json", qualification)
-    store.write_json("per_sample.json", {"samples": []})
-    store.write_json(
-        "run_state.json",
-        {
-            "run_id": "qualified",
-            "corpus_identity": "c" * 64,
-            "evaluation_policy_identity": "a" * 64,
-            "source_identity": "b" * 64,
-            "configuration_identity": "f" * 64,
-        },
-    )
-    store.write_integrity_manifest(
-        [
-            store.record(path, kind="run")
-            for path in (
-                "payload.json",
-                "environment.json",
-                "aggregate.json",
-                "buckets.json",
-                "qualification.json",
-                "per_sample.json",
-                "run_state.json",
-            )
-        ]
-    )
-    write_json(
-        root / "run.json",
-        {
-            "schema_version": 2,
-            "run_id": "qualified",
-            "created_at_utc": "2026-07-17T00:00:00+00:00",
-            "corpus_identity": "c" * 64,
-            "evaluation_policy_identity": "a" * 64,
-            "source_identity": "b" * 64,
-            "dependency_identity": "d" * 64,
-            "model_identity": "e" * 64,
-            "artifact_manifest_sha256": sha256_file(root / "artifact_manifest.json"),
-            "aggregate": aggregate,
-            "environment": environment,
-            "configuration": configuration,
-            "qualification": qualification,
-            "metric_availability": {"wer": measured},
-            "buckets": {},
-            "samples": [],
-        },
-    )
+    write_qualified_run(root)
 
 
 def test_qualified_baseline_and_evidence_bundle_are_verifiable(tmp_path: Path) -> None:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from statistics import fmean, pstdev
+from statistics import fmean, median, pstdev
 from typing import Any
 
 from app.evaluation.identity import semantic_identity
@@ -26,6 +26,75 @@ def _metric(run: dict[str, Any], name: str) -> float | None:
     return float(value) if isinstance(value, int | float) else None
 
 
+def _quantile(values: list[float], probability: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = min(1.0, max(0.0, probability)) * (len(ordered) - 1)
+    lower = int(position)
+    upper = min(len(ordered) - 1, lower + 1)
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def _performance_mode(run: dict[str, Any]) -> str:
+    value = run.get("performance_mode")
+    if isinstance(value, str) and value:
+        return value
+    run_context = run.get("configuration", {}).get("evaluation_run", {})
+    if isinstance(run_context, dict) and isinstance(run_context.get("performance_mode"), str):
+        return str(run_context["performance_mode"])
+    return "unspecified"
+
+
+def _configuration_identity(run: dict[str, Any]) -> str:
+    configuration = run.get("configuration", {})
+    if isinstance(configuration, dict):
+        recorded = configuration.get("configuration_identity")
+        if isinstance(recorded, str) and recorded:
+            return recorded
+        stable = {
+            key: value
+            for key, value in configuration.items()
+            if key not in {"evaluation_run", "split", "qualification_profile"}
+        }
+        return semantic_identity(stable)
+    return semantic_identity(configuration)
+
+
+def _metric_summary(values: list[float], *, expected_count: int) -> dict[str, Any]:
+    if not values:
+        return {
+            "status": "unavailable",
+            "count": 0,
+            "expected_count": expected_count,
+            "missing_count": expected_count,
+            "reason": "Metric was unavailable in every repeated run.",
+        }
+    mean = fmean(values)
+    deviation = pstdev(values) if len(values) > 1 else 0.0
+    center = median(values)
+    absolute_deviations = [abs(item - center) for item in values]
+    return {
+        "status": "measured" if len(values) == expected_count else "incomplete",
+        "count": len(values),
+        "expected_count": expected_count,
+        "missing_count": max(0, expected_count - len(values)),
+        "mean": mean,
+        "median": center,
+        "mad": median(absolute_deviations),
+        "stddev": deviation,
+        "between_run_variance": deviation**2,
+        "minimum": min(values),
+        "p05": _quantile(values, 0.05),
+        "p50": _quantile(values, 0.50),
+        "p95": _quantile(values, 0.95),
+        "maximum": max(values),
+        "observed_range": max(values) - min(values),
+        "three_sigma_observation": 3.0 * deviation,
+    }
+
+
 def analyze_run_stability(
     run_paths: list[Path | str],
     *,
@@ -39,7 +108,7 @@ def analyze_run_stability(
     identities = {str(run.get("corpus_identity")) for run in runs}
     if len(identities) != 1:
         raise ValueError("Repeated runs use different corpus identities.")
-    configurations = {semantic_identity(run.get("configuration", {})) for run in runs}
+    configurations = {_configuration_identity(run) for run in runs}
     if len(configurations) != 1:
         raise ValueError("Repeated runs use different quality-lab configurations.")
     stage9 = any(int(run.get("schema_version", 1) or 1) >= 2 for run in runs)
@@ -54,6 +123,10 @@ def analyze_run_stability(
             values = {run.get(key) for run in runs}
             if None in values or "" in values or len(values) != 1:
                 raise ValueError(f"Repeated runs have incompatible {key} values.")
+        hardware_labels = {run.get("hardware_label") for run in runs}
+        hardware_labels.discard(None)
+        if len(hardware_labels) > 1:
+            raise ValueError("Repeated runs use different hardware labels.")
 
     required_count = expected_run_count or len(runs)
     metrics: dict[str, Any] = {}
@@ -71,26 +144,29 @@ def analyze_run_stability(
             }
             diagnostics.append(f"{metric} is unavailable in every run.")
             continue
-        mean = fmean(values)
-        deviation = pstdev(values) if len(values) > 1 else 0.0
-        status = "measured" if len(values) == required_count else "incomplete"
-        metrics[metric] = {
-            "status": status,
-            "count": len(values),
-            "expected_count": required_count,
-            "missing_count": missing + max(0, required_count - len(runs)),
-            "mean": mean,
-            "stddev": deviation,
-            "minimum": min(values),
-            "maximum": max(values),
-            "observed_range": max(values) - min(values),
-            "three_sigma_observation": 3.0 * deviation,
-        }
+        metrics[metric] = _metric_summary(values, expected_count=required_count)
+        metrics[metric]["missing_count"] = missing + max(0, required_count - len(runs))
+        status = str(metrics[metric]["status"])
         if status != "measured":
             diagnostics.append(f"{metric} has {len(values)} measured runs; {required_count} required.")
+    partitions: dict[str, Any] = {}
+    modes = sorted({_performance_mode(run) for run in runs})
+    for mode in modes:
+        partition_runs = [run for run in runs if _performance_mode(run) == mode]
+        partitions[mode] = {
+            "run_ids": [run.get("run_id") for run in partition_runs],
+            "run_count": len(partition_runs),
+            "metrics": {
+                metric: _metric_summary(
+                    [value for run in partition_runs if (value := _metric(run, metric)) is not None],
+                    expected_count=len(partition_runs),
+                )
+                for metric in _STABILITY_METRICS
+            },
+        }
     complete = len(runs) == required_count and not diagnostics
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "corpus_identity": next(iter(identities)),
         "evaluation_policy_identity": runs[0].get("evaluation_policy_identity"),
         "source_identity": runs[0].get("source_identity"),
@@ -100,6 +176,9 @@ def analyze_run_stability(
         "complete": complete,
         "diagnostics": diagnostics,
         "metrics": metrics,
+        "partitions": partitions,
+        "seeds": [run.get("random_seed") for run in runs],
+        "hardware_label": runs[0].get("hardware_label"),
         "note": (
             "three_sigma_observation is descriptive only. Review repeated-run variance "
             "before choosing explicit regression thresholds."

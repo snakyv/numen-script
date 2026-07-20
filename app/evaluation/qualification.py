@@ -29,13 +29,20 @@ SUPPORTED_METRIC_NAMES = frozenset(
         "alignment_word_timestamp_mae_seconds",
         "boundary_wer",
         "cer",
+        "cpwer",
         "der",
         "hallucinated_words_per_silence_minute",
         "harmful_repair_rate",
         "jer",
         "repair_acceptance_precision",
         "rtf",
+        "speech_deletion_rate",
         "short_utterance_recall",
+        "subtitle_timing_violation_rate",
+        "tcpwer",
+        "timing_invariant_violation_rate",
+        "vad_precision",
+        "vad_recall",
         "wer",
     }
 )
@@ -57,6 +64,7 @@ _FLOAT_CORPUS_REQUIREMENTS = frozenset(
         "minimum_audio_seconds_per_tier1_language",
         "minimum_multi_speaker_seconds",
         "minimum_silence_seconds",
+        "minimum_double_annotated_fraction",
     }
 )
 _BOOLEAN_CORPUS_REQUIREMENTS = frozenset(
@@ -64,6 +72,13 @@ _BOOLEAN_CORPUS_REQUIREMENTS = frozenset(
         "require_reviewed_text",
         "require_segment_timings",
         "require_speaker_groups",
+        "require_content_addressed_supporting_files",
+        "require_consent_records",
+        "require_frozen_test_annotations",
+        "require_license_records",
+        "require_reference_component_reviews",
+        "require_sample_byte_sizes",
+        "require_test_adjudication",
     }
 )
 SUPPORTED_CORPUS_REQUIREMENTS = frozenset(
@@ -72,6 +87,8 @@ SUPPORTED_CORPUS_REQUIREMENTS = frozenset(
         *_FLOAT_CORPUS_REQUIREMENTS,
         *_BOOLEAN_CORPUS_REQUIREMENTS,
         "minimum_challenge_regions",
+        "required_reviewed_components",
+        "required_strata",
         "required_splits",
     }
 )
@@ -94,9 +111,7 @@ def _required_text(payload: Mapping[str, Any], field_name: str) -> str:
 
 def _description_text(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
-        raise QualificationPolicyError(
-            f"Qualification policy field {field_name!r} must be a string."
-        )
+        raise QualificationPolicyError(f"Qualification policy field {field_name!r} must be a string.")
     return value.strip()
 
 
@@ -110,9 +125,7 @@ def _strict_boolean(value: Any, field_name: str, *, default: bool) -> bool:
     if value is None:
         return default
     if type(value) is not bool:
-        raise QualificationPolicyError(
-            f"Qualification policy field {field_name!r} must be true or false."
-        )
+        raise QualificationPolicyError(f"Qualification policy field {field_name!r} must be true or false.")
     return value
 
 
@@ -180,9 +193,7 @@ def _validate_corpus_requirements(payload: Any) -> dict[str, Any]:
         challenges: dict[str, int] = {}
         for raw_name, raw_value in sorted(raw_challenges.items(), key=lambda item: str(item[0])):
             if not isinstance(raw_name, str) or not raw_name.strip():
-                raise QualificationPolicyError(
-                    "minimum_challenge_regions keys must be non-empty strings."
-                )
+                raise QualificationPolicyError("minimum_challenge_regions keys must be non-empty strings.")
             name = raw_name.strip()
             challenges[name] = _non_negative_integer(
                 raw_value,
@@ -190,6 +201,66 @@ def _validate_corpus_requirements(payload: Any) -> dict[str, Any]:
                 default=0,
             )
         validated["minimum_challenge_regions"] = challenges
+    if "required_reviewed_components" in payload:
+        raw_components = payload["required_reviewed_components"]
+        if not isinstance(raw_components, list | tuple) or isinstance(raw_components, str):
+            raise QualificationPolicyError("required_reviewed_components must be an array.")
+        allowed_components = {
+            "text",
+            "segments",
+            "words",
+            "speakers",
+            "silence",
+            "boundaries",
+            "challenges",
+        }
+        components: list[str] = []
+        for value in raw_components:
+            if not isinstance(value, str) or value not in allowed_components:
+                raise QualificationPolicyError(
+                    "required_reviewed_components contains an unsupported component."
+                )
+            if value not in components:
+                components.append(value)
+        validated["required_reviewed_components"] = components
+    if "required_strata" in payload:
+        raw_strata = payload["required_strata"]
+        if not isinstance(raw_strata, Mapping):
+            raise QualificationPolicyError("required_strata must be an object.")
+        strata: dict[str, dict[str, float | int]] = {}
+        for raw_name, raw_requirement in sorted(raw_strata.items(), key=lambda item: str(item[0])):
+            if not isinstance(raw_name, str) or ":" not in raw_name:
+                raise QualificationPolicyError("required_strata keys must use '<dimension>:<value>' syntax.")
+            if not isinstance(raw_requirement, Mapping):
+                raise QualificationPolicyError(f"required_strata.{raw_name} must be an object.")
+            unknown = sorted(
+                set(raw_requirement)
+                - {
+                    "minimum_recordings",
+                    "minimum_audio_seconds",
+                    "minimum_speaker_groups",
+                }
+            )
+            if unknown:
+                raise QualificationPolicyError(f"Unknown required_strata.{raw_name} fields: {unknown}")
+            strata[raw_name] = {
+                "minimum_recordings": _non_negative_integer(
+                    raw_requirement.get("minimum_recordings"),
+                    f"required_strata.{raw_name}.minimum_recordings",
+                    default=0,
+                ),
+                "minimum_audio_seconds": _non_negative_float(
+                    raw_requirement.get("minimum_audio_seconds"),
+                    f"required_strata.{raw_name}.minimum_audio_seconds",
+                    default=0.0,
+                ),
+                "minimum_speaker_groups": _non_negative_integer(
+                    raw_requirement.get("minimum_speaker_groups"),
+                    f"required_strata.{raw_name}.minimum_speaker_groups",
+                    default=0,
+                ),
+            }
+        validated["required_strata"] = strata
     return validated
 
 
@@ -265,6 +336,8 @@ class QualificationPolicy:
     required_metrics: dict[str, MetricRequirement]
     corpus_requirements: dict[str, Any]
     normalization_policy_version: str = ""
+    normalization_policy_digest: str = ""
+    annotation_guide_digest: str = ""
     schema_version: int = 1
     description: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -282,6 +355,8 @@ class QualificationPolicy:
             "required_metrics",
             "corpus_requirements",
             "normalization_policy_version",
+            "normalization_policy_digest",
+            "annotation_guide_digest",
             "description",
             "metadata",
         }
@@ -318,10 +393,16 @@ class QualificationPolicy:
             payload.get("normalization_policy_version"),
             "normalization_policy_version",
         )
+        normalization_policy_digest = _optional_text(
+            payload.get("normalization_policy_digest"),
+            "normalization_policy_digest",
+        )
+        annotation_guide_digest = _optional_text(
+            payload.get("annotation_guide_digest"),
+            "annotation_guide_digest",
+        )
         if release and not normalization_policy_version:
-            raise QualificationPolicyError(
-                "Release policies must declare normalization_policy_version."
-            )
+            raise QualificationPolicyError("Release policies must declare normalization_policy_version.")
         if release and not any(item.required for item in required_metrics.values()):
             raise QualificationPolicyError("Release policies must require at least one metric.")
 
@@ -336,6 +417,8 @@ class QualificationPolicy:
             required_metrics=required_metrics,
             corpus_requirements=_validate_corpus_requirements(payload.get("corpus_requirements", {})),
             normalization_policy_version=normalization_policy_version,
+            normalization_policy_digest=normalization_policy_digest,
+            annotation_guide_digest=annotation_guide_digest,
             schema_version=schema_version,
             description=_optional_text(payload.get("description"), "description"),
             metadata=dict(metadata),
@@ -363,6 +446,8 @@ class QualificationPolicy:
             "release": self.release,
             "description": self.description,
             "normalization_policy_version": self.normalization_policy_version,
+            "normalization_policy_digest": self.normalization_policy_digest,
+            "annotation_guide_digest": self.annotation_guide_digest,
             "required_metrics": {
                 name: requirement.to_dict() for name, requirement in sorted(self.required_metrics.items())
             },
@@ -423,6 +508,18 @@ class CorpusQualificationReport:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class StratumCoverage:
+    name: str
+    recordings: int
+    samples: int
+    audio_seconds: float
+    speaker_groups: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 def builtin_qualification_policy_paths() -> tuple[Path, ...]:
     if not BUILTIN_POLICY_DIRECTORY.is_dir():
         return ()
@@ -480,9 +577,7 @@ def load_qualification_policy(path: Path | str) -> QualificationPolicy:
     try:
         raw = resolved.read_text(encoding="utf-8-sig")
     except OSError as exc:
-        raise QualificationPolicyError(
-            f"Could not read qualification policy {resolved}: {exc}"
-        ) from exc
+        raise QualificationPolicyError(f"Could not read qualification policy {resolved}: {exc}") from exc
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -673,6 +768,66 @@ def build_metric_availability(
         for item in diarization_samples
         if (value := _number(sample_metrics(item), "diarization", "jer")) is not None
     ]
+    meeting_samples = [
+        item
+        for item in completed
+        if sample_metrics(item).get("meeting", {}).get("status") == "measured"
+        and (_number(sample_metrics(item), "meeting", "reference_words") or 0) > 0
+    ]
+    meeting_words = sum(
+        int(_number(sample_metrics(item), "meeting", "reference_words") or 0) for item in meeting_samples
+    )
+    cp_errors = sum(
+        int(_number(sample_metrics(item), "meeting", "cp_errors") or 0) for item in meeting_samples
+    )
+    tcp_errors = sum(
+        int(_number(sample_metrics(item), "meeting", "tcp_errors") or 0) for item in meeting_samples
+    )
+    vad_samples = [
+        item
+        for item in completed
+        if sample_metrics(item).get("challenge", {}).get("vad", {}).get("status") == "measured"
+        and (_number(sample_metrics(item), "challenge", "vad", "reference_seconds") or 0.0) > 0.0
+    ]
+    vad_reference_seconds = sum(
+        float(_number(sample_metrics(item), "challenge", "vad", "reference_seconds") or 0.0)
+        for item in vad_samples
+    )
+    vad_hypothesis_seconds = sum(
+        float(_number(sample_metrics(item), "challenge", "vad", "hypothesis_seconds") or 0.0)
+        for item in vad_samples
+    )
+    vad_true_positive_seconds = sum(
+        float(_number(sample_metrics(item), "challenge", "vad", "true_positive_seconds") or 0.0)
+        for item in vad_samples
+    )
+    vad_missed_seconds = sum(
+        float(_number(sample_metrics(item), "challenge", "vad", "missed_seconds") or 0.0)
+        for item in vad_samples
+    )
+    timing_samples = [
+        item for item in completed if (_number(sample_metrics(item), "alignment", "reference_words") or 0) > 0
+    ]
+    timing_denominator = sum(
+        int(_number(sample_metrics(item), "alignment", "reference_words") or 0) for item in timing_samples
+    )
+    timing_violations = sum(
+        int(_number(sample_metrics(item), "alignment", "timing_invariant_violation_count") or 0)
+        for item in timing_samples
+    )
+    subtitle_samples = [
+        item
+        for item in completed
+        if (_number(sample_metrics(item), "challenge", "subtitles", "cue_count") or 0) > 0
+    ]
+    subtitle_cues = sum(
+        int(_number(sample_metrics(item), "challenge", "subtitles", "cue_count") or 0)
+        for item in subtitle_samples
+    )
+    subtitle_timing_violations = sum(
+        int(_number(sample_metrics(item), "challenge", "subtitles", "timing_violation_count") or 0)
+        for item in subtitle_samples
+    )
     repair_samples: list[Any] = []
     repair_harmful = 0
     repair_measurable = 0
@@ -776,6 +931,62 @@ def build_metric_availability(
             diarization_seconds,
             True,
         ),
+        "cpwer": (
+            cp_errors / meeting_words if meeting_words else None,
+            cp_errors,
+            meeting_words,
+            meeting_samples,
+            sum(duration(item) for item in meeting_samples),
+            True,
+        ),
+        "tcpwer": (
+            tcp_errors / meeting_words if meeting_words else None,
+            tcp_errors,
+            meeting_words,
+            meeting_samples,
+            sum(duration(item) for item in meeting_samples),
+            True,
+        ),
+        "vad_precision": (
+            vad_true_positive_seconds / vad_hypothesis_seconds if vad_hypothesis_seconds > 0.0 else None,
+            vad_true_positive_seconds,
+            vad_hypothesis_seconds,
+            vad_samples,
+            vad_reference_seconds,
+            True,
+        ),
+        "vad_recall": (
+            vad_true_positive_seconds / vad_reference_seconds if vad_reference_seconds > 0.0 else None,
+            vad_true_positive_seconds,
+            vad_reference_seconds,
+            vad_samples,
+            vad_reference_seconds,
+            True,
+        ),
+        "speech_deletion_rate": (
+            vad_missed_seconds / vad_reference_seconds if vad_reference_seconds > 0.0 else None,
+            vad_missed_seconds,
+            vad_reference_seconds,
+            vad_samples,
+            vad_reference_seconds,
+            True,
+        ),
+        "timing_invariant_violation_rate": (
+            timing_violations / timing_denominator if timing_denominator else None,
+            timing_violations,
+            timing_denominator,
+            timing_samples,
+            sum(duration(item) for item in timing_samples),
+            True,
+        ),
+        "subtitle_timing_violation_rate": (
+            subtitle_timing_violations / subtitle_cues if subtitle_cues else None,
+            subtitle_timing_violations,
+            subtitle_cues,
+            subtitle_samples,
+            sum(duration(item) for item in subtitle_samples),
+            True,
+        ),
         "harmful_repair_rate": (
             repair_harmful / repair_measurable if repair_measurable else None,
             repair_harmful,
@@ -843,12 +1054,8 @@ def metric_qualification_issues(
 
 def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, Any]:
     root = Path(manifest_path).expanduser().resolve().parent
-    by_language: dict[str, dict[str, float | int]] = defaultdict(
-        lambda: {"samples": 0, "audio_seconds": 0.0}
-    )
-    by_split: dict[str, dict[str, float | int]] = defaultdict(
-        lambda: {"samples": 0, "audio_seconds": 0.0}
-    )
+    by_language: dict[str, dict[str, float | int]] = defaultdict(lambda: {"samples": 0, "audio_seconds": 0.0})
+    by_split: dict[str, dict[str, float | int]] = defaultdict(lambda: {"samples": 0, "audio_seconds": 0.0})
     groups_by_language: dict[str, set[str]] = defaultdict(set)
     groups_by_split: dict[str, set[str]] = defaultdict(set)
     challenge_counts: Counter[str] = Counter()
@@ -863,6 +1070,21 @@ def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, 
     diarization_seconds = 0.0
     speaker_group_complete_samples = 0
     independent_groups: set[str] = set()
+    frozen_test_samples = 0
+    test_samples = 0
+    adjudicated_test_samples = 0
+    license_record_samples = 0
+    consent_record_samples = 0
+    byte_size_samples = 0
+    difficult_samples = 0
+    double_annotated_difficult_samples = 0
+    component_review_counts: Counter[str] = Counter()
+    human_reviewed_reference_samples = 0
+    frozen_test_reference_samples = 0
+    stratum_groups: dict[str, set[str]] = defaultdict(set)
+    stratum_speaker_groups: dict[str, set[str]] = defaultdict(set)
+    stratum_samples: Counter[str] = Counter()
+    stratum_seconds: defaultdict[str, float] = defaultdict(float)
 
     for sample in manifest.samples:
         source_group = sample.source_group_id or sample.audio_sha256
@@ -873,6 +1095,55 @@ def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, 
         groups_by_language[sample.language].add(source_group)
         groups_by_split[sample.split.value].add(source_group)
         independent_groups.add(source_group)
+        if sample.license_record_id:
+            license_record_samples += 1
+        if sample.consent_record_id:
+            consent_record_samples += 1
+        if sample.audio_size_bytes is not None and sample.reference_size_bytes is not None:
+            byte_size_samples += 1
+        if sample.difficulty.value in {"hard", "extreme"}:
+            difficult_samples += 1
+            if sample.annotation and sample.annotation.secondary_annotator_id:
+                double_annotated_difficult_samples += 1
+        if sample.split.value == "test":
+            test_samples += 1
+            if sample.annotation and sample.annotation.state is AnnotationState.FROZEN:
+                frozen_test_samples += 1
+            if sample.annotation and (
+                not sample.annotation.adjudication_required
+                or (sample.annotation.adjudication_complete and sample.annotation.adjudicator_id)
+            ):
+                adjudicated_test_samples += 1
+        sample_strata: set[str] = {
+            f"language:{sample.language}",
+            f"difficulty:{sample.difficulty.value}",
+            f"speaker_count:{sample.expected_speakers or 0}",
+            f"code_switch:{str(sample.contains_code_switching).lower()}",
+            f"music:{str(sample.contains_music).lower()}",
+        }
+        for dimension in ("accent", "domain", "snr_bucket"):
+            raw_value = sample.metadata.get(dimension)
+            values = raw_value if isinstance(raw_value, list | tuple | set) else [raw_value]
+            sample_strata.update(
+                f"{dimension}:{str(value)}" for value in values if value is not None and str(value).strip()
+            )
+        overlap_ratio = sample.metadata.get("overlap_ratio")
+        if isinstance(overlap_ratio, int | float) and not isinstance(overlap_ratio, bool):
+            sample_strata.add(f"overlap:{str(float(overlap_ratio) > 0.0).lower()}")
+        if sample.duration_seconds < 60.0:
+            sample_strata.add("duration:under_1m")
+        elif sample.duration_seconds < 600.0:
+            sample_strata.add("duration:1m_to_10m")
+        elif sample.duration_seconds < 3600.0:
+            sample_strata.add("duration:10m_to_1h")
+        else:
+            sample_strata.add("duration:over_1h")
+        sample_strata.update(f"tag:{tag}" for tag in sample.tags)
+        for stratum in sample_strata:
+            stratum_groups[stratum].add(source_group)
+            stratum_speaker_groups[stratum].update(sample.speaker_group_ids)
+            stratum_samples[stratum] += 1
+            stratum_seconds[stratum] += sample.duration_seconds
         if sample.annotation and sample.annotation.state in {
             AnnotationState.REVIEWED,
             AnnotationState.FROZEN,
@@ -904,6 +1175,20 @@ def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, 
         if required_speakers == 0 or len(sample.speaker_group_ids) >= required_speakers:
             speaker_group_complete_samples += 1
         challenge_counts.update(item.kind for item in reference.challenge_labels)
+        if reference.provenance is not None:
+            component_review_counts.update(reference.provenance.reviewed_components)
+            human_reviewed = (
+                reference.provenance.annotation_state in {"reviewed", "frozen"}
+                and bool(reference.provenance.annotator_id)
+                and bool(reference.provenance.reviewer_id)
+                and reference.provenance.annotator_id != reference.provenance.reviewer_id
+            )
+            if human_reviewed:
+                human_reviewed_reference_samples += 1
+            if sample.split.value == "test" and (
+                human_reviewed and reference.provenance.annotation_state == "frozen"
+            ):
+                frozen_test_reference_samples += 1
 
     return {
         "sample_count": len(manifest.samples),
@@ -919,6 +1204,40 @@ def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, 
         "reviewed_word_count": reviewed_words,
         "multi_speaker_seconds": round(diarization_seconds, 6),
         "speaker_group_complete_sample_count": speaker_group_complete_samples,
+        "test_sample_count": test_samples,
+        "frozen_test_sample_count": frozen_test_samples,
+        "adjudicated_test_sample_count": adjudicated_test_samples,
+        "license_record_sample_count": license_record_samples,
+        "consent_record_sample_count": consent_record_samples,
+        "byte_size_sample_count": byte_size_samples,
+        "difficult_sample_count": difficult_samples,
+        "double_annotated_difficult_sample_count": double_annotated_difficult_samples,
+        "double_annotated_difficult_fraction": (
+            double_annotated_difficult_samples / difficult_samples if difficult_samples else 0.0
+        ),
+        "reference_component_review_counts": dict(sorted(component_review_counts.items())),
+        "human_reviewed_reference_sample_count": human_reviewed_reference_samples,
+        "frozen_test_reference_sample_count": frozen_test_reference_samples,
+        "supporting_artifacts_complete": all(
+            (
+                manifest.annotation_guide_path,
+                manifest.annotation_guide_digest,
+                manifest.normalization_policy_path,
+                manifest.normalization_policy_digest,
+                manifest.data_governance_path,
+                manifest.data_governance_digest,
+            )
+        ),
+        "strata": {
+            key: StratumCoverage(
+                name=key,
+                recordings=len(stratum_groups[key]),
+                samples=int(stratum_samples[key]),
+                audio_seconds=round(stratum_seconds[key], 6),
+                speaker_groups=len(stratum_speaker_groups[key]),
+            ).to_dict()
+            for key in sorted(stratum_samples)
+        },
         "challenge_counts": dict(sorted(challenge_counts.items())),
         "by_language": {
             key: {
@@ -956,6 +1275,13 @@ def qualify_corpus(
         and manifest.normalization_policy_version != policy.normalization_policy_version
     ):
         issues.append("Corpus and evaluation policy use different normalization policy versions.")
+    if (
+        policy.normalization_policy_digest
+        and manifest.normalization_policy_digest != policy.normalization_policy_digest
+    ):
+        issues.append("Corpus and evaluation policy use different normalization policy digests.")
+    if policy.annotation_guide_digest and manifest.annotation_guide_digest != policy.annotation_guide_digest:
+        issues.append("Corpus and evaluation policy use different annotation-guide digests.")
     if manifest.state is not CorpusState.FROZEN:
         issues.append("Release qualification requires a frozen corpus.")
     if bool(manifest.metadata.get("scaffolded")):
@@ -964,6 +1290,8 @@ def qualify_corpus(
         issues.append("Scaffolded samples cannot qualify a release.")
     if coverage["reviewed_sample_count"] != coverage["sample_count"]:
         issues.append("Every sample must have a reviewed or frozen annotation record.")
+    if coverage["human_reviewed_reference_sample_count"] != coverage["sample_count"]:
+        issues.append("Every reference requires independent human annotation and review provenance.")
     if any(
         sample.annotation is not None
         and sample.annotation.state in {AnnotationState.REVIEWED, AnnotationState.FROZEN}
@@ -1002,6 +1330,53 @@ def qualify_corpus(
         coverage["speaker_group_complete_sample_count"] != coverage["sample_count"]
     ):
         issues.append("Every annotated speaker requires a stable speaker_group_id.")
+    if bool(requirements.get("require_content_addressed_supporting_files", False)):
+        if not coverage["supporting_artifacts_complete"]:
+            issues.append(
+                "PCQ release requires content-addressed annotation, normalization, and "
+                "data-governance files."
+            )
+        if not manifest.corpus_revision or not manifest.frozen_at_utc:
+            issues.append("PCQ release requires corpus_revision and frozen_at_utc provenance.")
+    if bool(requirements.get("require_license_records", False)) and (
+        coverage["license_record_sample_count"] != coverage["sample_count"]
+    ):
+        issues.append("Every sample requires a non-PII license_record_id.")
+    if bool(requirements.get("require_consent_records", False)) and (
+        coverage["consent_record_sample_count"] != coverage["sample_count"]
+    ):
+        issues.append("Every sample requires a non-PII consent_record_id.")
+    if bool(requirements.get("require_sample_byte_sizes", False)) and (
+        coverage["byte_size_sample_count"] != coverage["sample_count"]
+    ):
+        issues.append("Every sample requires declared audio/reference byte sizes.")
+    if bool(requirements.get("require_frozen_test_annotations", False)) and (
+        coverage["frozen_test_sample_count"] != coverage["test_sample_count"]
+        or coverage["frozen_test_reference_sample_count"] != coverage["test_sample_count"]
+    ):
+        issues.append("Every test sample and reference must be frozen after independent review.")
+    if bool(requirements.get("require_test_adjudication", False)) and (
+        coverage["adjudicated_test_sample_count"] != coverage["test_sample_count"]
+    ):
+        issues.append("Every test disagreement must have completed adjudication provenance.")
+    minimum_double_fraction = float(requirements.get("minimum_double_annotated_fraction", 0.0) or 0.0)
+    if coverage["double_annotated_difficult_fraction"] < minimum_double_fraction:
+        issues.append(
+            "Difficult-material double-annotation fraction "
+            f"{coverage['double_annotated_difficult_fraction']:.3f} is below "
+            f"required {minimum_double_fraction:.3f}."
+        )
+    if bool(requirements.get("require_reference_component_reviews", False)):
+        required_components = tuple(
+            str(item) for item in requirements.get("required_reviewed_components", [])
+        )
+        for component in required_components:
+            observed = int(coverage["reference_component_review_counts"].get(component, 0))
+            if observed != coverage["sample_count"]:
+                issues.append(
+                    f"Reference component {component!r} is reviewed for {observed}/"
+                    f"{coverage['sample_count']} samples."
+                )
 
     minimum_split = int(requirements.get("minimum_recordings_per_split", 0) or 0)
     required_splits = tuple(str(item) for item in requirements.get("required_splits", []))
@@ -1038,6 +1413,29 @@ def qualify_corpus(
             if observed < required:
                 issues.append(f"Challenge {kind!r} has {observed} regions; {required} required.")
 
+    required_strata = requirements.get("required_strata", {})
+    if not isinstance(required_strata, dict):
+        issues.append("required_strata policy field must be an object.")
+    else:
+        for name, requirement in sorted(required_strata.items()):
+            observed = coverage["strata"].get(name, {})
+            recordings = int(observed.get("recordings", 0))
+            seconds = float(observed.get("audio_seconds", 0.0))
+            minimum_recordings = int(requirement.get("minimum_recordings", 0))
+            minimum_seconds = float(requirement.get("minimum_audio_seconds", 0.0))
+            speaker_groups = int(observed.get("speaker_groups", 0))
+            minimum_speaker_groups = int(requirement.get("minimum_speaker_groups", 0))
+            if (
+                recordings < minimum_recordings
+                or seconds < minimum_seconds
+                or speaker_groups < minimum_speaker_groups
+            ):
+                issues.append(
+                    f"Stratum {name!r} coverage is {recordings} recordings/{seconds:g}s/"
+                    f"{speaker_groups} speaker groups; required {minimum_recordings}/"
+                    f"{minimum_seconds:g}s/{minimum_speaker_groups}."
+                )
+
     qualified = policy.release and not issues
     if not policy.release:
         issues.append("A non-release policy never produces a release-qualified verdict.")
@@ -1065,6 +1463,7 @@ __all__ = [
     "QualificationPolicyError",
     "SUPPORTED_CORPUS_REQUIREMENTS",
     "SUPPORTED_METRIC_NAMES",
+    "StratumCoverage",
     "builtin_qualification_policy_paths",
     "build_metric_availability",
     "load_builtin_qualification_policies",

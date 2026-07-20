@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-QUALITY_RUN_SCHEMA_VERSION = 2
+QUALITY_RUN_SCHEMA_VERSION = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +32,11 @@ class SampleEvaluationResult:
     transcription_identity: str | None = None
     evaluation_identity: str | None = None
     reference_sha256: str | None = None
+    source_group_id: str | None = None
+    plan_hash: str | None = None
     reused: bool = False
     artifact_integrity: tuple[dict[str, Any], ...] = ()
+    strata: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> SampleEvaluationResult:
@@ -74,14 +77,24 @@ class SampleEvaluationResult:
             reference_sha256=(
                 None if payload.get("reference_sha256") is None else str(payload["reference_sha256"])
             ),
+            source_group_id=(
+                None if payload.get("source_group_id") is None else str(payload["source_group_id"])
+            ),
+            plan_hash=(None if payload.get("plan_hash") is None else str(payload["plan_hash"])),
             reused=bool(payload.get("reused", False)),
             artifact_integrity=tuple(dict(item) for item in payload.get("artifact_integrity", [])),
+            strata={
+                str(key): tuple(str(item) for item in value)
+                for key, value in dict(payload.get("strata", {})).items()
+                if isinstance(value, list | tuple)
+            },
         )
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["tags"] = list(self.tags)
         payload["artifact_integrity"] = [dict(item) for item in self.artifact_integrity]
+        payload["strata"] = {key: list(value) for key, value in sorted(self.strata.items())}
         return payload
 
 
@@ -106,6 +119,16 @@ class QualityRunReport:
     qualification: dict[str, Any] = field(default_factory=dict)
     metric_availability: dict[str, Any] = field(default_factory=dict)
     artifact_manifest_sha256: str | None = None
+    corpus_revision: str | None = None
+    normalization_policy_digest: str | None = None
+    annotation_guide_digest: str | None = None
+    data_governance_digest: str | None = None
+    repeat_index: int = 1
+    repeat_count: int = 1
+    random_seed: int | None = None
+    performance_mode: str = "unspecified"
+    hardware_label: str | None = None
+    uncertainty: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,5 +150,15 @@ class QualityRunReport:
             "buckets": self.buckets,
             "metadata": self.metadata,
             "artifact_manifest_sha256": self.artifact_manifest_sha256,
+            "corpus_revision": self.corpus_revision,
+            "normalization_policy_digest": self.normalization_policy_digest,
+            "annotation_guide_digest": self.annotation_guide_digest,
+            "data_governance_digest": self.data_governance_digest,
+            "repeat_index": self.repeat_index,
+            "repeat_count": self.repeat_count,
+            "random_seed": self.random_seed,
+            "performance_mode": self.performance_mode,
+            "hardware_label": self.hardware_label,
+            "uncertainty": self.uncertainty,
             "samples": [sample.to_dict() for sample in self.samples],
         }

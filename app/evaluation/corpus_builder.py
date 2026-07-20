@@ -109,6 +109,8 @@ def build_corpus_manifest(
                     state=AnnotationState.DRAFT,
                     policy_version=annotation_policy_version,
                 ),
+                audio_size_bytes=media.stat().st_size,
+                reference_size_bytes=reference.stat().st_size,
                 metadata={"scaffolded": True},
             )
         )
@@ -122,6 +124,7 @@ def build_corpus_manifest(
         annotation_policy_version=annotation_policy_version,
         normalization_policy_version=normalization_policy_version,
         state=CorpusState.DRAFT,
+        corpus_revision="draft-unfrozen",
     )
     save_corpus_manifest(output, manifest)
     return manifest

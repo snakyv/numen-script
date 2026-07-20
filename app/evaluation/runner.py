@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import random
 import re
 import threading
 import time
@@ -10,6 +11,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from app.asr.model_manager import clear_model_cache
 from app.core.config import AppConfig
 from app.core.models import PipelineTelemetry, TranscriptResult, TranscriptSegment, TranscriptWord
 from app.core.pipeline import LocalTranscriber
@@ -17,11 +19,19 @@ from app.evaluation.ablation import AblationSpec, get_ablation
 from app.evaluation.aggregation import aggregate_samples, build_buckets
 from app.evaluation.alignment_metrics import calculate_alignment_metrics
 from app.evaluation.artifacts import ArtifactIntegrityRecord, EvaluationArtifactStore
+from app.evaluation.challenge_metrics import (
+    calculate_capitalization_metrics,
+    calculate_interval_detection_metrics,
+    calculate_number_metrics,
+    calculate_punctuation_metrics,
+    calculate_subtitle_diagnostics,
+)
 from app.evaluation.corpus import BenchmarkReference, ResolvedBenchmarkSample, resolve_samples
 from app.evaluation.diarization_metrics import calculate_diarization_metrics
 from app.evaluation.environment import EnvironmentSnapshot, capture_environment
-from app.evaluation.identity import semantic_identity, sha256_file
+from app.evaluation.identity import normalize_relative_path, semantic_identity, sha256_file
 from app.evaluation.manifest import CorpusSplit, load_corpus_manifest
+from app.evaluation.meeting_metrics import calculate_meeting_word_metrics
 from app.evaluation.metrics import calculate_boundary_quality_metrics, calculate_error_rates
 from app.evaluation.qualification import (
     MetricAvailabilityStatus,
@@ -72,6 +82,11 @@ class QualityRunOptions:
     resume: bool = False
     release: bool = False
     stop_after_samples: int | None = None
+    random_seed: int | None = 20_260_720
+    repeat_index: int = 1
+    repeat_count: int = 1
+    performance_mode: str = "unspecified"
+    hardware_label: str | None = None
 
 
 class ResourceMonitor(AbstractContextManager["ResourceMonitor"]):
@@ -158,6 +173,132 @@ class _StoredResources:
         return dict(self.payload)
 
 
+@dataclass(frozen=True, slots=True)
+class _EvaluationInterval:
+    start: float
+    end: float
+    text: str = "speech"
+
+
+def _intervals_from_vad_evidence(payload: dict[str, Any]) -> tuple[_EvaluationInterval, ...]:
+    values: list[_EvaluationInterval] = []
+    for raw in payload.get("speech_intervals", []):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            start = float(raw["start"])
+            end = float(raw["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end > start >= 0.0:
+            values.append(_EvaluationInterval(start, end))
+    return tuple(values)
+
+
+def _split_window_by_silence(
+    start: float,
+    end: float,
+    raw_silences: Any,
+) -> list[_EvaluationInterval]:
+    silences: list[tuple[float, float]] = []
+    if isinstance(raw_silences, list):
+        for raw in raw_silences:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                gap_start = max(start, float(raw["start"]))
+                gap_end = min(end, float(raw["end"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if gap_end > gap_start:
+                silences.append((gap_start, gap_end))
+    cursor = start
+    intervals: list[_EvaluationInterval] = []
+    for gap_start, gap_end in sorted(silences):
+        if gap_start > cursor:
+            intervals.append(_EvaluationInterval(cursor, gap_start))
+        cursor = max(cursor, gap_end)
+    if end > cursor:
+        intervals.append(_EvaluationInterval(cursor, end))
+    return intervals
+
+
+def _vad_evidence(result: TranscriptResult) -> dict[str, Any]:
+    """Read the hashed external-VAD stage artifact without trusting exports."""
+
+    settings = result.settings if isinstance(result.settings, dict) else {}
+    raw_manifest_path = settings.get("pipeline_manifest_path")
+    if not isinstance(raw_manifest_path, str) or not raw_manifest_path:
+        return {
+            "status": "unavailable",
+            "source": None,
+            "reason": "Pipeline manifest path is unavailable.",
+            "speech_intervals": [],
+        }
+    manifest_path = Path(raw_manifest_path).expanduser().resolve()
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return {
+            "status": "unavailable",
+            "source": None,
+            "reason": "Pipeline manifest is missing or not a regular file.",
+            "speech_intervals": [],
+        }
+    try:
+        manifest = read_json(manifest_path)
+        segmentation = manifest.get("stages", {}).get("segmentation", {})
+        descriptor = segmentation.get("artifacts", [])[0]
+        relative = normalize_relative_path(str(descriptor["path"]))
+        root = manifest_path.parent.resolve()
+        artifact_path = (root / relative).resolve()
+        artifact_path.relative_to(root)
+        if not artifact_path.is_file() or artifact_path.is_symlink():
+            raise ValueError("Segmentation artifact is missing or not a regular file.")
+        if artifact_path.stat().st_size != int(descriptor["size_bytes"]):
+            raise ValueError("Segmentation artifact byte size does not match its descriptor.")
+        if sha256_file(artifact_path) != str(descriptor["sha256"]):
+            raise ValueError("Segmentation artifact SHA-256 does not match its descriptor.")
+        artifact = read_json(artifact_path)
+        if artifact.get("stage_id") != "segmentation":
+            raise ValueError("Stage artifact is not the segmentation artifact.")
+        value = artifact.get("value", {})
+        if not isinstance(value, dict):
+            raise ValueError("Segmentation artifact value is not an object.")
+        speech_plan = value.get("speech_window_plan", {})
+        if not isinstance(speech_plan, dict):
+            raise ValueError("Segmentation speech-window plan is not an object.")
+        if value.get("effective_owner") != "external_vad" or not speech_plan.get("enabled"):
+            return {
+                "status": "not_applicable",
+                "source": "segmentation_stage",
+                "reason": "External VAD did not own segmentation for this sample.",
+                "speech_intervals": [],
+            }
+        intervals: list[_EvaluationInterval] = []
+        for window in speech_plan.get("windows", []):
+            if not isinstance(window, dict):
+                continue
+            start = float(window.get("content_start", window.get("start", 0.0)))
+            end = float(window.get("content_end", window.get("end", 0.0)))
+            if end <= start or start < 0.0:
+                continue
+            intervals.extend(_split_window_by_silence(start, end, window.get("internal_silences")))
+        return {
+            "status": "measured",
+            "source": "external_vad_speech_window_plan",
+            "reason": None,
+            "speech_window_plan_hash": value.get("speech_window_plan_hash"),
+            "algorithm": speech_plan.get("algorithm"),
+            "speech_intervals": [{"start": item.start, "end": item.end} for item in intervals],
+        }
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "source": "segmentation_stage",
+            "reason": f"Could not verify VAD evidence: {type(exc).__name__}: {exc}",
+            "speech_intervals": [],
+        }
+
+
 def _jsonable(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
@@ -170,6 +311,20 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, str | int | float | bool) or value is None:
         return value
     return str(value)
+
+
+def _sample_strata(metadata: dict[str, Any]) -> dict[str, tuple[str, ...]]:
+    strata: dict[str, tuple[str, ...]] = {}
+    for dimension in ("accent", "domain", "snr_bucket"):
+        raw = metadata.get(dimension)
+        values = raw if isinstance(raw, list | tuple | set) else [raw]
+        normalized = tuple(sorted({str(item) for item in values if item is not None and str(item)}))
+        if normalized:
+            strata[dimension] = normalized
+    overlap = metadata.get("overlap_ratio")
+    if isinstance(overlap, int | float) and not isinstance(overlap, bool):
+        strata["overlap"] = (str(float(overlap) > 0.0).lower(),)
+    return strata
 
 
 def _transcript_result_from_dict(payload: dict[str, Any]) -> TranscriptResult:
@@ -317,8 +472,42 @@ class QualityLabRunner:
                 },
                 "split": None if options.split is None else options.split.value,
                 "qualification_profile": policy.profile,
+                "evaluation_run": {
+                    "random_seed": options.random_seed,
+                    "repeat_index": options.repeat_index,
+                    "repeat_count": options.repeat_count,
+                    "performance_mode": options.performance_mode,
+                    "hardware_label": options.hardware_label,
+                },
             }
         )
+
+    @staticmethod
+    def _prepare_reproducibility(options: QualityRunOptions) -> None:
+        if options.repeat_count < 1:
+            raise ValueError("repeat_count must be at least one.")
+        if not 1 <= options.repeat_index <= options.repeat_count:
+            raise ValueError("repeat_index must be within 1..repeat_count.")
+        if options.performance_mode not in {"unspecified", "cold", "warm"}:
+            raise ValueError("performance_mode must be unspecified, cold, or warm.")
+        if options.random_seed is not None:
+            random.seed(options.random_seed)
+            try:
+                import numpy as np
+
+                np.random.seed(options.random_seed % (2**32))
+            except Exception:
+                pass
+            try:
+                import torch
+
+                torch.manual_seed(options.random_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(options.random_seed)
+            except Exception:
+                pass
+        if options.performance_mode == "cold":
+            clear_model_cache()
 
     def _identities(
         self,
@@ -365,6 +554,7 @@ class QualityLabRunner:
         manifest_path: Path | str,
         options: QualityRunOptions,
     ) -> QualityRunReport:
+        self._prepare_reproducibility(options)
         run_id = _validate_run_id(options.run_id)
         path = Path(manifest_path).expanduser().resolve()
         manifest = load_corpus_manifest(path)
@@ -393,7 +583,7 @@ class QualityLabRunner:
             {
                 key: value
                 for key, value in configuration.items()
-                if key not in {"split", "qualification_profile"}
+                if key not in {"split", "qualification_profile", "evaluation_run"}
             }
         )
         resolved = [
@@ -452,6 +642,20 @@ class QualityLabRunner:
         store.write_json("corpus_manifest.json", manifest.to_dict())
         store.write_json("evaluation_policy.json", policy.to_dict())
         store.write_json("corpus_qualification.json", corpus_qualification.to_dict())
+        store.write_json("corpus_revision.json", manifest.revision_record.to_dict())
+        corpus_support_paths: list[str] = []
+        for kind, value in (
+            ("annotation_guide", manifest.annotation_guide_path),
+            ("normalization_policy", manifest.normalization_policy_path),
+            ("data_governance", manifest.data_governance_path),
+        ):
+            if not value:
+                continue
+            source = path.parent / normalize_relative_path(value)
+            suffix = source.suffix if source.suffix else ".bin"
+            relative = Path("corpus_support") / f"{kind}{suffix}"
+            store.copy_file(source, relative)
+            corpus_support_paths.append(relative.as_posix())
 
         sample_results: list[SampleEvaluationResult] = []
         processed_this_invocation = 0
@@ -568,6 +772,8 @@ class QualityLabRunner:
         failed_count = int(aggregate.get("failed_sample_count", 0) or 0)
         if failed_count:
             qualification_issues.append(f"{failed_count} samples failed.")
+        if policy.release and any(not item.plan_hash for item in sample_results):
+            qualification_issues.append("Every release sample requires a persisted execution plan hash.")
         if self.environment.source_clean is not True or self.environment.git_dirty is not False:
             qualification_issues.append("Source is dirty or its clean state cannot be verified.")
         if not self.environment.model_identity_complete:
@@ -597,6 +803,7 @@ class QualityLabRunner:
             "corpus_manifest.json",
             "evaluation_policy.json",
             "corpus_qualification.json",
+            "corpus_revision.json",
             "qualification.json",
             "aggregate.json",
             "buckets.json",
@@ -604,6 +811,8 @@ class QualityLabRunner:
             "run_state.json",
         ):
             manifest_records.append(store.record(relative, kind="run"))
+        for relative in corpus_support_paths:
+            manifest_records.append(store.record(relative, kind="corpus_support"))
         artifact_manifest = store.write_integrity_manifest(manifest_records)
         artifact_manifest_sha = sha256_file(artifact_manifest)
         dependency_identity = self.environment.dependency_identity or semantic_identity(
@@ -638,6 +847,15 @@ class QualityLabRunner:
                 "legacy_corpus": manifest.is_legacy,
             },
             artifact_manifest_sha256=artifact_manifest_sha,
+            corpus_revision=manifest.corpus_revision,
+            normalization_policy_digest=manifest.normalization_policy_digest,
+            annotation_guide_digest=manifest.annotation_guide_digest,
+            data_governance_digest=manifest.data_governance_digest,
+            repeat_index=options.repeat_index,
+            repeat_count=options.repeat_count,
+            random_seed=options.random_seed,
+            performance_mode=options.performance_mode,
+            hardware_label=options.hardware_label,
         )
         store.write_json("run.json", report.to_dict())
         return report
@@ -723,7 +941,14 @@ class QualityLabRunner:
         result = _transcript_result_from_dict(result_payload)
         elapsed = float(runtime_payload.get("processing_seconds", 0.0) or 0.0)
         resources = _StoredResources(dict(runtime_payload.get("resources", {})))
-        metrics = self._build_metrics(sample.reference, result, elapsed, resources)
+        vad_evidence = dict(runtime_payload.get("vad_evidence", {}))
+        metrics = self._build_metrics(
+            sample.reference,
+            result,
+            elapsed,
+            resources,
+            vad_evidence=vad_evidence,
+        )
         store.write_json(Path("samples") / sample_id / "sample.json", sample.definition.to_dict())
         store.write_json(Path("samples") / sample_id / "reference.json", sample.reference.to_dict())
         store.write_json(Path("samples") / sample_id / "metrics.json", metrics)
@@ -805,13 +1030,25 @@ class QualityLabRunner:
             result, saved_files = transcriber.transcribe_file(sample.audio_path)
         elapsed = time.perf_counter() - started
 
-        metrics = self._build_metrics(sample.reference, result, elapsed, resources)
+        vad_evidence = _vad_evidence(result)
+        metrics = self._build_metrics(
+            sample.reference,
+            result,
+            elapsed,
+            resources,
+            vad_evidence=vad_evidence,
+        )
         result_path = Path("samples") / sample_id / "result.json"
         metrics_path = Path("samples") / sample_id / "metrics.json"
         runtime_path = Path("samples") / sample_id / "runtime.json"
         store.write_json(result_path, result.to_dict())
         store.write_json(metrics_path, metrics)
-        runtime_payload = self._runtime_payload(result, elapsed, resources)
+        runtime_payload = self._runtime_payload(
+            result,
+            elapsed,
+            resources,
+            vad_evidence=vad_evidence,
+        )
         store.write_json(runtime_path, runtime_payload)
 
         settings = result.settings if isinstance(result.settings, dict) else {}
@@ -886,6 +1123,7 @@ class QualityLabRunner:
         settings = result.settings if isinstance(result.settings, dict) else {}
         segmentation = settings.get("segmentation_report", {})
         repair = settings.get("repair_report", {})
+        execution_plan = settings.get("execution_plan", {})
         return SampleEvaluationResult(
             sample_id=sample.definition.sample_id,
             status="completed",
@@ -916,7 +1154,14 @@ class QualityLabRunner:
             transcription_identity=transcription_identity,
             evaluation_identity=evaluation_identity,
             reference_sha256=reference_sha256,
+            source_group_id=sample.definition.source_group_id,
+            plan_hash=(
+                str(execution_plan.get("plan_hash"))
+                if isinstance(execution_plan, dict) and execution_plan.get("plan_hash")
+                else None
+            ),
             reused=reused,
+            strata=_sample_strata(sample.definition.metadata),
         )
 
     def _failed_result(
@@ -952,6 +1197,8 @@ class QualityLabRunner:
             transcription_identity=transcription_identity,
             evaluation_identity=evaluation_identity,
             reference_sha256=reference_sha256,
+            source_group_id=sample.definition.source_group_id,
+            strata=_sample_strata(sample.definition.metadata),
         )
 
     @staticmethod
@@ -959,16 +1206,34 @@ class QualityLabRunner:
         result: TranscriptResult,
         elapsed: float,
         resources: ResourceMonitor,
+        *,
+        vad_evidence: dict[str, Any],
     ) -> dict[str, Any]:
         telemetry = result.pipeline_telemetry.to_dict() if result.pipeline_telemetry is not None else {}
         settings = result.settings if isinstance(result.settings, dict) else {}
+        pipeline_stage_metrics = dict(settings.get("pipeline_stage_metrics", {}))
+        phase_durations: dict[str, float] = {}
+        for name, value in pipeline_stage_metrics.items():
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int | float) and str(name).endswith(("_seconds", "_duration")):
+                phase_durations[str(name)] = max(0.0, float(value))
+                continue
+            if isinstance(value, dict):
+                for key in ("duration_seconds", "wall_seconds", "elapsed_seconds", "seconds"):
+                    candidate = value.get(key)
+                    if isinstance(candidate, int | float) and not isinstance(candidate, bool):
+                        phase_durations[str(name)] = max(0.0, float(candidate))
+                        break
         return {
             "processing_seconds": round(float(elapsed), 4),
             "audio_duration_seconds": float(result.total_duration),
             "rtf": (float(elapsed) / float(result.total_duration) if result.total_duration > 0 else None),
             "pipeline_telemetry": telemetry,
-            "pipeline_stage_metrics": dict(settings.get("pipeline_stage_metrics", {})),
+            "pipeline_stage_metrics": pipeline_stage_metrics,
+            "phase_durations_seconds": phase_durations,
             "pipeline_manifest_path": settings.get("pipeline_manifest_path"),
+            "vad_evidence": vad_evidence,
             "resources": resources.to_dict(),
         }
 
@@ -978,6 +1243,8 @@ class QualityLabRunner:
         result: TranscriptResult,
         elapsed: float,
         resources: Any,
+        *,
+        vad_evidence: dict[str, Any],
     ) -> dict[str, Any]:
         hypothesis = result.full_text(include_speakers=False)
         text_metrics = calculate_error_rates(reference.text, hypothesis)
@@ -999,7 +1266,30 @@ class QualityLabRunner:
             [item for item in reference.segments if item.speaker],
             [item for item in result.segments if item.speaker],
             audio_duration_seconds=result.total_duration,
+            collar_seconds=0.0,
+            score_overlap=True,
         )
+        meeting = calculate_meeting_word_metrics(
+            [item for item in reference.segments if item.speaker],
+            [item for item in result.segments if item.speaker],
+            session_id="sample",
+            collar_seconds=0.0,
+        )
+        vad_intervals = _intervals_from_vad_evidence(vad_evidence)
+        vad = calculate_interval_detection_metrics(
+            reference.segments,
+            vad_intervals,
+            duration_seconds=result.total_duration,
+        )
+        vad_payload = {
+            **vad.to_dict(),
+            "status": str(vad_evidence.get("status", "unavailable")),
+            "source": vad_evidence.get("source"),
+            "reason": vad_evidence.get("reason"),
+            "speech_window_plan_hash": vad_evidence.get("speech_window_plan_hash"),
+            "algorithm": vad_evidence.get("algorithm"),
+        }
+        subtitles = calculate_subtitle_diagnostics(result.segments)
         settings = result.settings if isinstance(result.settings, dict) else {}
         repair = settings.get("repair_report", {})
         repair_metrics: dict[str, Any] = {
@@ -1035,6 +1325,17 @@ class QualityLabRunner:
             "silence": silence.to_dict(),
             "alignment": alignment.to_dict(),
             "diarization": diarization.to_dict(),
+            "meeting": meeting.to_dict(),
+            "challenge": {
+                "vad": vad_payload,
+                "numbers": calculate_number_metrics(reference.text, hypothesis).to_dict(),
+                "punctuation": calculate_punctuation_metrics(reference.text, hypothesis).to_dict(),
+                "capitalization": calculate_capitalization_metrics(
+                    reference.text,
+                    hypothesis,
+                ).to_dict(),
+                "subtitles": subtitles.to_dict(),
+            },
             "repair": repair_metrics,
             "performance": {
                 "processing_seconds": round(float(elapsed), 4),

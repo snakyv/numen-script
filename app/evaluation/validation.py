@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import re
 import wave
-from collections.abc import Sequence
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from app.evaluation.corpus import BenchmarkReference, load_benchmark_reference
+from app.evaluation.identity import normalize_relative_path
 from app.evaluation.manifest import (
     CORPUS_SCHEMA_VERSION,
     AnnotationState,
@@ -15,6 +16,11 @@ from app.evaluation.manifest import (
     CorpusSplit,
     CorpusState,
     sha256_file,
+)
+from app.evaluation.timing_invariants import (
+    TimingInvariantSummary,
+    validate_nested_words,
+    validate_timing_sequence,
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -81,51 +87,115 @@ def _validate_intervals(
     sample_id: str,
 ) -> list[CorpusValidationIssue]:
     issues: list[CorpusValidationIssue] = []
-    words = reference.all_words
-    groups: tuple[tuple[str, Sequence[Any]], ...] = (
-        ("segments", reference.segments),
-        ("words", words),
-        ("silence_regions", reference.silence_regions),
-        ("boundary_events", reference.boundary_events),
-        ("challenge_labels", reference.challenge_labels),
+
+    summaries: list[TimingInvariantSummary] = [
+        validate_timing_sequence(
+            reference.segments,
+            path="segments",
+            duration_seconds=duration + 0.25,
+            allow_overlap=True,
+        ),
+        validate_nested_words(reference.segments),
+        validate_timing_sequence(
+            reference.words,
+            path="words",
+            duration_seconds=duration + 0.25,
+            allow_overlap=False,
+        ),
+        validate_timing_sequence(
+            reference.silence_regions,
+            path="silence_regions",
+            duration_seconds=duration + 0.25,
+            allow_overlap=False,
+        ),
+        validate_timing_sequence(
+            reference.boundary_events,
+            path="boundary_events",
+            duration_seconds=duration + 0.25,
+            allow_overlap=False,
+        ),
+        validate_timing_sequence(
+            reference.challenge_labels,
+            path="challenge_labels",
+            duration_seconds=duration + 0.25,
+            allow_overlap=True,
+        ),
+    ]
+    segments_by_speaker: dict[str, list[Any]] = defaultdict(list)
+    for segment in reference.segments:
+        segments_by_speaker[segment.speaker or "__unassigned__"].append(segment)
+    summaries.extend(
+        validate_timing_sequence(
+            segments,
+            path=f"speaker_segments.{speaker}",
+            duration_seconds=duration + 0.25,
+            allow_overlap=False,
+        )
+        for speaker, segments in sorted(segments_by_speaker.items())
     )
-    for group_name, items in groups:
-        previous_start = -1.0
-        for index, item in enumerate(items):
-            start = float(item.start)
-            end = float(item.end)
-            if start < 0.0 or end <= start or end > duration + 0.25:
-                issues.append(
-                    CorpusValidationIssue(
-                        "error",
-                        "invalid_interval",
-                        f"{group_name}[{index}] has interval {start:.3f}..{end:.3f} "
-                        f"outside duration {duration:.3f}.",
-                        sample_id,
-                    )
+    for summary in summaries:
+        for timing_issue in summary.issues:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    f"timing_{timing_issue.code}",
+                    f"{timing_issue.path}: {timing_issue.message}",
+                    sample_id,
                 )
-            if start < previous_start:
-                issues.append(
-                    CorpusValidationIssue(
-                        "error",
-                        "non_monotonic_intervals",
-                        f"{group_name} is not sorted by start time.",
-                        sample_id,
-                    )
-                )
-            previous_start = start
-    for index, segment in enumerate(reference.segments):
-        for word_index, word in enumerate(segment.words):
-            if word.start < segment.start - 1e-6 or word.end > segment.end + 1e-6:
-                issues.append(
-                    CorpusValidationIssue(
-                        "error",
-                        "word_outside_segment",
-                        f"segments[{index}].words[{word_index}] is outside its segment.",
-                        sample_id,
-                    )
-                )
+            )
     return issues
+
+
+def _supporting_artifact_issues(
+    root: Path,
+    *,
+    label: str,
+    path_value: str | None,
+    digest_value: str | None,
+) -> list[CorpusValidationIssue]:
+    if path_value is None and digest_value is None:
+        return []
+    if not path_value or not digest_value:
+        return [
+            CorpusValidationIssue(
+                "error",
+                "incomplete_supporting_artifact",
+                f"{label} requires both a relative path and SHA-256 digest.",
+            )
+        ]
+    if not _SHA256_RE.fullmatch(digest_value):
+        return [
+            CorpusValidationIssue(
+                "error",
+                "invalid_supporting_artifact_digest",
+                f"{label} digest must contain 64 lowercase hex characters.",
+            )
+        ]
+    try:
+        relative = normalize_relative_path(path_value)
+    except ValueError as exc:
+        return [CorpusValidationIssue("error", "path_escape", f"{label}: {exc}")]
+    resolved = (root / relative).resolve()
+    if not _inside(root, resolved):
+        return [CorpusValidationIssue("error", "path_escape", f"{label} escapes corpus root.")]
+    if not resolved.is_file() or resolved.is_symlink():
+        return [
+            CorpusValidationIssue(
+                "error",
+                "missing_supporting_artifact",
+                f"{label} does not exist: {relative}",
+            )
+        ]
+    actual = sha256_file(resolved)
+    if actual != digest_value:
+        return [
+            CorpusValidationIssue(
+                "error",
+                "supporting_artifact_hash_mismatch",
+                f"{label} expected {digest_value}, got {actual}.",
+            )
+        ]
+    return []
 
 
 def _probe_duration(path: Path) -> float | None:
@@ -207,6 +277,47 @@ def validate_corpus_manifest(
                     "warning",
                     "corpus_not_frozen",
                     "Draft corpus is valid for authoring but not release-qualified.",
+                )
+            )
+        if manifest.state is CorpusState.FROZEN and not manifest.corpus_revision:
+            issues.append(
+                CorpusValidationIssue(
+                    "warning",
+                    "missing_corpus_revision",
+                    "Frozen corpus has no explicit corpus_revision and cannot satisfy PCQ-v1.",
+                )
+            )
+        if manifest.state is CorpusState.FROZEN and not manifest.frozen_at_utc:
+            issues.append(
+                CorpusValidationIssue(
+                    "warning",
+                    "missing_corpus_freeze_time",
+                    "Frozen corpus has no frozen_at_utc provenance and cannot satisfy PCQ-v1.",
+                )
+            )
+        for label, path_value, digest_value in (
+            (
+                "annotation guide",
+                manifest.annotation_guide_path,
+                manifest.annotation_guide_digest,
+            ),
+            (
+                "normalization policy",
+                manifest.normalization_policy_path,
+                manifest.normalization_policy_digest,
+            ),
+            (
+                "data-governance ledger",
+                manifest.data_governance_path,
+                manifest.data_governance_digest,
+            ),
+        ):
+            issues.extend(
+                _supporting_artifact_issues(
+                    root,
+                    label=label,
+                    path_value=path_value,
+                    digest_value=digest_value,
                 )
             )
 
@@ -329,9 +440,49 @@ def validate_corpus_manifest(
                             sample.sample_id,
                         )
                     )
+                if sample.annotation.secondary_annotator_id and sample.annotation.secondary_annotator_id in {
+                    sample.annotation.annotator_id,
+                    sample.annotation.reviewer_id,
+                }:
+                    issues.append(
+                        CorpusValidationIssue(
+                            "error",
+                            "non_independent_secondary_annotation",
+                            "secondary_annotator_id must be independent from annotator/reviewer.",
+                            sample.sample_id,
+                        )
+                    )
+                if sample.annotation.agreement_score is not None and not (
+                    0.0 <= sample.annotation.agreement_score <= 1.0
+                ):
+                    issues.append(
+                        CorpusValidationIssue(
+                            "error",
+                            "invalid_agreement_score",
+                            "agreement_score must be between 0 and 1.",
+                            sample.sample_id,
+                        )
+                    )
+                if sample.annotation.adjudication_required and (
+                    not sample.annotation.adjudication_complete or not sample.annotation.adjudicator_id
+                ):
+                    issues.append(
+                        CorpusValidationIssue(
+                            "error",
+                            "incomplete_adjudication",
+                            "Required adjudication needs a completed decision and adjudicator_id.",
+                            sample.sample_id,
+                        )
+                    )
 
-        audio_path = (root / sample.audio_path).resolve()
-        reference_path = (root / sample.reference_path).resolve()
+        try:
+            audio_relative = normalize_relative_path(sample.audio_path)
+            reference_relative = normalize_relative_path(sample.reference_path)
+        except ValueError as exc:
+            issues.append(CorpusValidationIssue("error", "path_escape", str(exc), sample.sample_id))
+            continue
+        audio_path = (root / audio_relative).resolve()
+        reference_path = (root / reference_relative).resolve()
         if not _inside(root, audio_path) or not _inside(root, reference_path):
             issues.append(
                 CorpusValidationIssue(
@@ -352,6 +503,15 @@ def validate_corpus_manifest(
                 )
             )
         else:
+            if sample.audio_size_bytes is not None and sample.audio_size_bytes != audio_path.stat().st_size:
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "audio_size_mismatch",
+                        f"Expected {sample.audio_size_bytes} bytes, got {audio_path.stat().st_size}.",
+                        sample.sample_id,
+                    )
+                )
             actual_sha = sha256_file(audio_path)
             if actual_sha != sample.audio_sha256:
                 issues.append(
@@ -394,6 +554,19 @@ def validate_corpus_manifest(
                 )
             )
         else:
+            if (
+                sample.reference_size_bytes is not None
+                and sample.reference_size_bytes != reference_path.stat().st_size
+            ):
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "reference_size_mismatch",
+                        f"Expected {sample.reference_size_bytes} bytes, got "
+                        f"{reference_path.stat().st_size}.",
+                        sample.sample_id,
+                    )
+                )
             if sample.reference_sha256 is not None:
                 actual_reference_sha = sha256_file(reference_path)
                 if actual_reference_sha != sample.reference_sha256:
@@ -415,6 +588,34 @@ def validate_corpus_manifest(
                     ),
                 )
                 issues.extend(_validate_intervals(reference, sample.duration_seconds, sample.sample_id))
+                if (sample.expected_speakers or 0) >= 2 and any(
+                    not segment.speaker for segment in reference.segments
+                ):
+                    issues.append(
+                        CorpusValidationIssue(
+                            "error",
+                            "missing_segment_speaker",
+                            "Multi-speaker references require a speaker on every speech segment.",
+                            sample.sample_id,
+                        )
+                    )
+                declared_speakers = set(reference.speakers)
+                unknown_speakers = sorted(
+                    {
+                        segment.speaker
+                        for segment in reference.segments
+                        if segment.speaker and segment.speaker not in declared_speakers
+                    }
+                )
+                if unknown_speakers:
+                    issues.append(
+                        CorpusValidationIssue(
+                            "error",
+                            "undeclared_segment_speaker",
+                            f"Segment speakers are absent from reference.speakers: {unknown_speakers}.",
+                            sample.sample_id,
+                        )
+                    )
                 if reference.provenance is not None:
                     if reference.provenance.annotation_policy_version != manifest.annotation_policy_version:
                         issues.append(
@@ -434,6 +635,44 @@ def validate_corpus_manifest(
                                 "error",
                                 "reference_normalization_policy_mismatch",
                                 "Reference provenance normalization policy does not match corpus.",
+                                sample.sample_id,
+                            )
+                        )
+                    if (
+                        manifest.annotation_guide_digest
+                        and reference.provenance.annotation_guide_digest != manifest.annotation_guide_digest
+                    ):
+                        issues.append(
+                            CorpusValidationIssue(
+                                "error",
+                                "reference_annotation_guide_mismatch",
+                                "Reference provenance annotation-guide digest does not match corpus.",
+                                sample.sample_id,
+                            )
+                        )
+                    if (
+                        manifest.normalization_policy_digest
+                        and reference.provenance.normalization_policy_digest
+                        != manifest.normalization_policy_digest
+                    ):
+                        issues.append(
+                            CorpusValidationIssue(
+                                "error",
+                                "reference_normalization_digest_mismatch",
+                                "Reference provenance normalization digest does not match corpus.",
+                                sample.sample_id,
+                            )
+                        )
+                    if (
+                        sample.annotation is not None
+                        and sample.annotation.state is AnnotationState.FROZEN
+                        and reference.provenance.annotation_state != "frozen"
+                    ):
+                        issues.append(
+                            CorpusValidationIssue(
+                                "error",
+                                "reference_not_frozen",
+                                "A frozen sample requires frozen reference provenance.",
                                 sample.sample_id,
                             )
                         )

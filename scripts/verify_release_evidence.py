@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import stat
+import sys
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_MAX_FILE_BYTES = 512 * 1024 * 1024
+_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def canonical_json_bytes(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def normalize_relative_path(value: Any) -> str:
+    raw = str(value).replace("\\", "/")
+    if not raw or raw.startswith("/") or _WINDOWS_DRIVE_RE.match(raw):
+        raise ValueError(f"Path must be relative: {value!r}.")
+    path = PurePosixPath(raw)
+    if any(part in {"", ".", ".."} for part in path.parts):
+        raise ValueError(f"Unsafe path component: {value!r}.")
+    return path.as_posix()
+
+
+def _safe_local_path(root: Path, value: Any) -> Path:
+    relative = normalize_relative_path(value)
+    path = (root / relative).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Path escapes corpus root: {relative!r}.") from exc
+    return path
+
+
+def _annotation_semantics(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "state": str(raw.get("state", "draft")),
+        "annotator_id": raw.get("annotator_id"),
+        "reviewer_id": raw.get("reviewer_id"),
+        "adjudicator_id": raw.get("adjudicator_id"),
+        "secondary_annotator_id": raw.get("secondary_annotator_id"),
+        "tool_name": raw.get("tool_name"),
+        "tool_version": raw.get("tool_version"),
+        "policy_version": str(raw.get("policy_version", "")),
+        "agreement_score": raw.get("agreement_score"),
+        "adjudication_required": bool(raw.get("adjudication_required", False)),
+        "adjudication_complete": bool(raw.get("adjudication_complete", False)),
+        "notes": str(raw.get("notes", "")),
+    }
+
+
+def _content_root(payload: dict[str, Any], records: list[dict[str, Any]]) -> str:
+    unique: dict[str, dict[str, Any]] = {}
+    for raw in records:
+        record = {
+            "path": normalize_relative_path(raw["path"]),
+            "size_bytes": raw.get("size_bytes"),
+            "sha256": str(raw["sha256"]).lower(),
+            "kind": str(raw.get("kind", "artifact")),
+        }
+        previous = unique.get(record["path"])
+        if previous is not None and previous != record:
+            raise ValueError(f"Conflicting content path: {record['path']!r}.")
+        unique[record["path"]] = record
+    ordered = sorted(unique.values(), key=lambda item: (item["path"], item["kind"]))
+    return sha256_bytes(
+        canonical_json_bytes(
+            {
+                "schema_version": 1,
+                "canonical_manifest_sha256": sha256_bytes(canonical_json_bytes(payload)),
+                "files": ordered,
+            }
+        )
+    )
+
+
+def verify_corpus(path: Path) -> dict[str, Any]:
+    failures: list[str] = []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return {"valid": False, "kind": "corpus", "failures": [f"Invalid JSON: {exc}"]}
+    if not isinstance(raw, dict) or int(raw.get("schema_version", 0) or 0) != 2:
+        return {
+            "valid": False,
+            "kind": "corpus",
+            "failures": ["Release corpus must use schema v2."],
+        }
+    root = path.resolve().parent
+    semantic_samples: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    for sample in sorted(raw.get("samples", []), key=lambda item: str(item.get("sample_id", ""))):
+        if not isinstance(sample, dict):
+            failures.append("Corpus contains a non-object sample.")
+            continue
+        try:
+            audio_path = _safe_local_path(root, sample.get("audio_path"))
+            reference_path = _safe_local_path(root, sample.get("reference_path"))
+        except ValueError as exc:
+            failures.append(str(exc))
+            continue
+        actual: dict[str, tuple[str, int]] = {}
+        for kind, local_path, digest_key, size_key in (
+            ("audio", audio_path, "audio_sha256", "audio_size_bytes"),
+            ("reference", reference_path, "reference_sha256", "reference_size_bytes"),
+        ):
+            if not local_path.is_file() or local_path.is_symlink():
+                failures.append(f"Missing {kind}: {local_path}")
+                continue
+            digest = sha256_file(local_path)
+            size = local_path.stat().st_size
+            actual[kind] = (digest, size)
+            if digest != sample.get(digest_key):
+                failures.append(f"{kind} SHA-256 mismatch for {sample.get('sample_id')!r}.")
+            if size != sample.get(size_key):
+                failures.append(f"{kind} byte-size mismatch for {sample.get('sample_id')!r}.")
+        audio_digest, audio_size = actual.get(
+            "audio",
+            (str(sample.get("audio_sha256", "")), sample.get("audio_size_bytes")),
+        )
+        reference_digest, reference_size = actual.get(
+            "reference",
+            (str(sample.get("reference_sha256", "")), sample.get("reference_size_bytes")),
+        )
+        semantic_samples.append(
+            {
+                "sample_id": str(sample.get("sample_id", "")),
+                "audio_path": normalize_relative_path(sample.get("audio_path")),
+                "reference_path": normalize_relative_path(sample.get("reference_path")),
+                "audio_sha256": audio_digest,
+                "reference_sha256": reference_digest,
+                "reference_schema_version": sample.get("reference_schema_version"),
+                "language": str(sample.get("language", "auto")),
+                "duration_seconds": float(sample.get("duration_seconds", 0.0)),
+                "split": str(sample.get("split", "")),
+                "source_group_id": sample.get("source_group_id"),
+                "speaker_group_ids": sorted({str(item) for item in sample.get("speaker_group_ids", [])}),
+                "tags": sorted({str(item) for item in sample.get("tags", [])}),
+                "expected_speakers": sample.get("expected_speakers"),
+                "contains_music": bool(sample.get("contains_music", False)),
+                "contains_code_switching": bool(sample.get("contains_code_switching", False)),
+                "difficulty": str(sample.get("difficulty", "medium")),
+                "annotation": _annotation_semantics(sample.get("annotation")),
+                "audio_size_bytes": audio_size,
+                "reference_size_bytes": reference_size,
+                "license_record_id": sample.get("license_record_id"),
+                "consent_record_id": sample.get("consent_record_id"),
+                "metadata": dict(sample.get("metadata", {})),
+            }
+        )
+        records.extend(
+            (
+                {
+                    "path": sample.get("audio_path"),
+                    "size_bytes": audio_size,
+                    "sha256": audio_digest,
+                    "kind": "audio",
+                },
+                {
+                    "path": sample.get("reference_path"),
+                    "size_bytes": reference_size,
+                    "sha256": reference_digest,
+                    "kind": "reference",
+                },
+            )
+        )
+    for kind, path_key, digest_key in (
+        ("annotation_guide", "annotation_guide_path", "annotation_guide_digest"),
+        ("normalization_policy", "normalization_policy_path", "normalization_policy_digest"),
+        ("data_governance", "data_governance_path", "data_governance_digest"),
+    ):
+        value = raw.get(path_key)
+        digest = raw.get(digest_key)
+        if not value or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            failures.append(f"Missing or invalid {kind} path/digest.")
+            continue
+        try:
+            local_path = _safe_local_path(root, value)
+        except ValueError as exc:
+            failures.append(str(exc))
+            continue
+        if not local_path.is_file() or local_path.is_symlink():
+            failures.append(f"Missing {kind}: {local_path}")
+            continue
+        actual_digest = sha256_file(local_path)
+        if actual_digest != digest:
+            failures.append(f"{kind} SHA-256 mismatch.")
+        records.append(
+            {
+                "path": value,
+                "size_bytes": local_path.stat().st_size,
+                "sha256": actual_digest,
+                "kind": kind,
+            }
+        )
+    semantic_payload = {
+        "schema_version": 2,
+        "corpus_id": str(raw.get("corpus_id", "")),
+        "corpus_version": str(raw.get("corpus_version", "")),
+        "description": str(raw.get("description", "")),
+        "annotation_policy_version": str(raw.get("annotation_policy_version", "")),
+        "normalization_policy_version": str(raw.get("normalization_policy_version", "")),
+        "state": str(raw.get("state", "draft")),
+        "tier1_languages": sorted({str(item) for item in raw.get("tier1_languages", [])}),
+        "corpus_revision": str(raw.get("corpus_revision", "")),
+        "frozen_at_utc": raw.get("frozen_at_utc"),
+        "annotation_guide_path": raw.get("annotation_guide_path"),
+        "normalization_policy_path": raw.get("normalization_policy_path"),
+        "data_governance_path": raw.get("data_governance_path"),
+        "metadata": dict(raw.get("metadata", {})),
+        "samples": semantic_samples,
+    }
+    try:
+        root_sha256 = _content_root(semantic_payload, records)
+    except Exception as exc:
+        failures.append(f"Could not calculate corpus root: {exc}")
+        root_sha256 = None
+    if raw.get("state") != "frozen":
+        failures.append("Corpus is not frozen.")
+    if not raw.get("corpus_revision") or not raw.get("frozen_at_utc"):
+        failures.append("Corpus revision/freeze provenance is incomplete.")
+    return {
+        "valid": not failures,
+        "kind": "corpus",
+        "root_sha256": root_sha256,
+        "manifest_sha256": sha256_bytes(canonical_json_bytes(semantic_payload)),
+        "sample_count": len(semantic_samples),
+        "failures": failures,
+    }
+
+
+def _baseline_content_hash(root: Path, metadata_path: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(item for item in root.rglob("*") if item.is_file() and item != metadata_path):
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(path.stat().st_size.to_bytes(8, "big"))
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_baseline(root: Path) -> dict[str, Any]:
+    failures: list[str] = []
+    metadata_path = root / "baseline_metadata.json"
+    run_path = root / "run.json"
+    if not metadata_path.is_file() or not run_path.is_file():
+        return {
+            "valid": False,
+            "kind": "baseline",
+            "failures": ["baseline_metadata.json or run.json is missing."],
+        }
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    actual = _baseline_content_hash(root, metadata_path)
+    if actual != metadata.get("source_content_sha256"):
+        failures.append("Baseline directory hash mismatch.")
+    for metadata_key, run_key in (
+        ("corpus_root_sha256", "corpus_identity"),
+        ("corpus_revision", "corpus_revision"),
+        ("normalization_policy_digest", "normalization_policy_digest"),
+        ("annotation_guide_digest", "annotation_guide_digest"),
+        ("data_governance_digest", "data_governance_digest"),
+    ):
+        if metadata.get(metadata_key) != run.get(run_key):
+            failures.append(f"Baseline identity link mismatch: {metadata_key}.")
+    return {"valid": not failures, "kind": "baseline", "failures": failures}
+
+
+def verify_bundle(path: Path) -> dict[str, Any]:
+    failures: list[str] = []
+    manifest: dict[str, Any] = {}
+    with zipfile.ZipFile(path) as archive:
+        infos = archive.infolist()
+        names = [item.filename for item in infos]
+        if len(names) != len(set(names)):
+            failures.append("ZIP contains duplicate paths.")
+        total = 0
+        for info in infos:
+            pure = PurePosixPath(info.filename)
+            if pure.is_absolute() or ".." in pure.parts or "\\" in info.filename:
+                failures.append(f"Unsafe ZIP path: {info.filename}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                failures.append(f"ZIP symlink: {info.filename}")
+            if info.file_size > _MAX_FILE_BYTES:
+                failures.append(f"Oversized ZIP member: {info.filename}")
+            total += info.file_size
+            if info.compress_size and info.file_size / info.compress_size > 1_000:
+                failures.append(f"Suspicious compression ratio: {info.filename}")
+        if total > _MAX_TOTAL_BYTES:
+            failures.append("ZIP exceeds the uncompressed evidence limit.")
+        if "evidence_manifest.json" not in names:
+            failures.append("evidence_manifest.json is missing.")
+        else:
+            try:
+                manifest = json.loads(archive.read("evidence_manifest.json"))
+            except Exception as exc:
+                failures.append(f"Invalid evidence manifest: {exc}")
+        records = manifest.get("files", []) if isinstance(manifest, dict) else []
+        record_names: list[str] = []
+        for record in records if isinstance(records, list) else []:
+            name = str(record.get("path", ""))
+            record_names.append(name)
+            if name not in names:
+                failures.append(f"Missing evidence member: {name}")
+                continue
+            data = archive.read(name)
+            if len(data) != int(record.get("size_bytes", -1)):
+                failures.append(f"Evidence size mismatch: {name}")
+            if sha256_bytes(data) != record.get("sha256"):
+                failures.append(f"Evidence SHA-256 mismatch: {name}")
+        if len(record_names) != len(set(record_names)):
+            failures.append("Duplicate evidence ledger paths.")
+        unexpected = sorted(set(names) - set(record_names) - {"evidence_manifest.json"})
+        if unexpected:
+            failures.append(f"Unmanifested evidence members: {unexpected}")
+        if "closure_verdict.json" not in record_names:
+            failures.append("closure_verdict.json is missing.")
+    return {
+        "valid": not failures,
+        "kind": "evidence_bundle",
+        "sha256": sha256_file(path),
+        "privacy_mode": manifest.get("privacy_mode") if isinstance(manifest, dict) else None,
+        "failures": failures,
+    }
+
+
+def verify(path: Path) -> dict[str, Any]:
+    resolved = path.expanduser().resolve()
+    if resolved.is_file() and resolved.suffix.lower() == ".zip":
+        return verify_bundle(resolved)
+    if resolved.is_dir() and (resolved / "baseline_metadata.json").is_file():
+        return verify_baseline(resolved)
+    if resolved.is_file() and resolved.suffix.lower() == ".json":
+        return verify_corpus(resolved)
+    return {"valid": False, "kind": "unknown", "failures": ["Unsupported evidence path."]}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Dependency-light verifier for Numen release corpus, baseline, or evidence ZIP."
+    )
+    parser.add_argument("path")
+    args = parser.parse_args(argv)
+    result = verify(Path(args.path))
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if result.get("valid") else 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

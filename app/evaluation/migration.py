@@ -182,6 +182,8 @@ def migrate_corpus_to_v2(
                     policy_version=annotation_policy_version,
                     notes="Machine migration only; independent human review is required.",
                 ),
+                audio_size_bytes=(source_audio_path.stat().st_size if source_audio_path.is_file() else None),
+                reference_size_bytes=destination_reference_path.stat().st_size,
                 metadata={
                     **sample.metadata,
                     "migrated_from_schema_version": source.schema_version,
@@ -205,6 +207,7 @@ def migrate_corpus_to_v2(
         normalization_policy_version=normalization_policy_version,
         state=CorpusState.DRAFT,
         tier1_languages=source.tier1_languages,
+        corpus_revision="draft-unfrozen",
     )
     save_corpus_manifest(destination_path, migrated)
     return migrated

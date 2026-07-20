@@ -6,7 +6,13 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from app.evaluation.identity import semantic_identity, sha256_file
+from app.evaluation.identity import (
+    CorpusRevisionV2,
+    content_addressed_root,
+    normalize_relative_path,
+    semantic_identity,
+    sha256_file,
+)
 from app.storage.manifest import now_utc_iso, write_json
 
 LEGACY_CORPUS_SCHEMA_VERSION = 1
@@ -56,12 +62,16 @@ class AnnotationRecord:
     annotator_id: str | None = None
     reviewer_id: str | None = None
     adjudicator_id: str | None = None
+    secondary_annotator_id: str | None = None
     annotated_at_utc: str | None = None
     reviewed_at_utc: str | None = None
     frozen_at_utc: str | None = None
     tool_name: str | None = None
     tool_version: str | None = None
     policy_version: str = ""
+    agreement_score: float | None = None
+    adjudication_required: bool = False
+    adjudication_complete: bool = False
     notes: str = ""
 
     @classmethod
@@ -74,12 +84,16 @@ class AnnotationRecord:
                     "annotator_id",
                     "reviewer_id",
                     "adjudicator_id",
+                    "secondary_annotator_id",
                     "annotated_at_utc",
                     "reviewed_at_utc",
                     "frozen_at_utc",
                     "tool_name",
                     "tool_version",
                     "policy_version",
+                    "agreement_score",
+                    "adjudication_required",
+                    "adjudication_complete",
                     "notes",
                 },
                 "annotation",
@@ -89,12 +103,18 @@ class AnnotationRecord:
             annotator_id=_optional_string(payload.get("annotator_id")),
             reviewer_id=_optional_string(payload.get("reviewer_id")),
             adjudicator_id=_optional_string(payload.get("adjudicator_id")),
+            secondary_annotator_id=_optional_string(payload.get("secondary_annotator_id")),
             annotated_at_utc=_optional_string(payload.get("annotated_at_utc")),
             reviewed_at_utc=_optional_string(payload.get("reviewed_at_utc")),
             frozen_at_utc=_optional_string(payload.get("frozen_at_utc")),
             tool_name=_optional_string(payload.get("tool_name")),
             tool_version=_optional_string(payload.get("tool_version")),
             policy_version=str(payload.get("policy_version", "")),
+            agreement_score=(
+                None if payload.get("agreement_score") is None else float(payload["agreement_score"])
+            ),
+            adjudication_required=bool(payload.get("adjudication_required", False)),
+            adjudication_complete=bool(payload.get("adjudication_complete", False)),
             notes=str(payload.get("notes", "")),
         )
 
@@ -104,12 +124,16 @@ class AnnotationRecord:
             "annotator_id": self.annotator_id,
             "reviewer_id": self.reviewer_id,
             "adjudicator_id": self.adjudicator_id,
+            "secondary_annotator_id": self.secondary_annotator_id,
             "annotated_at_utc": self.annotated_at_utc,
             "reviewed_at_utc": self.reviewed_at_utc,
             "frozen_at_utc": self.frozen_at_utc,
             "tool_name": self.tool_name,
             "tool_version": self.tool_version,
             "policy_version": self.policy_version,
+            "agreement_score": self.agreement_score,
+            "adjudication_required": self.adjudication_required,
+            "adjudication_complete": self.adjudication_complete,
             "notes": self.notes,
         }
 
@@ -121,9 +145,13 @@ class AnnotationRecord:
             "annotator_id": self.annotator_id,
             "reviewer_id": self.reviewer_id,
             "adjudicator_id": self.adjudicator_id,
+            "secondary_annotator_id": self.secondary_annotator_id,
             "tool_name": self.tool_name,
             "tool_version": self.tool_version,
             "policy_version": self.policy_version,
+            "agreement_score": self.agreement_score,
+            "adjudication_required": self.adjudication_required,
+            "adjudication_complete": self.adjudication_complete,
             "notes": self.notes,
         }
 
@@ -152,6 +180,10 @@ class BenchmarkSample:
     source_group_id: str | None = None
     speaker_group_ids: tuple[str, ...] = ()
     annotation: AnnotationRecord | None = None
+    audio_size_bytes: int | None = None
+    reference_size_bytes: int | None = None
+    license_record_id: str | None = None
+    consent_record_id: str | None = None
 
     @classmethod
     def from_dict(
@@ -199,6 +231,10 @@ class BenchmarkSample:
                     "contains_code_switching",
                     "difficulty",
                     "annotation",
+                    "audio_size_bytes",
+                    "reference_size_bytes",
+                    "license_record_id",
+                    "consent_record_id",
                     "metadata",
                 },
                 "corpus sample",
@@ -242,6 +278,14 @@ class BenchmarkSample:
                     strict=schema_version == CORPUS_SCHEMA_VERSION,
                 )
             ),
+            audio_size_bytes=(
+                None if payload.get("audio_size_bytes") is None else int(payload["audio_size_bytes"])
+            ),
+            reference_size_bytes=(
+                None if payload.get("reference_size_bytes") is None else int(payload["reference_size_bytes"])
+            ),
+            license_record_id=_optional_string(payload.get("license_record_id")),
+            consent_record_id=_optional_string(payload.get("consent_record_id")),
         )
 
     def to_dict(self, *, schema_version: int | None = None) -> dict[str, Any]:
@@ -271,6 +315,10 @@ class BenchmarkSample:
                     "source_group_id": self.source_group_id,
                     "speaker_group_ids": list(self.speaker_group_ids),
                     "annotation": None if self.annotation is None else self.annotation.to_dict(),
+                    "audio_size_bytes": self.audio_size_bytes,
+                    "reference_size_bytes": self.reference_size_bytes,
+                    "license_record_id": self.license_record_id,
+                    "consent_record_id": self.consent_record_id,
                 }
             )
         return payload
@@ -286,8 +334,8 @@ class BenchmarkSample:
             return self.to_dict(schema_version=schema_version)
         return {
             "sample_id": self.sample_id,
-            "audio_path": self.audio_path,
-            "reference_path": self.reference_path,
+            "audio_path": normalize_relative_path(self.audio_path),
+            "reference_path": normalize_relative_path(self.reference_path),
             "audio_sha256": actual_audio_sha256 or self.audio_sha256,
             "reference_sha256": actual_reference_sha256 or self.reference_sha256,
             "reference_schema_version": self.reference_schema_version,
@@ -302,6 +350,10 @@ class BenchmarkSample:
             "contains_code_switching": self.contains_code_switching,
             "difficulty": self.difficulty.value,
             "annotation": None if self.annotation is None else self.annotation.semantic_dict(),
+            "audio_size_bytes": self.audio_size_bytes,
+            "reference_size_bytes": self.reference_size_bytes,
+            "license_record_id": self.license_record_id,
+            "consent_record_id": self.consent_record_id,
             "metadata": self.metadata,
         }
 
@@ -320,6 +372,14 @@ class CorpusManifest:
     normalization_policy_version: str = ""
     state: CorpusState = CorpusState.DRAFT
     tier1_languages: tuple[str, ...] = ()
+    corpus_revision: str = ""
+    frozen_at_utc: str | None = None
+    annotation_guide_path: str | None = None
+    annotation_guide_digest: str | None = None
+    normalization_policy_path: str | None = None
+    normalization_policy_digest: str | None = None
+    data_governance_path: str | None = None
+    data_governance_digest: str | None = None
     _manifest_path: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -355,6 +415,14 @@ class CorpusManifest:
                     "normalization_policy_version",
                     "state",
                     "tier1_languages",
+                    "corpus_revision",
+                    "frozen_at_utc",
+                    "annotation_guide_path",
+                    "annotation_guide_digest",
+                    "normalization_policy_path",
+                    "normalization_policy_digest",
+                    "data_governance_path",
+                    "data_governance_digest",
                     "samples",
                 },
                 "corpus manifest",
@@ -378,6 +446,14 @@ class CorpusManifest:
             normalization_policy_version=str(payload.get("normalization_policy_version", "")),
             state=CorpusState(str(payload.get("state", CorpusState.DRAFT.value))),
             tier1_languages=tuple(sorted({str(item) for item in payload.get("tier1_languages", [])})),
+            corpus_revision=str(payload.get("corpus_revision", "")),
+            frozen_at_utc=_optional_string(payload.get("frozen_at_utc")),
+            annotation_guide_path=_optional_string(payload.get("annotation_guide_path")),
+            annotation_guide_digest=_optional_string(payload.get("annotation_guide_digest")),
+            normalization_policy_path=_optional_string(payload.get("normalization_policy_path")),
+            normalization_policy_digest=_optional_string(payload.get("normalization_policy_digest")),
+            data_governance_path=_optional_string(payload.get("data_governance_path")),
+            data_governance_digest=_optional_string(payload.get("data_governance_digest")),
         )
 
     @property
@@ -401,64 +477,153 @@ class CorpusManifest:
                     "normalization_policy_version": self.normalization_policy_version,
                     "state": self.state.value,
                     "tier1_languages": list(self.tier1_languages),
+                    "corpus_revision": self.corpus_revision,
+                    "frozen_at_utc": self.frozen_at_utc,
+                    "annotation_guide_path": self.annotation_guide_path,
+                    "annotation_guide_digest": self.annotation_guide_digest,
+                    "normalization_policy_path": self.normalization_policy_path,
+                    "normalization_policy_digest": self.normalization_policy_digest,
+                    "data_governance_path": self.data_governance_path,
+                    "data_governance_digest": self.data_governance_digest,
                 }
             )
         return payload
 
-    def _semantic_payload(self, *, use_actual_files: bool) -> dict[str, Any]:
+    def _semantic_payload(self, *, use_actual_files: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if self.schema_version == LEGACY_CORPUS_SCHEMA_VERSION:
-            return {
-                "schema_version": self.schema_version,
-                "corpus_id": self.corpus_id,
-                "corpus_version": self.corpus_version,
-                "metadata": self.metadata,
-                "samples": [
-                    sample.semantic_dict(schema_version=self.schema_version)
-                    for sample in sorted(self.samples, key=lambda item: item.sample_id)
-                ],
-            }
+            return (
+                {
+                    "schema_version": self.schema_version,
+                    "corpus_id": self.corpus_id,
+                    "corpus_version": self.corpus_version,
+                    "metadata": self.metadata,
+                    "samples": [
+                        sample.semantic_dict(schema_version=self.schema_version)
+                        for sample in sorted(self.samples, key=lambda item: item.sample_id)
+                    ],
+                },
+                [],
+            )
         root = None
         if use_actual_files and self._manifest_path:
             root = Path(self._manifest_path).expanduser().resolve().parent
         samples: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
         for sample in sorted(self.samples, key=lambda item: item.sample_id):
             actual_audio: str | None = None
             actual_reference: str | None = None
+            actual_audio_size = sample.audio_size_bytes
+            actual_reference_size = sample.reference_size_bytes
             if root is not None:
-                audio = (root / sample.audio_path).resolve()
-                reference = (root / sample.reference_path).resolve()
+                audio = (root / normalize_relative_path(sample.audio_path)).resolve()
+                reference = (root / normalize_relative_path(sample.reference_path)).resolve()
                 if audio.is_file():
                     actual_audio = sha256_file(audio)
+                    actual_audio_size = audio.stat().st_size
                 if reference.is_file():
                     actual_reference = sha256_file(reference)
-            samples.append(
-                sample.semantic_dict(
-                    schema_version=self.schema_version,
-                    actual_audio_sha256=actual_audio,
-                    actual_reference_sha256=actual_reference,
+                    actual_reference_size = reference.stat().st_size
+            semantic_sample = sample.semantic_dict(
+                schema_version=self.schema_version,
+                actual_audio_sha256=actual_audio,
+                actual_reference_sha256=actual_reference,
+            )
+            semantic_sample["audio_size_bytes"] = actual_audio_size
+            semantic_sample["reference_size_bytes"] = actual_reference_size
+            samples.append(semantic_sample)
+            records.extend(
+                (
+                    {
+                        "path": normalize_relative_path(sample.audio_path),
+                        "size_bytes": actual_audio_size,
+                        "sha256": actual_audio or sample.audio_sha256,
+                        "kind": "audio",
+                    },
+                    {
+                        "path": normalize_relative_path(sample.reference_path),
+                        "size_bytes": actual_reference_size,
+                        "sha256": actual_reference or sample.reference_sha256,
+                        "kind": "reference",
+                    },
                 )
             )
-        return {
+        support_fields = (
+            (
+                "annotation_guide",
+                self.annotation_guide_path,
+                self.annotation_guide_digest,
+            ),
+            (
+                "normalization_policy",
+                self.normalization_policy_path,
+                self.normalization_policy_digest,
+            ),
+            (
+                "data_governance",
+                self.data_governance_path,
+                self.data_governance_digest,
+            ),
+        )
+        for kind, raw_path, declared_digest in support_fields:
+            if raw_path is None or declared_digest is None:
+                continue
+            path = normalize_relative_path(raw_path)
+            digest = declared_digest
+            size: int | None = None
+            if root is not None:
+                resolved = (root / path).resolve()
+                if resolved.is_file():
+                    digest = sha256_file(resolved)
+                    size = resolved.stat().st_size
+            records.append({"path": path, "size_bytes": size, "sha256": digest, "kind": kind})
+        payload = {
             "schema_version": self.schema_version,
             "corpus_id": self.corpus_id,
             "corpus_version": self.corpus_version,
+            "description": self.description,
             "annotation_policy_version": self.annotation_policy_version,
             "normalization_policy_version": self.normalization_policy_version,
             "state": self.state.value,
             "tier1_languages": list(self.tier1_languages),
+            "corpus_revision": self.corpus_revision,
+            "frozen_at_utc": self.frozen_at_utc,
+            "annotation_guide_path": self.annotation_guide_path,
+            "normalization_policy_path": self.normalization_policy_path,
+            "data_governance_path": self.data_governance_path,
             "metadata": self.metadata,
             "samples": samples,
         }
+        return payload, records
 
     @property
     def declared_identity(self) -> str:
-        return semantic_identity(self._semantic_payload(use_actual_files=False))
+        payload, records = self._semantic_payload(use_actual_files=False)
+        if self.is_legacy:
+            return semantic_identity(payload)
+        return content_addressed_root(payload, records)
 
     @property
     def identity(self) -> str:
         """Content-aware for v2 manifests loaded from disk; semantic for legacy data."""
 
-        return semantic_identity(self._semantic_payload(use_actual_files=True))
+        payload, records = self._semantic_payload(use_actual_files=True)
+        if self.is_legacy:
+            return semantic_identity(payload)
+        return content_addressed_root(payload, records)
+
+    @property
+    def revision_record(self) -> CorpusRevisionV2:
+        payload, _ = self._semantic_payload(use_actual_files=False)
+        return CorpusRevisionV2(
+            corpus_id=self.corpus_id,
+            revision=self.corpus_revision,
+            manifest_sha256=semantic_identity(payload),
+            root_sha256=self.identity,
+            normalization_digest=self.normalization_policy_digest,
+            annotation_guide_digest=self.annotation_guide_digest,
+            data_governance_digest=self.data_governance_digest,
+            frozen_at_utc=self.frozen_at_utc,
+        )
 
 
 def load_corpus_manifest(path: Path | str) -> CorpusManifest:

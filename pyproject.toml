@@ -4,6 +4,12 @@ version = "2.0.0"
 description = "Local professional audio/video transcriber based on faster-whisper"
 requires-python = ">=3.12"
 
+[project.optional-dependencies]
+evaluation = [
+  "pyannote.metrics>=4.0,<5.0",
+  "meeteval==0.4.3",
+]
+
 [tool.ruff]
 line-length = 110
 target-version = "py312"

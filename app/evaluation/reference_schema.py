@@ -9,6 +9,9 @@ from app.storage.manifest import write_json
 
 LEGACY_REFERENCE_SCHEMA_VERSION = 1
 REFERENCE_SCHEMA_VERSION = 2
+REFERENCE_REVIEW_COMPONENTS = frozenset(
+    {"text", "segments", "words", "speakers", "silence", "boundaries", "challenges"}
+)
 
 
 def _reject_unknown(payload: dict[str, Any], allowed: set[str], context: str) -> None:
@@ -112,6 +115,14 @@ class ReferenceProvenance:
     source_revision: str | None = None
     annotation_tool: str | None = None
     annotation_tool_version: str | None = None
+    annotation_state: str = "draft"
+    annotator_id: str | None = None
+    reviewer_id: str | None = None
+    adjudicator_id: str | None = None
+    reviewed_components: tuple[str, ...] = ()
+    annotation_guide_digest: str | None = None
+    normalization_policy_digest: str | None = None
+    automated_transcript_used: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -130,6 +141,14 @@ class ReferenceProvenance:
                     "source_revision",
                     "annotation_tool",
                     "annotation_tool_version",
+                    "annotation_state",
+                    "annotator_id",
+                    "reviewer_id",
+                    "adjudicator_id",
+                    "reviewed_components",
+                    "annotation_guide_digest",
+                    "normalization_policy_digest",
+                    "automated_transcript_used",
                     "metadata",
                 },
                 "reference provenance",
@@ -140,6 +159,14 @@ class ReferenceProvenance:
             source_revision=_optional_text(payload.get("source_revision")),
             annotation_tool=_optional_text(payload.get("annotation_tool")),
             annotation_tool_version=_optional_text(payload.get("annotation_tool_version")),
+            annotation_state=str(payload.get("annotation_state", "draft")),
+            annotator_id=_optional_text(payload.get("annotator_id")),
+            reviewer_id=_optional_text(payload.get("reviewer_id")),
+            adjudicator_id=_optional_text(payload.get("adjudicator_id")),
+            reviewed_components=tuple(sorted({str(item) for item in payload.get("reviewed_components", [])})),
+            annotation_guide_digest=_optional_text(payload.get("annotation_guide_digest")),
+            normalization_policy_digest=_optional_text(payload.get("normalization_policy_digest")),
+            automated_transcript_used=bool(payload.get("automated_transcript_used", False)),
             metadata=dict(payload.get("metadata", {})),
         )
 
@@ -150,6 +177,14 @@ class ReferenceProvenance:
             "source_revision": self.source_revision,
             "annotation_tool": self.annotation_tool,
             "annotation_tool_version": self.annotation_tool_version,
+            "annotation_state": self.annotation_state,
+            "annotator_id": self.annotator_id,
+            "reviewer_id": self.reviewer_id,
+            "adjudicator_id": self.adjudicator_id,
+            "reviewed_components": list(self.reviewed_components),
+            "annotation_guide_digest": self.annotation_guide_digest,
+            "normalization_policy_digest": self.normalization_policy_digest,
+            "automated_transcript_used": self.automated_transcript_used,
             "metadata": self.metadata,
         }
 
@@ -361,6 +396,19 @@ def validate_reference_contract(reference: BenchmarkReference) -> None:
             raise ValueError("Reference schema v2 requires annotation_policy_version.")
         if not reference.provenance.normalization_policy_version:
             raise ValueError("Reference schema v2 requires normalization_policy_version.")
+        unknown_components = sorted(
+            set(reference.provenance.reviewed_components) - REFERENCE_REVIEW_COMPONENTS
+        )
+        if unknown_components:
+            raise ValueError(f"Unknown reviewed reference components: {unknown_components}.")
+        if reference.provenance.annotation_state not in {"draft", "reviewed", "frozen"}:
+            raise ValueError("Reference annotation_state must be draft, reviewed, or frozen.")
+        if reference.provenance.annotation_state in {"reviewed", "frozen"} and (
+            not reference.provenance.annotator_id
+            or not reference.provenance.reviewer_id
+            or reference.provenance.annotator_id == reference.provenance.reviewer_id
+        ):
+            raise ValueError("Reviewed reference provenance requires distinct annotator and reviewer IDs.")
     identifiers: list[str] = []
     for segment in reference.segments:
         if reference.schema_version == REFERENCE_SCHEMA_VERSION and not segment.segment_id:
@@ -428,6 +476,7 @@ __all__ = [
     "ChallengeLabel",
     "LEGACY_REFERENCE_SCHEMA_VERSION",
     "REFERENCE_SCHEMA_VERSION",
+    "REFERENCE_REVIEW_COMPONENTS",
     "ReferenceProvenance",
     "ReferenceRegion",
     "ReferenceSegment",

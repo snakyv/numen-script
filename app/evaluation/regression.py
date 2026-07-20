@@ -17,14 +17,30 @@ class RegressionRules:
     max_harmful_repair_rate_delta: float
     max_hallucinated_words_per_silence_minute_delta: float
     min_short_utterance_recall_delta: float
+    max_p95_wall_ratio: float | None = None
     max_failed_samples: int = 0
     require_reference_metrics: bool = True
     critical_buckets: tuple[str, ...] = ()
     max_critical_bucket_wer_delta: float = 0.0
+    max_critical_bucket_cer_delta: float = 0.0
     required_metrics: tuple[str, ...] = ()
     require_qualified_runs: bool = False
     fail_closed: bool = True
     allow_source_change: bool = False
+    require_complete_pairing: bool = True
+    bootstrap_resamples: int = 0
+    bootstrap_seed: int = 20_260_720
+    bootstrap_block_size: int = 1
+    confidence_level: float = 0.95
+    require_confidence_bounds: bool = False
+    noninferiority_margins: dict[str, float] = field(default_factory=dict)
+    confidence_metrics: tuple[str, ...] = ()
+    max_metric_deltas: dict[str, float] = field(default_factory=dict)
+    min_metric_deltas: dict[str, float] = field(default_factory=dict)
+    required_repeat_count: int = 1
+    require_cold_run: bool = False
+    check_quality: bool = True
+    check_performance: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -33,6 +49,9 @@ class RegressionRules:
             max_wer_delta=float(payload["max_wer_delta"]),
             max_cer_delta=float(payload["max_cer_delta"]),
             max_rtf_ratio=float(payload["max_rtf_ratio"]),
+            max_p95_wall_ratio=(
+                None if payload.get("max_p95_wall_ratio") is None else float(payload["max_p95_wall_ratio"])
+            ),
             max_harmful_repair_rate_delta=float(payload["max_harmful_repair_rate_delta"]),
             max_hallucinated_words_per_silence_minute_delta=float(
                 payload["max_hallucinated_words_per_silence_minute_delta"]
@@ -42,10 +61,32 @@ class RegressionRules:
             require_reference_metrics=bool(payload.get("require_reference_metrics", True)),
             critical_buckets=tuple(str(item) for item in payload.get("critical_buckets", [])),
             max_critical_bucket_wer_delta=float(payload.get("max_critical_bucket_wer_delta", 0.0)),
+            max_critical_bucket_cer_delta=float(payload.get("max_critical_bucket_cer_delta", 0.0)),
             required_metrics=tuple(str(item) for item in payload.get("required_metrics", [])),
             require_qualified_runs=bool(payload.get("require_qualified_runs", False)),
             fail_closed=bool(payload.get("fail_closed", True)),
             allow_source_change=bool(payload.get("allow_source_change", False)),
+            require_complete_pairing=bool(payload.get("require_complete_pairing", True)),
+            bootstrap_resamples=int(payload.get("bootstrap_resamples", 0)),
+            bootstrap_seed=int(payload.get("bootstrap_seed", 20_260_720)),
+            bootstrap_block_size=int(payload.get("bootstrap_block_size", 1)),
+            confidence_level=float(payload.get("confidence_level", 0.95)),
+            require_confidence_bounds=bool(payload.get("require_confidence_bounds", False)),
+            noninferiority_margins={
+                str(key): float(value)
+                for key, value in dict(payload.get("noninferiority_margins", {})).items()
+            },
+            confidence_metrics=tuple(str(item) for item in payload.get("confidence_metrics", [])),
+            max_metric_deltas={
+                str(key): float(value) for key, value in dict(payload.get("max_metric_deltas", {})).items()
+            },
+            min_metric_deltas={
+                str(key): float(value) for key, value in dict(payload.get("min_metric_deltas", {})).items()
+            },
+            required_repeat_count=int(payload.get("required_repeat_count", 1)),
+            require_cold_run=bool(payload.get("require_cold_run", False)),
+            check_quality=bool(payload.get("check_quality", True)),
+            check_performance=bool(payload.get("check_performance", True)),
             metadata=dict(payload.get("metadata", {})),
         )
 
@@ -53,6 +94,7 @@ class RegressionRules:
         payload = asdict(self)
         payload["critical_buckets"] = list(self.critical_buckets)
         payload["required_metrics"] = list(self.required_metrics)
+        payload["confidence_metrics"] = list(self.confidence_metrics)
         return payload
 
 
@@ -81,6 +123,8 @@ def evaluate_regression_gate(
     baseline_path: Path | str,
     candidate_path: Path | str,
     rules: RegressionRules,
+    *,
+    repeat_evidence: dict[str, Any] | None = None,
 ) -> RegressionGateResult:
     from app.storage.manifest import read_json
 
@@ -88,11 +132,25 @@ def evaluate_regression_gate(
         baseline_path,
         candidate_path,
         allow_source_change=rules.allow_source_change,
+        bootstrap_resamples=rules.bootstrap_resamples,
+        bootstrap_seed=rules.bootstrap_seed,
+        bootstrap_block_size=rules.bootstrap_block_size,
+        confidence_level=rules.confidence_level,
+        noninferiority_margins=rules.noninferiority_margins,
+        critical_buckets=rules.critical_buckets,
     )
     baseline = read_json(Path(baseline_path))
     candidate = read_json(Path(candidate_path))
     deltas = comparison["aggregate_deltas"]
     violations: list[str] = []
+
+    pairing = comparison.get("pairing", {})
+    if rules.require_complete_pairing and not pairing.get("complete"):
+        pairing_issues = pairing.get("issues", [])
+        if pairing_issues:
+            violations.extend(f"Pairing failure: {item}" for item in pairing_issues)
+        else:
+            violations.append("Paired comparison is incomplete.")
 
     if rules.require_qualified_runs:
         for label, run in (("Baseline", baseline), ("Candidate", candidate)):
@@ -112,7 +170,7 @@ def evaluate_regression_gate(
             status = envelope.get("status", "missing") if isinstance(envelope, dict) else "missing"
             violations.append(f"{label} required metric {metric!r} is {status}.")
 
-    if rules.require_reference_metrics:
+    if rules.check_quality and rules.require_reference_metrics:
         if deltas.get("wer") is None:
             violations.append("WER comparison is unavailable.")
         if deltas.get("cer") is None:
@@ -140,7 +198,7 @@ def evaluate_regression_gate(
             "min",
         ),
     )
-    for name, value, limit, mode in checks:
+    for name, value, limit, mode in checks if rules.check_quality else ():
         if value is None:
             if rules.fail_closed:
                 violations.append(f"{name} comparison is unavailable.")
@@ -150,14 +208,49 @@ def evaluate_regression_gate(
         if mode == "min" and float(value) < limit:
             violations.append(f"{name} delta {float(value):.6f} is below {limit:.6f}.")
 
-    baseline_rtf = baseline.get("aggregate", {}).get("rtf")
-    candidate_rtf = candidate.get("aggregate", {}).get("rtf")
-    if isinstance(baseline_rtf, int | float) and baseline_rtf > 0 and isinstance(candidate_rtf, int | float):
-        ratio = float(candidate_rtf) / float(baseline_rtf)
-        if ratio > rules.max_rtf_ratio:
-            violations.append(f"RTF ratio {ratio:.4f} exceeds {rules.max_rtf_ratio:.4f}.")
-    elif rules.fail_closed:
-        violations.append("RTF comparison is unavailable.")
+    for metric, limit in sorted(rules.max_metric_deltas.items()):
+        value = deltas.get(metric)
+        if value is None:
+            if rules.fail_closed:
+                violations.append(f"{metric} comparison is unavailable.")
+        elif float(value) > float(limit):
+            violations.append(f"{metric} delta {float(value):.6f} exceeds {float(limit):.6f}.")
+    for metric, limit in sorted(rules.min_metric_deltas.items()):
+        value = deltas.get(metric)
+        if value is None:
+            if rules.fail_closed:
+                violations.append(f"{metric} comparison is unavailable.")
+        elif float(value) < float(limit):
+            violations.append(f"{metric} delta {float(value):.6f} is below {float(limit):.6f}.")
+
+    if rules.check_performance:
+        baseline_rtf = baseline.get("aggregate", {}).get("rtf")
+        candidate_rtf = candidate.get("aggregate", {}).get("rtf")
+        if (
+            isinstance(baseline_rtf, int | float)
+            and baseline_rtf > 0
+            and isinstance(candidate_rtf, int | float)
+        ):
+            ratio = float(candidate_rtf) / float(baseline_rtf)
+            if ratio > rules.max_rtf_ratio:
+                violations.append(f"RTF ratio {ratio:.4f} exceeds {rules.max_rtf_ratio:.4f}.")
+        elif rules.fail_closed:
+            violations.append("RTF comparison is unavailable.")
+        if rules.max_p95_wall_ratio is not None:
+            baseline_p95 = baseline.get("aggregate", {}).get("processing_seconds_p95")
+            candidate_p95 = candidate.get("aggregate", {}).get("processing_seconds_p95")
+            if (
+                isinstance(baseline_p95, int | float)
+                and baseline_p95 > 0
+                and isinstance(candidate_p95, int | float)
+            ):
+                p95_ratio = float(candidate_p95) / float(baseline_p95)
+                if p95_ratio > rules.max_p95_wall_ratio:
+                    violations.append(
+                        f"P95 wall-time ratio {p95_ratio:.4f} exceeds " f"{rules.max_p95_wall_ratio:.4f}."
+                    )
+            elif rules.fail_closed:
+                violations.append("P95 wall-time comparison is unavailable.")
 
     failed = int(candidate.get("aggregate", {}).get("failed_sample_count", 0) or 0)
     if failed > rules.max_failed_samples:
@@ -182,6 +275,171 @@ def evaluate_regression_gate(
                 )
         elif rules.fail_closed:
             violations.append(f"Critical bucket {bucket_path} WER comparison is unavailable.")
+        baseline_cer = baseline_bucket.get("cer")
+        candidate_cer = candidate_bucket.get("cer")
+        if isinstance(baseline_cer, int | float) and isinstance(candidate_cer, int | float):
+            delta = float(candidate_cer) - float(baseline_cer)
+            if delta > rules.max_critical_bucket_cer_delta:
+                violations.append(
+                    f"Critical bucket {bucket_path} CER delta {delta:.6f} exceeds "
+                    f"{rules.max_critical_bucket_cer_delta:.6f}."
+                )
+        elif rules.fail_closed:
+            violations.append(f"Critical bucket {bucket_path} CER comparison is unavailable.")
+
+    if rules.require_confidence_bounds:
+        statistics = comparison.get("paired_statistics", {})
+        confidence_orientations = {
+            "wer": (False, rules.noninferiority_margins.get("wer", rules.max_wer_delta)),
+            "cer": (False, rules.noninferiority_margins.get("cer", rules.max_cer_delta)),
+            "harmful_repair_rate": (
+                False,
+                rules.noninferiority_margins.get(
+                    "harmful_repair_rate",
+                    rules.max_harmful_repair_rate_delta,
+                ),
+            ),
+            "hallucinated_words_per_silence_minute": (
+                False,
+                rules.noninferiority_margins.get(
+                    "hallucinated_words_per_silence_minute",
+                    rules.max_hallucinated_words_per_silence_minute_delta,
+                ),
+            ),
+            "short_utterance_recall": (
+                True,
+                rules.noninferiority_margins.get(
+                    "short_utterance_recall",
+                    max(0.0, -rules.min_short_utterance_recall_delta),
+                ),
+            ),
+            "boundary_wer": (False, rules.noninferiority_margins.get("boundary_wer", 0.0)),
+            "alignment_word_timestamp_mae_seconds": (
+                False,
+                rules.noninferiority_margins.get("alignment_word_timestamp_mae_seconds", 0.0),
+            ),
+            "alignment_word_coverage": (
+                True,
+                rules.noninferiority_margins.get("alignment_word_coverage", 0.0),
+            ),
+            "der": (False, rules.noninferiority_margins.get("der", 0.0)),
+            "jer": (False, rules.noninferiority_margins.get("jer", 0.0)),
+            "repair_acceptance_precision": (
+                True,
+                rules.noninferiority_margins.get("repair_acceptance_precision", 0.0),
+            ),
+            "vad_precision": (True, rules.noninferiority_margins.get("vad_precision", 0.0)),
+            "vad_recall": (True, rules.noninferiority_margins.get("vad_recall", 0.0)),
+            "speech_deletion_rate": (
+                False,
+                rules.noninferiority_margins.get("speech_deletion_rate", 0.0),
+            ),
+            "cpwer": (False, rules.noninferiority_margins.get("cpwer", 0.0)),
+            "tcpwer": (False, rules.noninferiority_margins.get("tcpwer", 0.0)),
+            "timing_invariant_violation_rate": (
+                False,
+                rules.noninferiority_margins.get("timing_invariant_violation_rate", 0.0),
+            ),
+            "subtitle_timing_violation_rate": (
+                False,
+                rules.noninferiority_margins.get("subtitle_timing_violation_rate", 0.0),
+            ),
+        }
+        requested_confidence_metrics = rules.confidence_metrics or (
+            "wer",
+            "cer",
+            "harmful_repair_rate",
+            "hallucinated_words_per_silence_minute",
+            "short_utterance_recall",
+        )
+        for metric in requested_confidence_metrics:
+            if metric not in confidence_orientations:
+                violations.append(f"Unsupported confidence-bound metric {metric!r}.")
+                continue
+            higher_is_better, margin = confidence_orientations[metric]
+            report = statistics.get(metric, {})
+            low = report.get("ci_low") if isinstance(report, dict) else None
+            high = report.get("ci_high") if isinstance(report, dict) else None
+            if not isinstance(low, int | float) or not isinstance(high, int | float):
+                violations.append(f"{metric} paired confidence interval is unavailable.")
+                continue
+            if higher_is_better and float(low) < -float(margin):
+                violations.append(
+                    f"{metric} CI lower bound {float(low):.6f} is below "
+                    f"non-inferiority bound {-float(margin):.6f}."
+                )
+            if not higher_is_better and float(high) > float(margin):
+                violations.append(
+                    f"{metric} CI upper bound {float(high):.6f} exceeds "
+                    f"non-inferiority margin {float(margin):.6f}."
+                )
+        critical_statistics = comparison.get("critical_bucket_statistics", {})
+        critical_cer_statistics = comparison.get("critical_bucket_cer_statistics", {})
+        for bucket_path in rules.critical_buckets:
+            report = critical_statistics.get(bucket_path, {})
+            high = report.get("ci_high") if isinstance(report, dict) else None
+            margin = rules.noninferiority_margins.get(
+                f"bucket:{bucket_path}:wer",
+                rules.max_critical_bucket_wer_delta,
+            )
+            if not isinstance(high, int | float):
+                violations.append(
+                    f"Critical bucket {bucket_path} paired WER confidence interval is unavailable."
+                )
+            elif float(high) > float(margin):
+                violations.append(
+                    f"Critical bucket {bucket_path} WER CI upper bound {float(high):.6f} "
+                    f"exceeds {float(margin):.6f}."
+                )
+            cer_report = critical_cer_statistics.get(bucket_path, {})
+            cer_high = cer_report.get("ci_high") if isinstance(cer_report, dict) else None
+            cer_margin = rules.noninferiority_margins.get(
+                f"bucket:{bucket_path}:cer",
+                rules.max_critical_bucket_cer_delta,
+            )
+            if not isinstance(cer_high, int | float):
+                violations.append(
+                    f"Critical bucket {bucket_path} paired CER confidence interval is unavailable."
+                )
+            elif float(cer_high) > float(cer_margin):
+                violations.append(
+                    f"Critical bucket {bucket_path} CER CI upper bound {float(cer_high):.6f} "
+                    f"exceeds {float(cer_margin):.6f}."
+                )
+
+    if repeat_evidence is None:
+        repeat_evidence = candidate.get("metadata", {}).get("repeat_evidence", {})
+    partitions = repeat_evidence.get("partitions", {}) if isinstance(repeat_evidence, dict) else {}
+    warm_partition = partitions.get("warm", {}) if isinstance(partitions, dict) else {}
+    cold_partition = partitions.get("cold", {}) if isinstance(partitions, dict) else {}
+    observed_repeats = (
+        int(
+            repeat_evidence.get(
+                "observed_warm_runs",
+                warm_partition.get("run_count", 0) if isinstance(warm_partition, dict) else 0,
+            )
+            or 0
+        )
+        if isinstance(repeat_evidence, dict)
+        else 0
+    )
+    if rules.required_repeat_count > 1 and observed_repeats < rules.required_repeat_count:
+        violations.append(
+            f"Candidate has {observed_repeats} evidenced warm repeats; "
+            f"{rules.required_repeat_count} required."
+        )
+    if rules.require_cold_run and (
+        not isinstance(repeat_evidence, dict)
+        or int(
+            repeat_evidence.get(
+                "observed_cold_runs",
+                cold_partition.get("run_count", 0) if isinstance(cold_partition, dict) else 0,
+            )
+            or 0
+        )
+        < 1
+    ):
+        violations.append("Candidate has no separately evidenced cold run.")
 
     return RegressionGateResult(not violations, tuple(violations), comparison)
 

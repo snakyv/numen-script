@@ -18,6 +18,8 @@ _TRACKED_PACKAGES = (
     "torch",
     "whisperx",
     "pyannote.audio",
+    "pyannote.metrics",
+    "meeteval",
     "numpy",
     "jiwer",
     "pydantic",

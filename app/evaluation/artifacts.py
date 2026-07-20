@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from app.evaluation.identity import sha256_file
+from app.evaluation.identity import semantic_identity, sha256_file
 from app.storage.manifest import now_utc_iso, read_json, write_json
 
 
@@ -168,6 +168,15 @@ def verify_quality_run_integrity(directory: Path | str) -> tuple[bool, tuple[str
         "qualification.json": "qualification",
     }
     required_paths = {*authoritative_files, "per_sample.json", "run_state.json"}
+    if int(run.get("schema_version", 1) or 1) >= 3:
+        required_paths.update(
+            {
+                "corpus_manifest.json",
+                "corpus_qualification.json",
+                "corpus_revision.json",
+                "evaluation_policy.json",
+            }
+        )
     missing_records = sorted(required_paths - set(record_paths))
     if missing_records:
         failures.append(f"Integrity manifest omits required run artifacts: {missing_records}")
@@ -201,9 +210,7 @@ def verify_quality_run_integrity(directory: Path | str) -> tuple[bool, tuple[str
             failures.append("run.json field 'samples' does not match per_sample.json.")
 
     aggregate = run.get("aggregate")
-    if isinstance(aggregate, dict) and run.get("metric_availability") != aggregate.get(
-        "metric_availability"
-    ):
+    if isinstance(aggregate, dict) and run.get("metric_availability") != aggregate.get("metric_availability"):
         failures.append("run.json metric_availability does not match aggregate.json.")
 
     environment = run.get("environment")
@@ -216,9 +223,31 @@ def verify_quality_run_integrity(directory: Path | str) -> tuple[bool, tuple[str
         for run_key, environment_key in identity_links.items():
             environment_value = environment.get(environment_key)
             if environment_value and run.get(run_key) != environment_value:
-                failures.append(
-                    f"run.json field {run_key!r} does not match environment.json."
-                )
+                failures.append(f"run.json field {run_key!r} does not match environment.json.")
+
+    if int(run.get("schema_version", 1) or 1) >= 3:
+        try:
+            revision = read_json(root / "corpus_revision.json")
+        except Exception as exc:
+            failures.append(f"corpus_revision.json is invalid: {type(exc).__name__}: {exc}")
+        else:
+            revision_links = {
+                "root_sha256": "corpus_identity",
+                "revision": "corpus_revision",
+                "normalization_digest": "normalization_policy_digest",
+                "annotation_guide_digest": "annotation_guide_digest",
+                "data_governance_digest": "data_governance_digest",
+            }
+            for revision_key, run_key in revision_links.items():
+                if revision.get(revision_key) != run.get(run_key):
+                    failures.append(f"run.json field {run_key!r} does not match corpus_revision.json.")
+        try:
+            policy = read_json(root / "evaluation_policy.json")
+        except Exception as exc:
+            failures.append(f"evaluation_policy.json is invalid: {type(exc).__name__}: {exc}")
+        else:
+            if semantic_identity(policy) != run.get("evaluation_policy_identity"):
+                failures.append("run.json evaluation policy identity does not match policy bytes.")
 
     try:
         state = read_json(root / "run_state.json")
@@ -232,9 +261,7 @@ def verify_quality_run_integrity(directory: Path | str) -> tuple[bool, tuple[str
         if isinstance(configuration, dict) and state.get("configuration_identity") != configuration.get(
             "configuration_identity"
         ):
-            failures.append(
-                "run.json configuration identity does not match run_state.json."
-            )
+            failures.append("run.json configuration identity does not match run_state.json.")
 
     return not failures, tuple(failures)
 

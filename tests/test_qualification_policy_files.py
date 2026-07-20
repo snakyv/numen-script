@@ -22,6 +22,7 @@ EXPECTED_POLICY_NAMES = {
     "diarization_quality",
     "exploratory",
     "full_release",
+    "product_challenge_v1",
     "repair_safety",
     "silence_safety",
 }
@@ -54,9 +55,7 @@ def test_all_bundled_qualification_policies_are_present_and_valid() -> None:
     assert all(path.is_file() for path in BUILTIN_POLICY_DIRECTORY.glob("*.json"))
     assert policies["core_text"].release is False
     assert {
-        name
-        for name, requirement in policies["core_text"].required_metrics.items()
-        if requirement.required
+        name for name, requirement in policies["core_text"].required_metrics.items() if requirement.required
     } == {"wer", "cer", "rtf"}
     assert policies["full_release"].release is True
     assert policies["full_release"].corpus_requirements["minimum_recordings"] == 30

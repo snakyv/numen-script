@@ -27,7 +27,7 @@ from app.evaluation.reporting import render_comparison_markdown, render_run_mark
 from app.evaluation.runner import QualityLabRunner, QualityRunOptions
 from app.evaluation.stability import analyze_run_stability, save_stability_report
 from app.evaluation.validation import validate_corpus_manifest
-from app.storage.manifest import write_json
+from app.storage.manifest import read_json, write_json
 from app.ui.logger import setup_logger
 
 
@@ -58,7 +58,16 @@ def add_evaluate_parser(
 
     validate = commands.add_parser("validate", help="Validate a benchmark corpus manifest")
     validate.add_argument("manifest")
+    validate.add_argument("--policy")
     validate.add_argument("--output")
+
+    corpus_validate = commands.add_parser(
+        "corpus-validate",
+        help="Strictly validate and optionally qualify a PCQ corpus",
+    )
+    corpus_validate.add_argument("--corpus", required=True)
+    corpus_validate.add_argument("--policy")
+    corpus_validate.add_argument("--output")
 
     commands.add_parser("policies", help="List bundled qualification policies")
 
@@ -68,7 +77,8 @@ def add_evaluate_parser(
     qualify.add_argument("--output", required=True)
 
     run = commands.add_parser("run", help="Run the production pipeline against a corpus")
-    run.add_argument("manifest")
+    run.add_argument("manifest", nargs="?")
+    run.add_argument("--corpus", dest="corpus_manifest")
     run.add_argument("--run-id")
     run.add_argument("--output-root", default="benchmarks/runs")
     run.add_argument("--split", choices=[item.value for item in CorpusSplit])
@@ -82,12 +92,35 @@ def add_evaluate_parser(
         ),
     )
     run.add_argument("--release", action="store_true")
+    run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--seed", type=int, default=20_260_720)
+    run.add_argument(
+        "--performance-mode",
+        choices=("unspecified", "cold", "warm"),
+        default="unspecified",
+    )
+    run.add_argument("--hardware-label")
     run.add_argument("--stop-after-samples", type=int, help=argparse.SUPPRESS)
     add_common_options(run)
 
     baseline = commands.add_parser("baseline", help="Promote a completed run to an immutable baseline")
     baseline.add_argument("run_directory")
     baseline.add_argument("destination")
+
+    promote = commands.add_parser("promote", help="Strictly promote a release-qualified baseline")
+    promote.add_argument("run_directory")
+    promote.add_argument("destination")
+    promote.add_argument(
+        "--require-frozen-v2",
+        action="store_true",
+        help="Compatibility flag; frozen corpus schema v2 is always enforced.",
+    )
+    promote.add_argument(
+        "--require-policy",
+        default="full_release",
+        choices=("full_release",),
+        help="Minimum policy strength; full_release is always enforced.",
+    )
 
     verify = commands.add_parser("verify-baseline", help="Verify immutable baseline contents")
     verify.add_argument("directory")
@@ -98,6 +131,11 @@ def add_evaluate_parser(
     bundle = commands.add_parser("bundle", help="Build a deterministic evidence ZIP")
     bundle.add_argument("run_directory")
     bundle.add_argument("output")
+    bundle.add_argument(
+        "--full",
+        action="store_true",
+        help="Include non-media run artifacts instead of the default privacy-redacted projection.",
+    )
 
     compare = commands.add_parser("compare", help="Compare candidate and baseline runs")
     compare.add_argument("baseline")
@@ -105,12 +143,21 @@ def add_evaluate_parser(
     compare.add_argument("--output", required=True)
     compare.add_argument("--markdown")
     compare.add_argument("--allow-source-change", action="store_true")
+    compare.add_argument("--paired-bootstrap", type=int, default=0)
+    compare.add_argument("--bootstrap-seed", type=int, default=20_260_720)
+    compare.add_argument("--bootstrap-block-size", type=int, default=1)
+    compare.add_argument("--confidence-level", type=float, default=0.95)
+    compare.add_argument("--noninferiority-margin", type=float, default=0.0)
 
     gate = commands.add_parser("gate", help="Apply explicit regression rules")
     gate.add_argument("baseline")
     gate.add_argument("candidate")
     gate.add_argument("--rules", required=True)
     gate.add_argument("--output", required=True)
+    gate.add_argument(
+        "--repeat-evidence",
+        help="Run-set or stability-report JSON proving warm repeats and a cold run.",
+    )
 
     calibrate = commands.add_parser("calibrate", help="Select allowlisted parameters from offline trials")
     calibrate.add_argument("input")
@@ -163,8 +210,9 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         print("Annotation state: draft (human review still required)")
         return 0
 
-    if command == "validate":
-        manifest_path = Path(args.manifest).expanduser().resolve()
+    if command in {"validate", "corpus-validate"}:
+        manifest_value = args.manifest if command == "validate" else args.corpus
+        manifest_path = Path(manifest_value).expanduser().resolve()
         manifest = load_corpus_manifest(manifest_path)
         validation_report = validate_corpus_manifest(manifest, manifest_path)
         payload = {
@@ -172,10 +220,14 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
             "corpus_identity": manifest.identity,
             "declared_corpus_identity": manifest.declared_identity,
         }
+        if args.policy:
+            policy = load_qualification_policy(args.policy)
+            payload["qualification"] = qualify_corpus(manifest, manifest_path, policy).to_dict()
         if args.output:
             write_json(Path(args.output).expanduser().resolve(), payload)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0 if validation_report.valid else 2
+        qualified = payload.get("qualification", {}).get("release_eligible", True)
+        return 0 if validation_report.valid and qualified else 2
 
     if command == "policies":
         policies = load_builtin_qualification_policies()
@@ -205,32 +257,74 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         return 0 if report.release_eligible else 3
 
     if command == "run":
+        manifest_path = args.corpus_manifest or args.manifest
+        if not manifest_path:
+            raise ValueError("Provide a corpus manifest as a positional argument or via --corpus.")
+        if args.corpus_manifest and args.manifest:
+            raise ValueError("Provide the corpus manifest only once.")
         config = AppConfig.from_env().merged_with_namespace(args)
         config.validate()
         logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
-        run_id = args.run_id or datetime.now(UTC).strftime("quality_%Y%m%dT%H%M%SZ")
-        options = QualityRunOptions(
-            run_id=run_id,
-            output_dir=Path(args.output_root),
-            split=None if args.split is None else CorpusSplit(args.split),
-            profile=args.profile,
-            ablation=args.ablation,
-            fail_fast=args.fail_fast,
-            policy_path=None if args.policy is None else Path(args.policy),
-            resume=bool(args.resume),
-            release=args.release,
-            stop_after_samples=args.stop_after_samples,
+        repeat_count = int(args.repeat)
+        if repeat_count < 1:
+            raise ValueError("--repeat must be at least one.")
+        if repeat_count > 1 and args.resume:
+            raise ValueError("--resume cannot be combined with --repeat > 1.")
+        base_run_id = args.run_id or datetime.now(UTC).strftime("quality_%Y%m%dT%H%M%SZ")
+        runner = QualityLabRunner(config, logger)
+        reports = []
+        run_ids: list[str] = []
+        for repeat_index in range(1, repeat_count + 1):
+            run_id = base_run_id if repeat_count == 1 else f"{base_run_id}-r{repeat_index:02d}"
+            options = QualityRunOptions(
+                run_id=run_id,
+                output_dir=Path(args.output_root),
+                split=None if args.split is None else CorpusSplit(args.split),
+                profile=args.profile,
+                ablation=args.ablation,
+                fail_fast=args.fail_fast,
+                policy_path=None if args.policy is None else Path(args.policy),
+                resume=bool(args.resume),
+                release=args.release,
+                stop_after_samples=args.stop_after_samples,
+                random_seed=args.seed,
+                repeat_index=repeat_index,
+                repeat_count=repeat_count,
+                performance_mode=args.performance_mode,
+                hardware_label=args.hardware_label,
+            )
+            quality_report = runner.run_manifest(manifest_path, options)
+            run_dir = options.output_dir.expanduser().resolve() / run_id
+            write_markdown(run_dir / "report.md", render_run_markdown(quality_report.to_dict()))
+            reports.append(quality_report)
+            run_ids.append(run_id)
+            print(f"Quality run completed: {run_dir}")
+            print(f"Samples: {quality_report.aggregate.get('sample_count')}")
+            print(f"WER: {quality_report.aggregate.get('wer')}")
+            print(f"RTF: {quality_report.aggregate.get('rtf')}")
+        if repeat_count > 1:
+            output_root = Path(args.output_root).expanduser().resolve()
+            run_set_path = output_root / f"{base_run_id}-run-set.json"
+            run_set = {
+                "schema_version": 1,
+                "run_set_id": base_run_id,
+                "run_ids": run_ids,
+                "run_paths": [str(output_root / run_id / "run.json") for run_id in run_ids],
+                "random_seed": args.seed,
+                "performance_mode": args.performance_mode,
+                "hardware_label": args.hardware_label,
+                "observed_warm_runs": repeat_count if args.performance_mode == "warm" else 0,
+                "observed_cold_runs": repeat_count if args.performance_mode == "cold" else 0,
+            }
+            write_json(run_set_path, run_set)
+            print(f"Run-set evidence: {run_set_path}")
+        return (
+            0
+            if all(int(report.aggregate.get("failed_sample_count", 0) or 0) == 0 for report in reports)
+            else 1
         )
-        quality_report = QualityLabRunner(config, logger).run_manifest(args.manifest, options)
-        run_dir = options.output_dir.expanduser().resolve() / run_id
-        write_markdown(run_dir / "report.md", render_run_markdown(quality_report.to_dict()))
-        print(f"Quality run completed: {run_dir}")
-        print(f"Samples: {quality_report.aggregate.get('sample_count')}")
-        print(f"WER: {quality_report.aggregate.get('wer')}")
-        print(f"RTF: {quality_report.aggregate.get('rtf')}")
-        return 0 if int(quality_report.aggregate.get("failed_sample_count", 0) or 0) == 0 else 1
 
-    if command == "baseline":
+    if command in {"baseline", "promote"}:
         destination = create_baseline(args.run_directory, args.destination)
         print(f"Baseline created: {destination}")
         return 0
@@ -255,7 +349,11 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         return 0 if payload["valid"] else 5
 
     if command == "bundle":
-        payload = build_evidence_bundle(args.run_directory, args.output).to_dict()
+        payload = build_evidence_bundle(
+            args.run_directory,
+            args.output,
+            privacy_mode="full" if args.full else "redacted",
+        ).to_dict()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
@@ -264,12 +362,32 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
             _run_json(args.baseline),
             _run_json(args.candidate),
             allow_source_change=args.allow_source_change,
+            bootstrap_resamples=args.paired_bootstrap,
+            bootstrap_seed=args.bootstrap_seed,
+            bootstrap_block_size=args.bootstrap_block_size,
+            confidence_level=args.confidence_level,
+            noninferiority_margins={
+                name: args.noninferiority_margin
+                for name in (
+                    "wer",
+                    "cer",
+                    "rtf",
+                    "short_utterance_recall",
+                    "harmful_repair_rate",
+                    "hallucinated_words_per_silence_minute",
+                    "vad_precision",
+                    "vad_recall",
+                    "speech_deletion_rate",
+                    "cpwer",
+                    "tcpwer",
+                )
+            },
         )
         save_comparison(args.output, comparison)
         if args.markdown:
             write_markdown(args.markdown, render_comparison_markdown(comparison))
         print(json.dumps(comparison["verdict_counts"], ensure_ascii=False, indent=2))
-        return 0
+        return 0 if comparison.get("pairing", {}).get("complete") else 3
 
     if command == "gate":
         baseline_input = Path(args.baseline).expanduser().resolve()
@@ -280,7 +398,17 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         ):
             raise RuntimeError("Baseline integrity verification failed.")
         rules = load_regression_rules(args.rules)
-        gate_result = evaluate_regression_gate(_run_json(args.baseline), _run_json(args.candidate), rules)
+        repeat_evidence = (
+            None
+            if args.repeat_evidence is None
+            else read_json(Path(args.repeat_evidence).expanduser().resolve())
+        )
+        gate_result = evaluate_regression_gate(
+            _run_json(args.baseline),
+            _run_json(args.candidate),
+            rules,
+            repeat_evidence=repeat_evidence,
+        )
         save_gate_result(args.output, gate_result)
         if gate_result.passed:
             print("Quality gate: PASSED")

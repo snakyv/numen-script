@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+
+from app.evaluation.diarization_metrics import calculate_diarization_metrics
+from app.evaluation.meeting_metrics import (
+    calculate_meeting_word_metrics,
+    calculate_standard_diarization_metrics,
+    canonical_seglst,
+)
+
+
+@dataclass(frozen=True)
+class Segment:
+    start: float
+    end: float
+    text: str
+    speaker: str | None
+
+
+def test_canonical_seglst_has_stable_meeteval_fields() -> None:
+    records = canonical_seglst(
+        (Segment(0.0, 1.0, " hello world ", "speaker-a"),),
+        session_id="meeting-1",
+    )
+
+    assert records == [
+        {
+            "session_id": "meeting-1",
+            "speaker": "speaker-a",
+            "start_time": 0.0,
+            "end_time": 1.0,
+            "words": "hello world",
+            "segment_index": 0,
+        }
+    ]
+
+
+def test_hungarian_mapping_remains_exact_above_eight_speakers() -> None:
+    references = tuple(
+        Segment(float(index), float(index + 1), f"word-{index}", f"reference-{index}") for index in range(10)
+    )
+    hypotheses = tuple(
+        Segment(float(index), float(index + 1), f"word-{index}", f"hypothesis-{9 - index}")
+        for index in range(10)
+    )
+
+    result = calculate_diarization_metrics(
+        references,
+        hypotheses,
+        audio_duration_seconds=10.0,
+        frame_seconds=0.05,
+        prefer_standard_scorer=False,
+    )
+
+    assert result.der == pytest.approx(0.0)
+    assert result.jer == pytest.approx(0.0)
+    assert len(result.speaker_mapping) == 10
+
+
+def test_pyannote_standard_scorer_golden_speaker_permutation() -> None:
+    pytest.importorskip("pyannote.metrics")
+    references = (
+        Segment(0.0, 1.0, "one", "A"),
+        Segment(1.0, 2.0, "two", "B"),
+    )
+    hypotheses = (
+        Segment(0.0, 1.0, "one", "Y"),
+        Segment(1.0, 2.0, "two", "X"),
+    )
+
+    result = calculate_standard_diarization_metrics(references, hypotheses)
+
+    assert result.status == "measured"
+    assert result.der == pytest.approx(0.0)
+    assert result.jer == pytest.approx(0.0)
+    assert result.speaker_confusion_seconds == pytest.approx(0.0)
+    assert result.missed_speech_seconds == pytest.approx(0.0)
+    assert result.false_alarm_seconds == pytest.approx(0.0)
+
+
+def test_meeteval_adapter_is_exact_or_explicitly_unavailable() -> None:
+    references = (
+        Segment(0.0, 1.0, "hello world", "A"),
+        Segment(1.0, 2.0, "second turn", "B"),
+    )
+    hypotheses = (
+        Segment(0.0, 1.0, "hello world", "Y"),
+        Segment(1.0, 2.0, "second turn", "X"),
+    )
+
+    result = calculate_meeting_word_metrics(references, hypotheses, session_id="meeting")
+
+    if result.status == "unavailable":
+        assert result.cpwer is None
+        assert "MeetEval scorer is unavailable" in str(result.reason)
+    else:
+        assert result.status == "measured", result.reason
+        assert result.cpwer == pytest.approx(0.0)
+        assert result.tcpwer == pytest.approx(0.0)
+        assert result.cp_errors == 0
+        assert result.tcp_errors == 0
