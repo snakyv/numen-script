@@ -19,12 +19,17 @@ Bundled policies:
 - `alignment_quality` — word timestamp error and coverage;
 - `diarization_quality` — DER and JER;
 - `repair_safety` — harmful repair rate and acceptance precision;
-- `full_release` — fail-closed release qualification across all metric families.
+- `full_release` — legacy fail-closed release qualification across all metric families;
+- `multi_speaker_quality` — non-release diarization/alignment qualification requiring
+  real speaker hypotheses, standard DER/JER, and MeetEval cpWER/tcpWER;
+- `product_challenge_v1` — locked PCQ-v1 release policy for the complete multilingual
+  product challenge.
 
-Only `full_release` has `"release": true`. Component policies intentionally cannot
-authorize baseline promotion. Do not weaken the release policy to make a draft corpus
-pass. Review and freeze the annotations, increase corpus coverage, and then rerun the
-release workflow.
+`full_release` and `product_challenge_v1` have `"release": true`. Component policies
+intentionally cannot authorize baseline promotion. The PCQ policy is content-addressed
+by `../PCQ_V1_LOCK.json`; changing its bytes fails closed. Do not weaken a release policy
+to make a draft corpus pass. Review and freeze the annotations, increase corpus coverage,
+and then rerun the release workflow.
 
 The public LibriSpeech seed created by `prepare_benchmark_data.ps1` is a draft smoke
 corpus. Use it with `core_text`, never with `--release`.

@@ -11,7 +11,7 @@ import pytest
 from app.core.config import AppConfig
 from app.core.models import TranscriptResult, TranscriptSegment, TranscriptWord
 from app.evaluation.artifacts import verify_quality_run_integrity
-from app.evaluation.environment import EnvironmentSnapshot
+from app.evaluation.environment import EnvironmentSnapshot, calculate_model_identity
 from app.evaluation.manifest import (
     CORPUS_SCHEMA_VERSION,
     AnnotationRecord,
@@ -47,6 +47,8 @@ def _config(tmp_path: Path) -> AppConfig:
 
 
 def _environment() -> EnvironmentSnapshot:
+    packages = {"faster-whisper": "test"}
+    model_revision = "test-revision"
     return EnvironmentSnapshot(
         captured_at_utc="2026-07-17T00:00:00+00:00",
         python_version="3.12",
@@ -55,7 +57,7 @@ def _environment() -> EnvironmentSnapshot:
         processor="test",
         git_commit="abc",
         git_dirty=False,
-        packages={"faster-whisper": "test"},
+        packages=packages,
         cpu_count=8,
         total_ram_bytes=1024,
         cuda_available=False,
@@ -65,8 +67,12 @@ def _environment() -> EnvironmentSnapshot:
         source_kind="git_clean",
         source_clean=True,
         dependency_identity="d" * 64,
-        model_identity="m" * 64,
-        model_revision="test-revision",
+        model_identity=calculate_model_identity(
+            packages,
+            model_revision=model_revision,
+            model_files_sha256=None,
+        ),
+        model_revision=model_revision,
         model_identity_complete=True,
     )
 
@@ -135,7 +141,9 @@ def _manifest(root: Path) -> Path:
         schema_version=CORPUS_SCHEMA_VERSION,
         annotation_policy_version="policy-v1",
         normalization_policy_version="text-v1",
-        state=CorpusState.FROZEN,
+        # Recovery behavior is independent of release qualification. Keep the
+        # synthetic fixture honest: it has no frozen governance provenance.
+        state=CorpusState.DRAFT,
     )
     path = root / "corpus.json"
     save_corpus_manifest(path, manifest)

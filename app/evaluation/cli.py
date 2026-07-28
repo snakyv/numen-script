@@ -12,6 +12,7 @@ from app.evaluation.baseline import create_baseline, verify_baseline
 from app.evaluation.calibration import calibrate_from_file, save_calibration
 from app.evaluation.comparison import compare_runs, save_comparison
 from app.evaluation.corpus_builder import build_corpus_manifest
+from app.evaluation.doctor import run_pcq_doctor
 from app.evaluation.evidence import build_evidence_bundle, verify_evidence_bundle
 from app.evaluation.manifest import CorpusSplit, load_corpus_manifest
 from app.evaluation.migration import migrate_corpus_to_v2
@@ -70,6 +71,13 @@ def add_evaluate_parser(
     corpus_validate.add_argument("--output")
 
     commands.add_parser("policies", help="List bundled qualification policies")
+
+    doctor = commands.add_parser("doctor", help="Run fail-closed PCQ-v1 preflight checks")
+    doctor.add_argument("--corpus", required=True)
+    doctor.add_argument("--policy", default="product_challenge_v1")
+    doctor.add_argument("--hardware-label")
+    doctor.add_argument("--development", action="store_true")
+    doctor.add_argument("--output")
 
     qualify = commands.add_parser("qualify", help="Evaluate corpus coverage against a policy")
     qualify.add_argument("manifest")
@@ -156,7 +164,15 @@ def add_evaluate_parser(
     gate.add_argument("--output", required=True)
     gate.add_argument(
         "--repeat-evidence",
-        help="Run-set or stability-report JSON proving warm repeats and a cold run.",
+        help="Deprecated alias for --candidate-repeat-evidence.",
+    )
+    gate.add_argument(
+        "--baseline-repeat-evidence",
+        help="Baseline stability-report JSON with cold/warm repeat evidence.",
+    )
+    gate.add_argument(
+        "--candidate-repeat-evidence",
+        help="Candidate stability-report JSON with cold/warm repeat evidence.",
     )
 
     calibrate = commands.add_parser("calibrate", help="Select allowlisted parameters from offline trials")
@@ -245,6 +261,19 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
             metrics = ", ".join(required) if required else "none"
             print(f"{name}: {mode}; required metrics: {metrics}")
         return 0
+
+    if command == "doctor":
+        report = run_pcq_doctor(
+            args.corpus,
+            policy_path=args.policy,
+            hardware_label=args.hardware_label,
+            release_mode=not args.development,
+        )
+        payload = report.to_dict()
+        if args.output:
+            write_json(Path(args.output).expanduser().resolve(), payload)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if report.passed else 4
 
     if command == "qualify":
         manifest_path = Path(args.manifest).expanduser().resolve()
@@ -398,16 +427,27 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         ):
             raise RuntimeError("Baseline integrity verification failed.")
         rules = load_regression_rules(args.rules)
-        repeat_evidence = (
+        if args.repeat_evidence and args.candidate_repeat_evidence:
+            raise ValueError(
+                "Use either --repeat-evidence or --candidate-repeat-evidence, not both."
+            )
+        candidate_evidence_path = args.candidate_repeat_evidence or args.repeat_evidence
+        candidate_repeat_evidence = (
             None
-            if args.repeat_evidence is None
-            else read_json(Path(args.repeat_evidence).expanduser().resolve())
+            if candidate_evidence_path is None
+            else read_json(Path(candidate_evidence_path).expanduser().resolve())
+        )
+        baseline_repeat_evidence = (
+            None
+            if args.baseline_repeat_evidence is None
+            else read_json(Path(args.baseline_repeat_evidence).expanduser().resolve())
         )
         gate_result = evaluate_regression_gate(
             _run_json(args.baseline),
             _run_json(args.candidate),
             rules,
-            repeat_evidence=repeat_evidence,
+            baseline_repeat_evidence=baseline_repeat_evidence,
+            candidate_repeat_evidence=candidate_repeat_evidence,
         )
         save_gate_result(args.output, gate_result)
         if gate_result.passed:

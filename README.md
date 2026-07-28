@@ -160,6 +160,41 @@ python main.py evaluate run `
 `full_release` предназначена только для frozen-корпуса с независимо проверенными
 аннотациями и полным coverage. Не используйте `--release` для публичного smoke seed.
 
+## Product Challenge Qualification v1
+
+PCQ-v1 — отдельный fail-closed протокол для frozen RU/UK/EN/ES/PL корпуса. Перед
+запуском он проверяет Python, FFmpeg/FFprobe, MeetEval, pyannote, HF token,
+неизменность policy/governance-файлов, clean Git и закреплённую ревизию модели:
+
+```powershell
+python main.py evaluate doctor `
+  --corpus benchmarks/corpus_v2.json `
+  --policy product_challenge_v1 `
+  --hardware-label "rtx4090-win11-cuda12" `
+  --development
+```
+
+Development-режим показывает незакрытые release-требования предупреждениями. Сам
+воспроизводимый protocol выполняется только после human review/freeze и clean commit:
+
+```powershell
+$env:HF_TOKEN = "hf_..."
+.\scripts\run_product_challenge_v1.ps1 `
+  -Corpus "benchmarks/corpus_v2.json" `
+  -HardwareLabel "rtx4090-win11-cuda12" `
+  -ModelRevision "<40-character-hugging-face-commit>" `
+  -UseWsl
+```
+
+Сценарий делает один process-cold run, минимум три warm run с одинаковым seed,
+проверяет integrity каждого результата и строит stability-отчёт с median/p95. Для
+регрессионного verdict передаются также `-BaselineRun` и `-BaselineStability`;
+ускорение по одному случайному запуску не принимается. MeetEval 0.4.3 запускается
+в подготовленном WSL2/Linux окружении через `-UseWsl`; подготовка окружения:
+`scripts/setup_pcq_wsl.ps1`.
+
+Точные команды и ожидаемые результаты: `benchmarks/PCQ_V1_TESTING.md`.
+
 Подробности находятся в `benchmarks/README.md`, `benchmarks/DATASET_CARD.md` и
 `benchmarks/ANNOTATION_GUIDE.md`.
 

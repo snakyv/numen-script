@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tarfile
 import wave
 import zipfile
@@ -73,19 +74,11 @@ def test_librispeech_discovery_and_splits_are_speaker_disjoint(tmp_path: Path) -
 
     assert len(candidates) == 12
     assert flac_duration_seconds(candidates[0].audio_source) == 1.0
-    speakers_by_split = {
-        split: {item.speaker_id for item in items} for split, items in selected.items()
-    }
+    speakers_by_split = {split: {item.speaker_id for item in items} for split, items in selected.items()}
     assert all(len(items) == 2 for items in selected.values())
-    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(
-        speakers_by_split[CorpusSplit.VALIDATION]
-    )
-    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(
-        speakers_by_split[CorpusSplit.TEST]
-    )
-    assert speakers_by_split[CorpusSplit.VALIDATION].isdisjoint(
-        speakers_by_split[CorpusSplit.TEST]
-    )
+    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(speakers_by_split[CorpusSplit.VALIDATION])
+    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(speakers_by_split[CorpusSplit.TEST])
+    assert speakers_by_split[CorpusSplit.VALIDATION].isdisjoint(speakers_by_split[CorpusSplit.TEST])
 
 
 def test_safe_tar_extraction_rejects_path_traversal(tmp_path: Path) -> None:
@@ -160,23 +153,12 @@ def test_common_voice_selection_keeps_hashed_speakers_in_one_split(
     assert all(item.language == "ru" for item in items)
     assert all("private-speaker" not in item.speaker_group_ids[0] for item in items)
     speakers_by_split = {
-        split: {
-            speaker
-            for item in items
-            if item.split == split
-            for speaker in item.speaker_group_ids
-        }
+        split: {speaker for item in items if item.split == split for speaker in item.speaker_group_ids}
         for split in (CorpusSplit.CALIBRATION, CorpusSplit.VALIDATION, CorpusSplit.TEST)
     }
-    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(
-        speakers_by_split[CorpusSplit.VALIDATION]
-    )
-    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(
-        speakers_by_split[CorpusSplit.TEST]
-    )
-    assert speakers_by_split[CorpusSplit.VALIDATION].isdisjoint(
-        speakers_by_split[CorpusSplit.TEST]
-    )
+    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(speakers_by_split[CorpusSplit.VALIDATION])
+    assert speakers_by_split[CorpusSplit.CALIBRATION].isdisjoint(speakers_by_split[CorpusSplit.TEST])
+    assert speakers_by_split[CorpusSplit.VALIDATION].isdisjoint(speakers_by_split[CorpusSplit.TEST])
 
 
 def test_materialization_validates_and_refuses_accidental_overwrite(tmp_path: Path) -> None:
@@ -207,6 +189,32 @@ def test_materialization_validates_and_refuses_accidental_overwrite(tmp_path: Pa
     )
     benchmarks = tmp_path / "benchmarks"
     benchmarks.mkdir()
+    (benchmarks / "ANNOTATION_GUIDE.md").write_text(
+        "# Test annotation guide\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (benchmarks / "NORMALIZATION_V1.json").write_text(
+        '{"schema_version": 1, "policy_id": "test-normalization-v1"}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (benchmarks / "DATA_GOVERNANCE_TEMPLATE.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "ledger_id": "test-ledger",
+                "state": "template",
+                "corpus_revision": None,
+                "contains_personal_data": False,
+                "records": [],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     manifest_path = benchmarks / "corpus.fixture.local.json"
 
     report, backup = materialize_corpus(

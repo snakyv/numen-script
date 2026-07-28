@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from app.evaluation.artifacts import EvaluationArtifactStore
+from app.evaluation.environment import calculate_model_identity
 from app.evaluation.identity import semantic_identity, sha256_file
 from app.evaluation.qualification import load_qualification_policy
 from app.storage.manifest import write_json
@@ -40,13 +41,31 @@ def write_qualified_run(root: Path) -> None:
         for name, requirement in policy.required_metrics.items()
         if requirement.required
     }
+    packages = {
+        "faster-whisper": "1.2.1",
+        "ctranslate2": "4.8.0",
+        "torch": "2.8.0",
+        "whisperx": "3.8.6",
+        "pyannote.audio": "4.0.5",
+    }
+    model_revision = "0123456789abcdef0123456789abcdef01234567"
+    model_identity = calculate_model_identity(
+        packages,
+        model_identifier="large-v3",
+        model_revision=model_revision,
+        model_files_sha256=None,
+    )
     environment = {
         "source_clean": True,
         "git_dirty": False,
         "model_identity_complete": True,
+        "model_revision": model_revision,
+        "model_files_sha256": None,
+        "packages": packages,
         "source_identity": "b" * 64,
         "dependency_identity": "d" * 64,
-        "model_identity": "e" * 64,
+        "model_identity": model_identity,
+        "model_identifier": "large-v3",
     }
     aggregate = {
         "sample_count": 1,

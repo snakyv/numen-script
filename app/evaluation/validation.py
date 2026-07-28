@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import wave
 from collections import defaultdict
@@ -81,6 +82,17 @@ def _inside(root: Path, path: Path) -> bool:
     return True
 
 
+def _has_symlink_component(root: Path, relative: str) -> bool:
+    """Reject final and intermediate links before resolving corpus content."""
+
+    candidate = root
+    for component in Path(relative).parts:
+        candidate /= component
+        if candidate.is_symlink():
+            return True
+    return False
+
+
 def _validate_intervals(
     reference: BenchmarkReference,
     duration: float,
@@ -152,9 +164,18 @@ def _supporting_artifact_issues(
     label: str,
     path_value: str | None,
     digest_value: str | None,
+    required: bool = False,
 ) -> list[CorpusValidationIssue]:
     if path_value is None and digest_value is None:
-        return []
+        if not required:
+            return []
+        return [
+            CorpusValidationIssue(
+                "error",
+                "missing_supporting_artifact",
+                f"Frozen corpus requires {label} with a relative path and SHA-256 digest.",
+            )
+        ]
     if not path_value or not digest_value:
         return [
             CorpusValidationIssue(
@@ -175,10 +196,19 @@ def _supporting_artifact_issues(
         relative = normalize_relative_path(path_value)
     except ValueError as exc:
         return [CorpusValidationIssue("error", "path_escape", f"{label}: {exc}")]
-    resolved = (root / relative).resolve()
+    candidate = root / relative
+    if _has_symlink_component(root, relative):
+        return [
+            CorpusValidationIssue(
+                "error",
+                "unsafe_supporting_artifact",
+                f"{label} must not be a symbolic link: {relative}",
+            )
+        ]
+    resolved = candidate.resolve()
     if not _inside(root, resolved):
         return [CorpusValidationIssue("error", "path_escape", f"{label} escapes corpus root.")]
-    if not resolved.is_file() or resolved.is_symlink():
+    if not resolved.is_file():
         return [
             CorpusValidationIssue(
                 "error",
@@ -196,6 +226,192 @@ def _supporting_artifact_issues(
             )
         ]
     return []
+
+
+def _data_governance_issues(
+    root: Path,
+    manifest: CorpusManifest,
+) -> list[CorpusValidationIssue]:
+    """Validate the sanitized ledger and every frozen sample-to-record link."""
+
+    if not manifest.data_governance_path or not manifest.data_governance_digest:
+        return []
+    try:
+        relative = normalize_relative_path(manifest.data_governance_path)
+    except ValueError:
+        return []  # The generic supporting-artifact validator reports this.
+    candidate = root / relative
+    if _has_symlink_component(root, relative):
+        return []
+    path = candidate.resolve()
+    if not _inside(root, path) or not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [
+            CorpusValidationIssue(
+                "error",
+                "invalid_data_governance",
+                f"Data-governance ledger is not valid JSON: {type(exc).__name__}: {exc}",
+            )
+        ]
+    if not isinstance(payload, dict):
+        return [
+            CorpusValidationIssue(
+                "error",
+                "invalid_data_governance",
+                "Data-governance ledger root must be a JSON object.",
+            )
+        ]
+
+    issues: list[CorpusValidationIssue] = []
+    if payload.get("schema_version") != 1:
+        issues.append(
+            CorpusValidationIssue(
+                "error",
+                "invalid_data_governance_schema",
+                "Data-governance ledger must use schema_version=1.",
+            )
+        )
+    ledger_id = payload.get("ledger_id")
+    if not isinstance(ledger_id, str) or not _IDENTIFIER_RE.fullmatch(ledger_id):
+        issues.append(
+            CorpusValidationIssue(
+                "error",
+                "invalid_data_governance_ledger_id",
+                "Data-governance ledger_id is missing or invalid.",
+            )
+        )
+    if payload.get("contains_personal_data") is not False:
+        issues.append(
+            CorpusValidationIssue(
+                "error",
+                "unsafe_data_governance_content",
+                "The corpus ledger must be sanitized and declare contains_personal_data=false.",
+            )
+        )
+    raw_records = payload.get("records")
+    if not isinstance(raw_records, list):
+        issues.append(
+            CorpusValidationIssue(
+                "error",
+                "invalid_data_governance_records",
+                "Data-governance records must be an array.",
+            )
+        )
+        raw_records = []
+
+    records: dict[str, tuple[str, str]] = {}
+    seen_record_ids: set[str] = set()
+    allowed_record_fields = {"record_id", "record_type", "status"}
+    for index, record in enumerate(raw_records):
+        if not isinstance(record, dict):
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_data_governance_record",
+                    f"Data-governance record {index} must be an object.",
+                )
+            )
+            continue
+        unknown_fields = sorted(set(record) - allowed_record_fields)
+        if unknown_fields:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "unsafe_data_governance_record_fields",
+                    f"Data-governance record {index} contains non-sanitized fields: "
+                    f"{unknown_fields}.",
+                )
+            )
+        record_id = record.get("record_id")
+        record_type = record.get("record_type")
+        status = record.get("status")
+        if not isinstance(record_id, str) or not _IDENTIFIER_RE.fullmatch(record_id):
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_data_governance_record_id",
+                    f"Data-governance record {index} has an invalid record_id.",
+                )
+            )
+            continue
+        if record_id in seen_record_ids:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "duplicate_data_governance_record",
+                    f"Data-governance record_id {record_id!r} is duplicated.",
+                )
+            )
+            continue
+        seen_record_ids.add(record_id)
+        if record_type not in {"license", "consent"}:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "invalid_data_governance_record_type",
+                    f"Record {record_id!r} must have record_type license or consent.",
+                )
+            )
+            continue
+        if status not in {"active", "approved", "valid"}:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "inactive_data_governance_record",
+                    f"Record {record_id!r} is not active/approved/valid.",
+                )
+            )
+            continue
+        records[record_id] = (str(record_type), str(status))
+
+    if manifest.state is not CorpusState.FROZEN:
+        return issues
+    if payload.get("state") not in {"approved", "frozen"}:
+        issues.append(
+            CorpusValidationIssue(
+                "error",
+                "data_governance_not_approved",
+                "A frozen corpus requires an approved or frozen data-governance ledger.",
+            )
+        )
+    if payload.get("corpus_revision") != manifest.corpus_revision:
+        issues.append(
+            CorpusValidationIssue(
+                "error",
+                "data_governance_revision_mismatch",
+                "Data-governance corpus_revision does not match the frozen manifest.",
+            )
+        )
+    for sample in manifest.samples:
+        for record_type, record_id in (
+            ("license", sample.license_record_id),
+            ("consent", sample.consent_record_id),
+        ):
+            if not record_id:
+                continue  # Existing sample-field validation reports the omission.
+            record = records.get(record_id)
+            if record is None:
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "missing_data_governance_record",
+                        f"Referenced {record_type} record {record_id!r} is absent from the ledger.",
+                        sample.sample_id,
+                    )
+                )
+            elif record[0] != record_type:
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "data_governance_record_type_mismatch",
+                        f"Record {record_id!r} is {record[0]!r}, expected {record_type!r}.",
+                        sample.sample_id,
+                    )
+                )
+    return issues
 
 
 def _probe_duration(path: Path) -> float | None:
@@ -282,7 +498,7 @@ def validate_corpus_manifest(
         if manifest.state is CorpusState.FROZEN and not manifest.corpus_revision:
             issues.append(
                 CorpusValidationIssue(
-                    "warning",
+                    "error",
                     "missing_corpus_revision",
                     "Frozen corpus has no explicit corpus_revision and cannot satisfy PCQ-v1.",
                 )
@@ -290,7 +506,7 @@ def validate_corpus_manifest(
         if manifest.state is CorpusState.FROZEN and not manifest.frozen_at_utc:
             issues.append(
                 CorpusValidationIssue(
-                    "warning",
+                    "error",
                     "missing_corpus_freeze_time",
                     "Frozen corpus has no frozen_at_utc provenance and cannot satisfy PCQ-v1.",
                 )
@@ -318,8 +534,10 @@ def validate_corpus_manifest(
                     label=label,
                     path_value=path_value,
                     digest_value=digest_value,
+                    required=manifest.state is CorpusState.FROZEN,
                 )
             )
+        issues.extend(_data_governance_issues(root, manifest))
 
     if bool(manifest.metadata.get("scaffolded")):
         issues.append(
@@ -481,8 +699,22 @@ def validate_corpus_manifest(
         except ValueError as exc:
             issues.append(CorpusValidationIssue("error", "path_escape", str(exc), sample.sample_id))
             continue
-        audio_path = (root / audio_relative).resolve()
-        reference_path = (root / reference_relative).resolve()
+        audio_candidate = root / audio_relative
+        reference_candidate = root / reference_relative
+        if _has_symlink_component(root, audio_relative) or _has_symlink_component(
+            root, reference_relative
+        ):
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "unsafe_sample_artifact",
+                    "Frozen corpus audio/reference files must not be symbolic links.",
+                    sample.sample_id,
+                )
+            )
+            continue
+        audio_path = audio_candidate.resolve()
+        reference_path = reference_candidate.resolve()
         if not _inside(root, audio_path) or not _inside(root, reference_path):
             issues.append(
                 CorpusValidationIssue(
@@ -731,6 +963,29 @@ def validate_corpus_manifest(
                     f"{sorted(item.value for item in splits)}.",
                 )
             )
+
+    if manifest.schema_version == CORPUS_SCHEMA_VERSION:
+        try:
+            computed_identity = manifest.identity
+            declared_identity = manifest.declared_identity
+        except (OSError, ValueError) as exc:
+            issues.append(
+                CorpusValidationIssue(
+                    "error",
+                    "corpus_identity_unavailable",
+                    f"Could not calculate corpus identity: {type(exc).__name__}: {exc}",
+                )
+            )
+        else:
+            if computed_identity != declared_identity:
+                issues.append(
+                    CorpusValidationIssue(
+                        "error",
+                        "corpus_identity_mismatch",
+                        "Declared corpus content does not match the bytes on disk: "
+                        f"declared {declared_identity}, computed {computed_identity}.",
+                    )
+                )
 
     return CorpusValidationReport(tuple(issues), len(manifest.samples), manifest.schema_version)
 

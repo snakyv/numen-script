@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from app.asr.base import ASREngine
+from app.asr.model_source import resolve_faster_whisper_model_source
 from app.core.exceptions import ASRError
 from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment, TranscriptWord
 
@@ -45,9 +46,16 @@ class FasterWhisperEngine(ASREngine):
         if self.num_workers > 0:
             kwargs["num_workers"] = self.num_workers
         try:
-            self.logger.info("Загрузка модели %s...", self.settings.model_size)
+            source = resolve_faster_whisper_model_source(self.settings.model_size)
+            if source.loader_revision is not None:
+                kwargs["revision"] = source.loader_revision
+            self.logger.info(
+                "Загрузка модели %s (revision=%s)...",
+                source.identifier,
+                source.declared_revision or "default",
+            )
             model = WhisperModel(
-                self.settings.model_size,
+                source.identifier,
                 device=self.settings.device,
                 compute_type=self.settings.compute_type,
                 **kwargs,

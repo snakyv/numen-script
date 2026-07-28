@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
@@ -35,7 +36,9 @@ class MeetingWordMetrics:
     reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["speaker_hypotheses_present"] = self.hypothesis_speakers > 0
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +58,17 @@ class StandardDiarizationMetrics:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _meeteval_unavailable_reason(exc: Exception) -> str:
+    reason = f"MeetEval scorer is unavailable: {type(exc).__name__}: {exc}."
+    if os.name == "nt":
+        return (
+            reason
+            + " MeetEval 0.4.3 requires native extensions; use the documented WSL2/Linux "
+            "PCQ environment and run scripts/setup_pcq_wsl.ps1."
+        )
+    return reason + " Install requirements-evaluation.txt with a working C/C++ build toolchain."
 
 
 def canonical_seglst(
@@ -132,7 +146,7 @@ def calculate_meeting_word_metrics(
             hypothesis_speakers=hypothesis_speakers,
             collar_seconds=float(collar_seconds),
             scorer="MeetEval",
-            reason=f"MeetEval scorer is unavailable: {type(exc).__name__}: {exc}",
+            reason=_meeteval_unavailable_reason(exc),
         )
     try:
         cp_result = cp_word_error_rate(reference_records, hypothesis_records)
@@ -168,6 +182,12 @@ def calculate_meeting_word_metrics(
         collar_seconds=float(collar_seconds),
         scorer="MeetEval",
         scorer_version=version("meeteval"),
+        reason=(
+            "No speaker hypotheses were emitted. cpWER/tcpWER=1.0 represents total "
+            "deletion of speaker-attributed reference words and cannot qualify as a pass."
+            if hypothesis_speakers == 0
+            else None
+        ),
     )
 
 
@@ -264,6 +284,12 @@ def calculate_standard_diarization_metrics(
         score_overlap=bool(score_overlap),
         scorer="pyannote.metrics",
         scorer_version=version("pyannote.metrics"),
+        reason=(
+            "No speaker hypotheses were emitted. DER/JER=1.0 represents total missed "
+            "speaker-attributed speech and cannot qualify as a diarization pass."
+            if not hypothesis_values
+            else None
+        ),
     )
 
 

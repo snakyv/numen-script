@@ -114,6 +114,12 @@ def build_corpus_manifest(
                 metadata={"scaffolded": True},
             )
         )
+    support_files = {
+        "annotation_guide": root / "ANNOTATION_GUIDE.md",
+        "normalization_policy": root / "NORMALIZATION_V1.json",
+        "data_governance": root / "DATA_GOVERNANCE_TEMPLATE.json",
+    }
+    support_available = all(path.is_file() and not path.is_symlink() for path in support_files.values())
     manifest = CorpusManifest(
         corpus_id=corpus_id,
         corpus_version=corpus_version,
@@ -125,6 +131,18 @@ def build_corpus_manifest(
         normalization_policy_version=normalization_policy_version,
         state=CorpusState.DRAFT,
         corpus_revision="draft-unfrozen",
+        annotation_guide_path="ANNOTATION_GUIDE.md" if support_available else None,
+        annotation_guide_digest=(
+            sha256_file(support_files["annotation_guide"]) if support_available else None
+        ),
+        normalization_policy_path="NORMALIZATION_V1.json" if support_available else None,
+        normalization_policy_digest=(
+            sha256_file(support_files["normalization_policy"]) if support_available else None
+        ),
+        data_governance_path="DATA_GOVERNANCE_TEMPLATE.json" if support_available else None,
+        data_governance_digest=(
+            sha256_file(support_files["data_governance"]) if support_available else None
+        ),
     )
     save_corpus_manifest(output, manifest)
     return manifest

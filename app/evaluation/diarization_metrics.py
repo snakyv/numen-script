@@ -39,7 +39,15 @@ class DiarizationMetrics:
     scorer_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["speaker_hypotheses_present"] = self.hypothesis_speaker_count > 0
+        payload["interpretation"] = (
+            "DER/JER=1.0 is total missed speaker-attributed speech because diarization "
+            "emitted no speaker hypotheses; this is a qualification failure."
+            if self.reference_speaker_count > 0 and self.hypothesis_speaker_count == 0
+            else None
+        )
+        return payload
 
 
 def _labels_at(items: Sequence[SpeakerInterval], timestamp: float) -> set[str]:
@@ -204,6 +212,7 @@ def calculate_diarization_metrics(
             scorer=standard.scorer,
             scorer_version=standard.scorer_version,
             scorer_status=standard.status,
+            scorer_reason=standard.reason,
         )
 
     confusion = missed = false_alarm = reference_speech = 0.0

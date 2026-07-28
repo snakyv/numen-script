@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
 import wave
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from app.evaluation.manifest import (
     CORPUS_SCHEMA_VERSION,
@@ -44,7 +48,15 @@ def _build_frozen_corpus(root: Path) -> tuple[Path, dict[str, Path]]:
     governance = root / "DATA_GOVERNANCE.json"
     guide.write_text("# Frozen guide\nVerbatim annotation.\n", encoding="utf-8")
     normalization.write_text('{"schema_version":1,"policy_id":"text-v1"}\n', encoding="utf-8")
-    governance.write_text('{"schema_version":1,"records":[]}\n', encoding="utf-8")
+    governance.write_text(
+        '{"schema_version":1,"ledger_id":"pcq-test-ledger","state":"frozen",'
+        '"corpus_revision":"pcq-identity-r1","contains_personal_data":false,'
+        '"records":['
+        '{"record_id":"license-1","record_type":"license","status":"active"},'
+        '{"record_id":"consent-1","record_type":"consent","status":"active"}'
+        ']}\n',
+        encoding="utf-8",
+    )
     guide_digest = sha256_file(guide)
     normalization_digest = sha256_file(normalization)
 
@@ -155,6 +167,7 @@ def _build_frozen_corpus(root: Path) -> tuple[Path, dict[str, Path]]:
         "reference": reference,
         "guide": guide,
         "normalization": normalization,
+        "governance": governance,
     }
 
 
@@ -195,5 +208,99 @@ def test_every_content_byte_family_changes_root_and_tamper_fails(tmp_path: Path)
     independent = verify_corpus(manifest_path)
 
     assert any(item.code == "reference_hash_mismatch" for item in validation.errors)
+    assert any(item.code == "corpus_identity_mismatch" for item in validation.errors)
     assert not independent["valid"]
     assert any("reference SHA-256 mismatch" in item for item in independent["failures"])
+
+
+def test_frozen_corpus_missing_governance_is_a_blocking_error(tmp_path: Path) -> None:
+    manifest_path, targets = _build_frozen_corpus(tmp_path)
+    targets["governance"].unlink()
+
+    report = validate_corpus_manifest(load_corpus_manifest(manifest_path), manifest_path)
+
+    assert not report.valid
+    assert any(item.code == "missing_supporting_artifact" for item in report.errors)
+
+
+def test_frozen_corpus_governance_records_are_cross_checked(tmp_path: Path) -> None:
+    manifest_path, targets = _build_frozen_corpus(tmp_path)
+    governance = targets["governance"]
+    payload = json.loads(governance.read_text(encoding="utf-8"))
+    payload["records"] = [payload["records"][0]]
+    governance.write_text(json.dumps(payload), encoding="utf-8")
+    manifest = load_corpus_manifest(manifest_path)
+    save_corpus_manifest(
+        manifest_path,
+        replace(manifest, data_governance_digest=sha256_file(governance)),
+    )
+
+    report = validate_corpus_manifest(load_corpus_manifest(manifest_path), manifest_path)
+    independent = verify_corpus(manifest_path)
+
+    assert not report.valid
+    assert any(item.code == "missing_data_governance_record" for item in report.errors)
+    assert not independent["valid"]
+    assert any("no valid consent ledger link" in item for item in independent["failures"])
+
+
+def test_frozen_corpus_rejects_personal_data_in_sanitized_ledger(tmp_path: Path) -> None:
+    manifest_path, targets = _build_frozen_corpus(tmp_path)
+    governance = targets["governance"]
+    payload = json.loads(governance.read_text(encoding="utf-8"))
+    payload["contains_personal_data"] = True
+    governance.write_text(json.dumps(payload), encoding="utf-8")
+    manifest = load_corpus_manifest(manifest_path)
+    save_corpus_manifest(
+        manifest_path,
+        replace(manifest, data_governance_digest=sha256_file(governance)),
+    )
+
+    report = validate_corpus_manifest(load_corpus_manifest(manifest_path), manifest_path)
+
+    assert not report.valid
+    assert any(item.code == "unsafe_data_governance_content" for item in report.errors)
+
+
+def test_frozen_corpus_rejects_non_sanitized_governance_record_fields(
+    tmp_path: Path,
+) -> None:
+    manifest_path, targets = _build_frozen_corpus(tmp_path)
+    governance = targets["governance"]
+    payload = json.loads(governance.read_text(encoding="utf-8"))
+    payload["records"][1]["subject_email"] = "must-not-enter-release-evidence@example.test"
+    governance.write_text(json.dumps(payload), encoding="utf-8")
+    manifest = load_corpus_manifest(manifest_path)
+    save_corpus_manifest(
+        manifest_path,
+        replace(manifest, data_governance_digest=sha256_file(governance)),
+    )
+
+    report = validate_corpus_manifest(load_corpus_manifest(manifest_path), manifest_path)
+    independent = verify_corpus(manifest_path)
+
+    assert not report.valid
+    assert any(
+        item.code == "unsafe_data_governance_record_fields" for item in report.errors
+    )
+    assert not independent["valid"]
+    assert any("non-sanitized fields" in item for item in independent["failures"])
+
+
+def test_frozen_corpus_rejects_intermediate_symlink_components(tmp_path: Path) -> None:
+    manifest_path, _ = _build_frozen_corpus(tmp_path)
+    references = tmp_path / "references"
+    physical_references = tmp_path / "physical-references"
+    references.rename(physical_references)
+    try:
+        references.symlink_to(physical_references, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks are unavailable on this platform: {exc}")
+
+    report = validate_corpus_manifest(load_corpus_manifest(manifest_path), manifest_path)
+    independent = verify_corpus(manifest_path)
+
+    assert not report.valid
+    assert any(item.code == "unsafe_sample_artifact" for item in report.errors)
+    assert not independent["valid"]
+    assert any("Symbolic links are not allowed" in item for item in independent["failures"])

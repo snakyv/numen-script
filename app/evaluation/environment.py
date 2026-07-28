@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.asr.model_source import is_immutable_model_revision
 from app.evaluation.identity import directory_identity, semantic_identity, sha256_bytes, sha256_file
 from app.storage.manifest import now_utc_iso
 
@@ -36,6 +37,31 @@ _SOURCE_ROOT_FILES = (
 )
 
 
+def calculate_model_identity(
+    packages: dict[str, str | None],
+    *,
+    model_identifier: str | None = None,
+    model_revision: str | None,
+    model_files_sha256: str | None,
+) -> str:
+    """Return the exact model identity linked into release evidence."""
+
+    payload = {
+        "model_revision": model_revision,
+        "model_files_sha256": model_files_sha256,
+        "faster_whisper": packages.get("faster-whisper"),
+        "ctranslate2": packages.get("ctranslate2"),
+        "torch": packages.get("torch"),
+        "whisperx": packages.get("whisperx"),
+        "pyannote_audio": packages.get("pyannote.audio"),
+    }
+    # Preserve verification compatibility for historical non-release evidence,
+    # while every new release run requires and hashes the explicit identifier.
+    if model_identifier:
+        payload["model_identifier"] = model_identifier
+    return semantic_identity(payload)
+
+
 @dataclass(frozen=True, slots=True)
 class EnvironmentSnapshot:
     captured_at_utc: str
@@ -59,6 +85,7 @@ class EnvironmentSnapshot:
     dependency_identity: str | None = None
     dependency_lock_sha256: str | None = None
     model_identity: str | None = None
+    model_identifier: str | None = None
     model_revision: str | None = None
     model_files_sha256: str | None = None
     model_identity_complete: bool = False
@@ -135,7 +162,11 @@ def _dependency_lock(root: Path) -> tuple[str | None, dict[str, str]]:
     return (semantic_identity(records) if records else None), records
 
 
-def capture_environment(project_root: Path | None = None) -> EnvironmentSnapshot:
+def capture_environment(
+    project_root: Path | None = None,
+    *,
+    model_identifier: str | None = None,
+) -> EnvironmentSnapshot:
     root = (project_root or Path.cwd()).resolve()
     packages: dict[str, str | None] = {}
     for package in _TRACKED_PACKAGES:
@@ -200,22 +231,23 @@ def capture_environment(project_root: Path | None = None) -> EnvironmentSnapshot
     dependency_identity = semantic_identity({"packages": resolved_packages, "lock_sha256": lock_identity})
     model_revision = os.environ.get("NUMEN_MODEL_REVISION") or os.environ.get("HF_MODEL_REVISION")
     model_path_value = os.environ.get("NUMEN_MODEL_PATH")
-    model_path = None if not model_path_value else Path(model_path_value).expanduser().resolve()
+    model_path_candidate = None if not model_path_value else Path(model_path_value).expanduser()
+    model_path_is_symlink = bool(model_path_candidate and model_path_candidate.is_symlink())
+    model_path = None if model_path_candidate is None else model_path_candidate.resolve()
+    effective_model_identifier = (
+        "local-ctranslate2"
+        if model_path is not None
+        else ((model_identifier or "").strip() or None)
+    )
     model_files_sha256: str | None = None
-    if model_path is not None and model_path.is_file():
-        model_files_sha256 = sha256_file(model_path)
-    elif model_path is not None and model_path.is_dir():
+    if model_path is not None and model_path.is_dir() and not model_path_is_symlink:
         model_files_sha256 = directory_identity(model_path)
-    model_payload = {
-        "model_revision": model_revision,
-        "model_files_sha256": model_files_sha256,
-        "faster_whisper": packages.get("faster-whisper"),
-        "ctranslate2": packages.get("ctranslate2"),
-        "torch": packages.get("torch"),
-        "whisperx": packages.get("whisperx"),
-        "pyannote_audio": packages.get("pyannote.audio"),
-    }
-    model_identity = semantic_identity(model_payload)
+    model_identity = calculate_model_identity(
+        packages,
+        model_identifier=effective_model_identifier,
+        model_revision=model_revision,
+        model_files_sha256=model_files_sha256,
+    )
     identity_payload = {
         "python": sys.version.split()[0],
         "platform": platform.platform(),
@@ -251,11 +283,16 @@ def capture_environment(project_root: Path | None = None) -> EnvironmentSnapshot
         dependency_identity=dependency_identity,
         dependency_lock_sha256=lock_identity,
         model_identity=model_identity,
+        model_identifier=effective_model_identifier,
         model_revision=model_revision,
         model_files_sha256=model_files_sha256,
-        model_identity_complete=bool(model_revision)
+        model_identity_complete=bool(effective_model_identifier)
+        and is_immutable_model_revision(
+            model_revision,
+            local_model=model_path is not None,
+        )
         and (model_path is None or model_files_sha256 is not None),
     )
 
 
-__all__ = ["EnvironmentSnapshot", "capture_environment"]
+__all__ = ["EnvironmentSnapshot", "calculate_model_identity", "capture_environment"]

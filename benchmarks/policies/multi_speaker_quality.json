@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-multi-speaker-quality",
+  "policy_version": "1.0.0",
+  "profile": "multi_speaker_quality",
+  "release": false,
+  "description": "Fail-closed component profile for speaker diarization, meeting word attribution, and word alignment.",
+  "normalization_policy_version": "numen-text-v1",
+  "required_metrics": {
+    "der": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "Standard pyannote.metrics DER over reviewed multi-speaker speech."
+    },
+    "jer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "Standard pyannote.metrics JER over reviewed multi-speaker speech."
+    },
+    "cpwer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "MeetEval cpWER over speaker-attributed meeting references."
+    },
+    "tcpwer": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 1,
+      "description": "MeetEval tcpWER over timed speaker-attributed meeting references."
+    },
+    "alignment_word_timestamp_mae_seconds": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Timestamp error over matched reviewed words."
+    },
+    "alignment_word_coverage": {
+      "required": true,
+      "minimum_denominator": 1,
+      "minimum_sample_count": 1,
+      "minimum_coverage_seconds": 0,
+      "description": "Coverage of reviewed words by aligned hypothesis words."
+    }
+  },
+  "corpus_requirements": {
+    "minimum_multi_speaker_seconds": 1,
+    "require_segment_timings": true,
+    "require_speaker_groups": true
+  },
+  "metadata": {
+    "purpose": "component-validation",
+    "required_run_configuration": {
+      "diarize": true,
+      "align_words": true,
+      "hf_token_configured": true
+    },
+    "external_scorers": [
+      "meeteval==0.4.3",
+      "pyannote.metrics>=4,<5"
+    ],
+    "release_blocking": false
+  }
+}

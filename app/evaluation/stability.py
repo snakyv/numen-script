@@ -11,6 +11,9 @@ _STABILITY_METRICS = (
     "wer",
     "cer",
     "rtf",
+    "rtf_p95",
+    "processing_seconds",
+    "processing_seconds_p95",
     "short_utterance_recall",
     "harmful_repair_rate",
     "hallucinated_words_per_silence_minute",
@@ -124,9 +127,13 @@ def analyze_run_stability(
             if None in values or "" in values or len(values) != 1:
                 raise ValueError(f"Repeated runs have incompatible {key} values.")
         hardware_labels = {run.get("hardware_label") for run in runs}
-        hardware_labels.discard(None)
-        if len(hardware_labels) > 1:
+        if None in hardware_labels or "" in hardware_labels:
+            raise ValueError("Repeated Stage 9 runs require an explicit hardware label.")
+        if len(hardware_labels) != 1:
             raise ValueError("Repeated runs use different hardware labels.")
+        seeds = {run.get("random_seed") for run in runs}
+        if None in seeds or len(seeds) != 1:
+            raise ValueError("Repeated Stage 9 runs require one identical fixed random seed.")
 
     required_count = expected_run_count or len(runs)
     metrics: dict[str, Any] = {}
@@ -165,11 +172,16 @@ def analyze_run_stability(
             },
         }
     complete = len(runs) == required_count and not diagnostics
+    warm_count = len([run for run in runs if _performance_mode(run) == "warm"])
+    cold_count = len([run for run in runs if _performance_mode(run) == "cold"])
     return {
         "schema_version": 3,
         "corpus_identity": next(iter(identities)),
         "evaluation_policy_identity": runs[0].get("evaluation_policy_identity"),
         "source_identity": runs[0].get("source_identity"),
+        "dependency_identity": runs[0].get("dependency_identity"),
+        "model_identity": runs[0].get("model_identity"),
+        "configuration_identity": _configuration_identity(runs[0]),
         "run_ids": [run.get("run_id") for run in runs],
         "expected_run_count": required_count,
         "observed_run_count": len(runs),
@@ -178,10 +190,14 @@ def analyze_run_stability(
         "metrics": metrics,
         "partitions": partitions,
         "seeds": [run.get("random_seed") for run in runs],
+        "random_seed": runs[0].get("random_seed"),
         "hardware_label": runs[0].get("hardware_label"),
+        "observed_warm_runs": warm_count,
+        "observed_cold_runs": cold_count,
+        "performance_claim_eligible": complete and warm_count >= 3 and cold_count >= 1,
         "note": (
-            "three_sigma_observation is descriptive only. Review repeated-run variance "
-            "before choosing explicit regression thresholds."
+            "Performance claims require at least three warm repeats and a separately "
+            "evidenced process-cold run. three_sigma_observation is descriptive only."
         ),
     }
 

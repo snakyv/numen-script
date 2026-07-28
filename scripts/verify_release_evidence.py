@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _MAX_FILE_BYTES = 512 * 1024 * 1024
 _MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
@@ -50,7 +51,16 @@ def normalize_relative_path(value: Any) -> str:
 
 def _safe_local_path(root: Path, value: Any) -> Path:
     relative = normalize_relative_path(value)
-    path = (root / relative).resolve()
+    candidate = root
+    for component in PurePosixPath(relative).parts:
+        candidate /= component
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Symbolic links are not allowed in frozen corpus content: {relative!r}."
+            )
+    if candidate.is_symlink():
+        raise ValueError(f"Symbolic links are not allowed in frozen corpus content: {relative!r}.")
+    path = candidate.resolve()
     try:
         path.relative_to(root)
     except ValueError as exc:
@@ -142,13 +152,22 @@ def verify_corpus(path: Path) -> dict[str, Any]:
                 failures.append(f"{kind} SHA-256 mismatch for {sample.get('sample_id')!r}.")
             if size != sample.get(size_key):
                 failures.append(f"{kind} byte-size mismatch for {sample.get('sample_id')!r}.")
-        audio_digest, audio_size = actual.get(
+        audio_digest, observed_audio_size = actual.get(
             "audio",
             (str(sample.get("audio_sha256", "")), sample.get("audio_size_bytes")),
         )
-        reference_digest, reference_size = actual.get(
+        reference_digest, observed_reference_size = actual.get(
             "reference",
             (str(sample.get("reference_sha256", "")), sample.get("reference_size_bytes")),
+        )
+        # Schema v2 makes sample sizes optional for authoring but release policy
+        # requires them. Keep an omitted size as ``null`` in the identity payload;
+        # otherwise merely opening a draft on disk would alter its declared root.
+        audio_size = (
+            observed_audio_size if sample.get("audio_size_bytes") is not None else None
+        )
+        reference_size = (
+            observed_reference_size if sample.get("reference_size_bytes") is not None else None
         )
         semantic_samples.append(
             {
@@ -192,6 +211,7 @@ def verify_corpus(path: Path) -> dict[str, Any]:
                 },
             )
         )
+    governance_payload: dict[str, Any] | None = None
     for kind, path_key, digest_key in (
         ("annotation_guide", "annotation_guide_path", "annotation_guide_digest"),
         ("normalization_policy", "normalization_policy_path", "normalization_policy_digest"),
@@ -213,14 +233,78 @@ def verify_corpus(path: Path) -> dict[str, Any]:
         actual_digest = sha256_file(local_path)
         if actual_digest != digest:
             failures.append(f"{kind} SHA-256 mismatch.")
+        if kind == "data_governance":
+            try:
+                loaded_governance = json.loads(local_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_governance, dict):
+                    governance_payload = loaded_governance
+                else:
+                    failures.append("Data-governance ledger root is not an object.")
+            except Exception as exc:
+                failures.append(f"Invalid data-governance JSON: {exc}")
         records.append(
             {
                 "path": value,
-                "size_bytes": local_path.stat().st_size,
+                "size_bytes": None,
                 "sha256": actual_digest,
                 "kind": kind,
             }
         )
+    if governance_payload is not None:
+        if governance_payload.get("schema_version") != 1:
+            failures.append("Data-governance ledger does not use schema_version=1.")
+        if governance_payload.get("contains_personal_data") is not False:
+            failures.append("Data-governance ledger is not sanitized.")
+        if raw.get("state") == "frozen":
+            if governance_payload.get("state") not in {"approved", "frozen"}:
+                failures.append("Frozen corpus data-governance ledger is not approved/frozen.")
+            if governance_payload.get("corpus_revision") != raw.get("corpus_revision"):
+                failures.append("Data-governance corpus revision mismatch.")
+        governance_records: dict[str, str] = {}
+        seen_governance_records: set[str] = set()
+        allowed_record_fields = {"record_id", "record_type", "status"}
+        raw_governance_records = governance_payload.get("records")
+        if not isinstance(raw_governance_records, list):
+            failures.append("Data-governance records are not an array.")
+            raw_governance_records = []
+        for record in raw_governance_records:
+            if not isinstance(record, dict):
+                failures.append("Data-governance record is not an object.")
+                continue
+            unknown_fields = sorted(set(record) - allowed_record_fields)
+            if unknown_fields:
+                failures.append(
+                    f"Data-governance record contains non-sanitized fields: {unknown_fields}."
+                )
+            record_id = record.get("record_id")
+            record_type = record.get("record_type")
+            status = record.get("status")
+            if not isinstance(record_id, str) or not _IDENTIFIER_RE.fullmatch(record_id):
+                failures.append("Data-governance record has an invalid record_id.")
+                continue
+            if record_id in seen_governance_records:
+                failures.append(f"Duplicate data-governance record: {record_id!r}.")
+                continue
+            seen_governance_records.add(record_id)
+            if record_type not in {"license", "consent"}:
+                failures.append(f"Invalid data-governance record type: {record_id!r}.")
+                continue
+            if status not in {"active", "approved", "valid"}:
+                failures.append(f"Inactive data-governance record: {record_id!r}.")
+                continue
+            governance_records[record_id] = str(record_type)
+        for sample in raw.get("samples", []):
+            if not isinstance(sample, dict):
+                continue
+            for record_type, field_name in (
+                ("license", "license_record_id"),
+                ("consent", "consent_record_id"),
+            ):
+                record_id = sample.get(field_name)
+                if not isinstance(record_id, str) or governance_records.get(record_id) != record_type:
+                    failures.append(
+                        f"Sample {sample.get('sample_id')!r} has no valid {record_type} ledger link."
+                    )
     semantic_payload = {
         "schema_version": 2,
         "corpus_id": str(raw.get("corpus_id", "")),

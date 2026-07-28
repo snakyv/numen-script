@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
+from app.evaluation.pcq_contract import verify_pcq_contract
 from app.evaluation.qualification import (
     BUILTIN_POLICY_DIRECTORY,
     QualificationPolicy,
@@ -22,10 +24,30 @@ EXPECTED_POLICY_NAMES = {
     "diarization_quality",
     "exploratory",
     "full_release",
+    "multi_speaker_quality",
     "product_challenge_v1",
     "repair_safety",
     "silence_safety",
 }
+
+PCQ_CONTRACT_FILES = (
+    Path("PCQ_V1_LOCK.json"),
+    Path("ANNOTATION_GUIDE.md"),
+    Path("NORMALIZATION_V1.json"),
+    Path("DATA_GOVERNANCE_TEMPLATE.json"),
+    Path("policies/product_challenge_v1.json"),
+)
+
+
+def _copy_pcq_contract_fixture(project_root: Path, destination_root: Path) -> None:
+    """Copy only the immutable PCQ contract, never generated benchmark runs."""
+
+    source_root = project_root / "benchmarks"
+    destination_benchmarks = destination_root / "benchmarks"
+    for relative in PCQ_CONTRACT_FILES:
+        destination = destination_benchmarks / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_root / relative, destination)
 
 
 def _policy_payload() -> dict[str, object]:
@@ -174,3 +196,62 @@ def test_invalid_run_corpus_is_reported_without_python_traceback(
     assert "Evaluation input error: Invalid benchmark corpus:" in captured.err
     assert "Traceback" not in captured.err
     assert not (tmp_path / "runs" / "invalid-corpus-check").exists()
+
+
+def test_pcq_policy_and_governance_lock_reject_tampering(tmp_path: Path) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    _copy_pcq_contract_fixture(project_root, tmp_path)
+
+    assert verify_pcq_contract(tmp_path)["valid"]
+    policy_path = tmp_path / "benchmarks" / "policies" / "product_challenge_v1.json"
+    payload = json.loads(policy_path.read_text(encoding="utf-8"))
+    payload["description"] = "tampered"
+    policy_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert not verify_pcq_contract(tmp_path)["valid"]
+    with pytest.raises(QualificationPolicyError, match="not the trusted"):
+        load_qualification_policy(policy_path)
+
+
+@pytest.mark.parametrize(
+    "artifact_name",
+    ("ANNOTATION_GUIDE.md", "NORMALIZATION_V1.json", "DATA_GOVERNANCE_TEMPLATE.json"),
+)
+def test_pcq_lock_rejects_each_governance_artifact_tamper(
+    tmp_path: Path,
+    artifact_name: str,
+) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    _copy_pcq_contract_fixture(project_root, tmp_path)
+    artifact = tmp_path / "benchmarks" / artifact_name
+    artifact.write_bytes(artifact.read_bytes() + b"\n")
+
+    report = verify_pcq_contract(tmp_path)
+
+    assert not report["valid"]
+    assert any(artifact_name in failure for failure in report["failures"])
+
+
+def test_pcq_lock_rejects_intermediate_symlink_directory(tmp_path: Path) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    _copy_pcq_contract_fixture(project_root, tmp_path)
+    policies = tmp_path / "benchmarks" / "policies"
+    physical_policies = tmp_path / "benchmarks" / "physical-policies"
+    policies.rename(physical_policies)
+    try:
+        policies.symlink_to(physical_policies, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks are unavailable on this platform: {exc}")
+
+    report = verify_pcq_contract(tmp_path)
+
+    assert not report["valid"]
+    assert any("symbolic link" in failure for failure in report["failures"])
+
+
+@pytest.mark.parametrize("relative", PCQ_CONTRACT_FILES)
+def test_pcq_contract_files_have_platform_stable_line_endings(relative: Path) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    payload = (project_root / "benchmarks" / relative).read_bytes()
+
+    assert b"\r\n" not in payload

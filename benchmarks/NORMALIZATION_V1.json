@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "policy_id": "numen-text-v1",
+  "unicode_normalization": "NFC",
+  "primary_wer": {
+    "case_sensitive": false,
+    "retain_letters_and_numbers": true,
+    "remove_punctuation": true,
+    "collapse_whitespace": true,
+    "translate_text": false,
+    "remove_fillers": false,
+    "remove_disfluencies": false,
+    "spoken_number_expansion": "disabled",
+    "language_specific_transliteration": "disabled"
+  },
+  "primary_cer": {
+    "inherits_primary_wer": true,
+    "remove_spaces": true
+  },
+  "diagnostic_metrics": {
+    "punctuation": "multiset_f1_on_unicode_punctuation",
+    "capitalization": "multiset_f1_on_capitalized_word_forms",
+    "numbers": "multiset_f1_on_verbatim_numeric_spans",
+    "entities": "requires_explicit_reviewed_entity_spans"
+  },
+  "languages": {
+    "en": {"locale_specific_rewrites": []},
+    "es": {"locale_specific_rewrites": []},
+    "pl": {"locale_specific_rewrites": []},
+    "ru": {"locale_specific_rewrites": []},
+    "uk": {"locale_specific_rewrites": []}
+  },
+  "notes": [
+    "Display text remains verbatim and punctuated.",
+    "Any scoring-rule change creates a new policy digest and corpus revision."
+  ]
+}

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from app.asr.model_source import is_immutable_model_revision, is_model_content_digest
 from app.evaluation.identity import semantic_identity, sha256_file
 from app.storage.manifest import now_utc_iso, read_json, write_json
 
@@ -224,6 +225,54 @@ def verify_quality_run_integrity(directory: Path | str) -> tuple[bool, tuple[str
             environment_value = environment.get(environment_key)
             if environment_value and run.get(run_key) != environment_value:
                 failures.append(f"run.json field {run_key!r} does not match environment.json.")
+        qualification = run.get("qualification", {})
+        release_eligible = bool(
+            isinstance(qualification, dict) and qualification.get("release_eligible")
+        )
+        if release_eligible:
+            if environment.get("model_identity_complete") is not True:
+                failures.append("Release-eligible run has an incomplete model identity.")
+            revision = environment.get("model_revision")
+            model_identifier = environment.get("model_identifier")
+            model_files_sha256 = environment.get("model_files_sha256")
+            local_model = is_model_content_digest(
+                model_files_sha256 if isinstance(model_files_sha256, str) else None
+            )
+            if not isinstance(model_identifier, str) or not model_identifier.strip():
+                failures.append("Release-eligible run has no explicit model identifier.")
+            if model_files_sha256 is not None and not local_model:
+                failures.append("Release-eligible run has an invalid local-model SHA-256.")
+            if not isinstance(revision, str) or not revision.strip():
+                failures.append("Release-eligible run has no explicit model revision.")
+            elif not is_immutable_model_revision(
+                revision,
+                local_model=local_model,
+            ):
+                failures.append("Release-eligible run has no immutable model revision.")
+        packages = environment.get("packages")
+        if isinstance(packages, dict) and environment.get("model_identity"):
+            from app.evaluation.environment import calculate_model_identity
+
+            expected_model_identity = calculate_model_identity(
+                packages,
+                model_identifier=(
+                    str(environment["model_identifier"])
+                    if environment.get("model_identifier") is not None
+                    else None
+                ),
+                model_revision=(
+                    str(environment["model_revision"])
+                    if environment.get("model_revision") is not None
+                    else None
+                ),
+                model_files_sha256=(
+                    str(environment["model_files_sha256"])
+                    if environment.get("model_files_sha256") is not None
+                    else None
+                ),
+            )
+            if expected_model_identity != environment.get("model_identity"):
+                failures.append("environment.json model identity does not match its revision/files.")
 
     if int(run.get("schema_version", 1) or 1) >= 3:
         try:

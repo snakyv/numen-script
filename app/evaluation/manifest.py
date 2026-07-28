@@ -519,10 +519,18 @@ class CorpusManifest:
                 reference = (root / normalize_relative_path(sample.reference_path)).resolve()
                 if audio.is_file():
                     actual_audio = sha256_file(audio)
-                    actual_audio_size = audio.stat().st_size
+                    # A draft may intentionally omit byte-size declarations. Do not
+                    # silently add undeclared semantics to its computed identity: a
+                    # frozen/release corpus is required to declare these sizes and is
+                    # validated separately. When a size is declared, use the observed
+                    # value so a mismatch changes the computed root as well as raising
+                    # a validation error.
+                    if sample.audio_size_bytes is not None:
+                        actual_audio_size = audio.stat().st_size
                 if reference.is_file():
                     actual_reference = sha256_file(reference)
-                    actual_reference_size = reference.stat().st_size
+                    if sample.reference_size_bytes is not None:
+                        actual_reference_size = reference.stat().st_size
             semantic_sample = sample.semantic_dict(
                 schema_version=self.schema_version,
                 actual_audio_sha256=actual_audio,
@@ -569,13 +577,15 @@ class CorpusManifest:
                 continue
             path = normalize_relative_path(raw_path)
             digest = declared_digest
-            size: int | None = None
             if root is not None:
                 resolved = (root / path).resolve()
                 if resolved.is_file():
                     digest = sha256_file(resolved)
-                    size = resolved.stat().st_size
-            records.append({"path": path, "size_bytes": size, "sha256": digest, "kind": kind})
+            # Supporting-artifact sizes are not fields in corpus schema v2. Keep
+            # their identity record size-less so declared and observed roots differ
+            # only when bytes (the SHA-256) differ, not merely because the file is
+            # available on disk.
+            records.append({"path": path, "size_bytes": None, "sha256": digest, "kind": kind})
         payload = {
             "schema_version": self.schema_version,
             "corpus_id": self.corpus_id,

@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from app.asr.model_source import is_immutable_model_revision, is_model_content_digest
 from app.evaluation.artifacts import verify_quality_run_integrity
 from app.evaluation.manifest import CORPUS_SCHEMA_VERSION, CorpusManifest, CorpusState
 from app.evaluation.qualification import (
@@ -75,6 +76,25 @@ def _validate_stage9_promotion(source: Path, run: dict[str, Any]) -> None:
         raise ValueError("Cannot promote a Stage 9 baseline when git_dirty is not explicitly false.")
     if not environment.get("model_identity_complete"):
         raise ValueError("Cannot promote a baseline without a pinned model revision identity.")
+    if not isinstance(environment.get("model_identifier"), str) or not str(
+        environment.get("model_identifier")
+    ).strip():
+        raise ValueError("Cannot promote a baseline without an explicit model identifier.")
+    model_files_sha256 = environment.get("model_files_sha256")
+    local_model = is_model_content_digest(
+        model_files_sha256 if isinstance(model_files_sha256, str) else None
+    )
+    if model_files_sha256 is not None and not local_model:
+        raise ValueError("Cannot promote a baseline with an invalid local-model SHA-256.")
+    if not isinstance(environment.get("model_revision"), str) or not str(
+        environment.get("model_revision")
+    ).strip():
+        raise ValueError("Cannot promote a baseline without an explicit model revision.")
+    if not is_immutable_model_revision(
+        str(environment["model_revision"]),
+        local_model=local_model,
+    ):
+        raise ValueError("Cannot promote a baseline without an immutable model revision.")
     qualification = run.get("qualification", {})
     if not isinstance(qualification, dict) or not qualification.get("release_eligible"):
         raise ValueError("Cannot promote a run that is not release-qualified.")

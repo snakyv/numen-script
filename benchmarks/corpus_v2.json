@@ -26,6 +26,6 @@
   "normalization_policy_path": "NORMALIZATION_V1.json",
   "normalization_policy_digest": "d7a0ce3f52e401a129d5cbbd8c2bc274d83677fc66304544f1170adfb406d600",
   "data_governance_path": "DATA_GOVERNANCE_TEMPLATE.json",
-  "data_governance_digest": "1ce7aac7712078fad042e103e9c41851a9c1cf86acadb1be930ace5f24b766bf",
+  "data_governance_digest": "beb26fc62bc2c6b6a50ee97c07cb66c3f21d4e8aaac4d775f61c15bd779232ab",
   "samples": []
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
@@ -22,6 +23,7 @@ from app.evaluation.validation import validate_corpus_manifest
 QUALIFICATION_POLICY_SCHEMA_VERSION = 1
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BUILTIN_POLICY_DIRECTORY = PROJECT_ROOT / "benchmarks" / "policies"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 SUPPORTED_METRIC_NAMES = frozenset(
     {
@@ -119,6 +121,15 @@ def _optional_text(value: Any, field_name: str) -> str:
     if value is None:
         return ""
     return _description_text(value, field_name)
+
+
+def _optional_sha256(value: Any, field_name: str) -> str:
+    parsed = _optional_text(value, field_name)
+    if parsed and not _SHA256_RE.fullmatch(parsed):
+        raise QualificationPolicyError(
+            f"Qualification policy field {field_name!r} must be a lowercase SHA-256 digest."
+        )
+    return parsed
 
 
 def _strict_boolean(value: Any, field_name: str, *, default: bool) -> bool:
@@ -338,6 +349,7 @@ class QualificationPolicy:
     normalization_policy_version: str = ""
     normalization_policy_digest: str = ""
     annotation_guide_digest: str = ""
+    data_governance_digest: str = ""
     schema_version: int = 1
     description: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -357,6 +369,7 @@ class QualificationPolicy:
             "normalization_policy_version",
             "normalization_policy_digest",
             "annotation_guide_digest",
+            "data_governance_digest",
             "description",
             "metadata",
         }
@@ -393,13 +406,17 @@ class QualificationPolicy:
             payload.get("normalization_policy_version"),
             "normalization_policy_version",
         )
-        normalization_policy_digest = _optional_text(
+        normalization_policy_digest = _optional_sha256(
             payload.get("normalization_policy_digest"),
             "normalization_policy_digest",
         )
-        annotation_guide_digest = _optional_text(
+        annotation_guide_digest = _optional_sha256(
             payload.get("annotation_guide_digest"),
             "annotation_guide_digest",
+        )
+        data_governance_digest = _optional_sha256(
+            payload.get("data_governance_digest"),
+            "data_governance_digest",
         )
         if release and not normalization_policy_version:
             raise QualificationPolicyError("Release policies must declare normalization_policy_version.")
@@ -419,6 +436,7 @@ class QualificationPolicy:
             normalization_policy_version=normalization_policy_version,
             normalization_policy_digest=normalization_policy_digest,
             annotation_guide_digest=annotation_guide_digest,
+            data_governance_digest=data_governance_digest,
             schema_version=schema_version,
             description=_optional_text(payload.get("description"), "description"),
             metadata=dict(metadata),
@@ -448,6 +466,7 @@ class QualificationPolicy:
             "normalization_policy_version": self.normalization_policy_version,
             "normalization_policy_digest": self.normalization_policy_digest,
             "annotation_guide_digest": self.annotation_guide_digest,
+            "data_governance_digest": self.data_governance_digest,
             "required_metrics": {
                 name: requirement.to_dict() for name, requirement in sorted(self.required_metrics.items())
             },
@@ -586,8 +605,16 @@ def load_qualification_policy(path: Path | str) -> QualificationPolicy:
             f"line {exc.lineno}, column {exc.colno}: {exc.msg}."
         ) from exc
     try:
-        return QualificationPolicy.from_dict(payload)
-    except QualificationPolicyError as exc:
+        policy = QualificationPolicy.from_dict(payload)
+        if (
+            policy.policy_id == "numen-product-challenge-v1"
+            or policy.profile == "product_challenge_v1"
+        ):
+            from app.evaluation.pcq_contract import assert_trusted_pcq_policy
+
+            assert_trusted_pcq_policy(resolved, semantic_identity=policy.identity)
+        return policy
+    except (QualificationPolicyError, ValueError) as exc:
         raise QualificationPolicyError(f"Invalid qualification policy {resolved}: {exc}") from exc
 
 
@@ -753,6 +780,7 @@ def build_metric_availability(
         item
         for item in completed
         if (_number(sample_metrics(item), "diarization", "reference_speech_seconds") or 0.0) > 0.0
+        and (_number(sample_metrics(item), "diarization", "reference_speaker_count") or 0) >= 2
     ]
     diarization_seconds = sum(
         float(_number(sample_metrics(item), "diarization", "reference_speech_seconds") or 0.0)
@@ -773,6 +801,7 @@ def build_metric_availability(
         for item in completed
         if sample_metrics(item).get("meeting", {}).get("status") == "measured"
         and (_number(sample_metrics(item), "meeting", "reference_words") or 0) > 0
+        and (_number(sample_metrics(item), "meeting", "reference_speakers") or 0) >= 2
     ]
     meeting_words = sum(
         int(_number(sample_metrics(item), "meeting", "reference_words") or 0) for item in meeting_samples
@@ -1052,6 +1081,114 @@ def metric_qualification_issues(
     return tuple(issues)
 
 
+def execution_qualification_issues(
+    samples: list[Any] | tuple[Any, ...],
+    policy: QualificationPolicy,
+    *,
+    configuration: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Validate prerequisites that a numeric metric envelope cannot prove alone.
+
+    A DER of 1.0 and a cpWER of 1.0 are valid numeric scorer outputs when no
+    speaker hypotheses exist. They are useful diagnostics, but must never be
+    mistaken for evidence that diarization actually ran.
+    """
+
+    required = {
+        name for name, requirement in policy.required_metrics.items() if requirement.required
+    }
+    speaker_metrics = required & {"der", "jer", "cpwer", "tcpwer"}
+    alignment_metrics = required & {
+        "alignment_word_coverage",
+        "alignment_word_timestamp_mae_seconds",
+        "timing_invariant_violation_rate",
+    }
+    if not speaker_metrics and not alignment_metrics:
+        return ()
+
+    issues: list[str] = []
+    transcriber: Mapping[str, Any] = {}
+    if isinstance(configuration, Mapping):
+        candidate = configuration.get("transcriber", {})
+        if isinstance(candidate, Mapping):
+            transcriber = candidate
+    if not transcriber:
+        issues.append(
+            "Run configuration evidence is unavailable for required speaker/alignment metrics."
+        )
+    if speaker_metrics and transcriber:
+        if transcriber.get("diarize") is not True:
+            issues.append(
+                "Speaker metrics require diarization, but the run configuration has diarize=false."
+            )
+        if not bool(transcriber.get("hf_token_configured")):
+            issues.append(
+                "Speaker metrics require HF_TOKEN, but the run configuration recorded no token."
+            )
+    if alignment_metrics and transcriber and transcriber.get("align_words") is not True:
+        issues.append(
+            "Alignment metrics require align_words=true in the product-challenge configuration."
+        )
+
+    def field(item: Any, name: str, default: Any = None) -> Any:
+        if isinstance(item, Mapping):
+            return item.get(name, default)
+        return getattr(item, name, default)
+
+    for sample in samples:
+        if field(sample, "status") != "completed":
+            continue
+        metrics = field(sample, "metrics", {})
+        if not isinstance(metrics, Mapping):
+            continue
+        sample_id = str(field(sample, "sample_id", "unknown"))
+        diarization = metrics.get("diarization", {})
+        meeting = metrics.get("meeting", {})
+        alignment = metrics.get("alignment", {})
+        diarization = diarization if isinstance(diarization, Mapping) else {}
+        meeting = meeting if isinstance(meeting, Mapping) else {}
+        alignment = alignment if isinstance(alignment, Mapping) else {}
+        reference_speakers = max(
+            int(diarization.get("reference_speaker_count", 0) or 0),
+            int(meeting.get("reference_speakers", 0) or 0),
+            int(field(sample, "expected_speakers", 0) or 0),
+        )
+        if speaker_metrics and reference_speakers >= 2:
+            diarization_hypotheses = int(
+                diarization.get("hypothesis_speaker_count", 0) or 0
+            )
+            meeting_hypotheses = int(meeting.get("hypothesis_speakers", 0) or 0)
+            if diarization_hypotheses <= 0 or meeting_hypotheses <= 0:
+                issues.append(
+                    f"Multi-speaker sample {sample_id!r} has no speaker hypotheses; "
+                    "DER/JER or cpWER/tcpWER=1.0 is a total-miss diagnostic, not PASS evidence."
+                )
+            if required & {"der", "jer"} and (
+                diarization.get("scorer") != "pyannote.metrics"
+                or diarization.get("scorer_status") != "measured"
+            ):
+                issues.append(
+                    f"Multi-speaker sample {sample_id!r} lacks measured standard "
+                    "pyannote.metrics DER/JER evidence."
+                )
+            if required & {"cpwer", "tcpwer"} and (
+                meeting.get("scorer") != "MeetEval" or meeting.get("status") != "measured"
+            ):
+                issues.append(
+                    f"Multi-speaker sample {sample_id!r} lacks measured MeetEval "
+                    "cpWER/tcpWER evidence."
+                )
+        if (
+            alignment_metrics
+            and int(alignment.get("reference_words", 0) or 0) > 0
+            and int(alignment.get("matched_words", 0) or 0) <= 0
+        ):
+            issues.append(
+                f"Sample {sample_id!r} has reviewed words but no aligned hypothesis words."
+            )
+    return tuple(issues)
+
+
 def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, Any]:
     root = Path(manifest_path).expanduser().resolve().parent
     by_language: dict[str, dict[str, float | int]] = defaultdict(lambda: {"samples": 0, "audio_seconds": 0.0})
@@ -1282,6 +1419,11 @@ def qualify_corpus(
         issues.append("Corpus and evaluation policy use different normalization policy digests.")
     if policy.annotation_guide_digest and manifest.annotation_guide_digest != policy.annotation_guide_digest:
         issues.append("Corpus and evaluation policy use different annotation-guide digests.")
+    if (
+        policy.data_governance_digest
+        and manifest.data_governance_digest != policy.data_governance_digest
+    ):
+        issues.append("Corpus and evaluation policy use different data-governance digests.")
     if manifest.state is not CorpusState.FROZEN:
         issues.append("Release qualification requires a frozen corpus.")
     if bool(manifest.metadata.get("scaffolded")):
@@ -1466,6 +1608,7 @@ __all__ = [
     "StratumCoverage",
     "builtin_qualification_policy_paths",
     "build_metric_availability",
+    "execution_qualification_issues",
     "load_builtin_qualification_policies",
     "load_qualification_policy",
     "metric_qualification_issues",

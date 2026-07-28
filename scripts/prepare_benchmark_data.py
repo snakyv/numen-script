@@ -982,6 +982,19 @@ def materialize_corpus(
     force: bool,
 ) -> tuple[Path, Path | None]:
     benchmarks_root = project_root / "benchmarks"
+    support_paths = {
+        "annotation_guide": benchmarks_root / "ANNOTATION_GUIDE.md",
+        "normalization_policy": benchmarks_root / "NORMALIZATION_V1.json",
+        "data_governance": benchmarks_root / "DATA_GOVERNANCE_TEMPLATE.json",
+    }
+    missing_support = [str(path) for path in support_paths.values() if not path.is_file()]
+    if missing_support:
+        formatted = "\n".join(f"- {path}" for path in missing_support)
+        raise FileNotFoundError(
+            "Benchmark governance artifacts must exist before corpus materialization:\n"
+            f"{formatted}"
+        )
+    support_digests = {name: sha256_file(path) for name, path in support_paths.items()}
     samples_root = benchmarks_root / "samples" / dataset_key
     references_root = benchmarks_root / "references" / dataset_key
     report_path = benchmarks_root / f"{dataset_key}.import-report.local.json"
@@ -1019,7 +1032,15 @@ def materialize_corpus(
             shutil.copy2(item.audio_source, audio_destination)
             if sha256_file(audio_destination) != sha256_file(item.audio_source):
                 raise OSError(f"Post-copy SHA-256 mismatch: {audio_destination}")
-            save_benchmark_reference(reference_destination, item.reference)
+            reference = replace(
+                item.reference,
+                provenance=replace(
+                    item.reference.provenance,
+                    annotation_guide_digest=support_digests["annotation_guide"],
+                    normalization_policy_digest=support_digests["normalization_policy"],
+                ),
+            )
+            save_benchmark_reference(reference_destination, reference)
             samples.append(
                 BenchmarkSample(
                     sample_id=item.sample_id,
@@ -1039,6 +1060,8 @@ def materialize_corpus(
                     contains_code_switching=item.contains_code_switching,
                     difficulty=item.difficulty,
                     annotation=_annotation_record(),
+                    audio_size_bytes=audio_destination.stat().st_size,
+                    reference_size_bytes=reference_destination.stat().st_size,
                     metadata=item.metadata,
                 )
             )
@@ -1063,6 +1086,12 @@ def materialize_corpus(
             normalization_policy_version=NORMALIZATION_POLICY_VERSION,
             state=CorpusState.DRAFT,
             tier1_languages=tuple(sorted({item.language for item in items})),
+            annotation_guide_path="ANNOTATION_GUIDE.md",
+            annotation_guide_digest=support_digests["annotation_guide"],
+            normalization_policy_path="NORMALIZATION_V1.json",
+            normalization_policy_digest=support_digests["normalization_policy"],
+            data_governance_path="DATA_GOVERNANCE_TEMPLATE.json",
+            data_governance_digest=support_digests["data_governance"],
         )
         save_corpus_manifest(manifest_path, manifest)
         loaded = load_corpus_manifest(manifest_path)

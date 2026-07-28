@@ -37,6 +37,7 @@ from app.evaluation.qualification import (
     MetricAvailabilityStatus,
     QualificationPolicy,
     build_metric_availability,
+    execution_qualification_issues,
     load_qualification_policy,
     metric_qualification_issues,
     qualify_corpus,
@@ -421,7 +422,9 @@ class QualityLabRunner:
         self.base_config = base_config
         self.logger = logger
         self.transcriber_factory = transcriber_factory or LocalTranscriber
-        self.environment = environment or capture_environment()
+        self.environment = environment or capture_environment(
+            model_identifier=base_config.model_size,
+        )
 
     def _policy(self, options: QualityRunOptions) -> QualificationPolicy:
         if options.policy is not None and options.policy_path is not None:
@@ -768,7 +771,14 @@ class QualityLabRunner:
         buckets = build_buckets(sample_results)
 
         qualification_issues = list(corpus_qualification.issues)
-        qualification_issues.extend(metric_qualification_issues(envelopes))
+        metric_issues = metric_qualification_issues(envelopes)
+        execution_issues = execution_qualification_issues(
+            sample_results,
+            policy,
+            configuration=configuration,
+        )
+        qualification_issues.extend(metric_issues)
+        qualification_issues.extend(execution_issues)
         failed_count = int(aggregate.get("failed_sample_count", 0) or 0)
         if failed_count:
             qualification_issues.append(f"{failed_count} samples failed.")
@@ -783,7 +793,8 @@ class QualityLabRunner:
             "qualified": policy.release and not qualification_issues,
             "release_eligible": policy.release and not qualification_issues,
             "issues": qualification_issues,
-            "required_metrics_measured": not metric_qualification_issues(envelopes),
+            "required_metrics_measured": not metric_issues,
+            "runtime_prerequisites_satisfied": not execution_issues,
             "source_clean": self.environment.source_clean is True and self.environment.git_dirty is False,
             "model_identity_complete": self.environment.model_identity_complete,
         }

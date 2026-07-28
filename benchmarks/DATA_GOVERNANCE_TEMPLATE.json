@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "ledger_id": "numen-pcq-v1-draft",
+  "state": "template",
+  "corpus_revision": null,
+  "contains_personal_data": false,
+  "record_schema": {
+    "required_fields": ["record_id", "record_type", "status"],
+    "allowed_fields": ["record_id", "record_type", "status"],
+    "record_type_values": ["license", "consent"],
+    "qualifying_status_values": ["active", "approved", "valid"]
+  },
+  "records": [],
+  "instructions": [
+    "Each records[] object must contain only record_id, record_type, and status; all PII is forbidden.",
+    "Keep signed consent, contracts, contact data, and withdrawal details in an access-controlled system.",
+    "Every frozen corpus sample must reference matching license and consent records in this ledger.",
+    "Set state to approved or frozen and corpus_revision to the exact manifest revision only after governance review.",
+    "A withdrawal or legal-basis change creates a new corpus revision; never rewrite a frozen revision."
+  ]
+}

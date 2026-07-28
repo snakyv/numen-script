@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.asr.faster_whisper_engine import FasterWhisperEngine
+from app.asr.model_source import resolve_faster_whisper_model_source
 from app.core.config import AppConfig
 from app.core.exceptions import ASRError
 from app.core.models import RuntimeSettings
@@ -16,6 +17,8 @@ from app.core.resource_manager import heavy_allocation_guard, release_torch_memo
 @dataclass(frozen=True, slots=True)
 class FasterWhisperModelKey:
     model_size: str
+    model_source: str
+    model_revision: str | None
     device: str
     compute_type: str
     cpu_threads: int
@@ -45,8 +48,14 @@ class FasterWhisperModelManager:
         num_workers: int,
         logger: logging.Logger,
     ) -> Any:
+        try:
+            source = resolve_faster_whisper_model_source(settings.model_size)
+        except ValueError as exc:
+            raise ASRError(str(exc)) from exc
         key = FasterWhisperModelKey(
             model_size=settings.model_size,
+            model_source=source.identifier,
+            model_revision=source.loader_revision,
             device=settings.device,
             compute_type=settings.compute_type,
             cpu_threads=max(0, int(cpu_threads)),
@@ -104,10 +113,16 @@ class FasterWhisperModelManager:
             kwargs["num_workers"] = key.num_workers
 
         try:
-            logger.info("Загрузка модели %s...", key.model_size)
+            if key.model_revision is not None:
+                kwargs["revision"] = key.model_revision
+            logger.info(
+                "Загрузка модели %s (revision=%s)...",
+                key.model_source,
+                key.model_revision or "local/default",
+            )
             with heavy_allocation_guard(logger, reason="load faster-whisper model"):
                 model = WhisperModel(
-                    key.model_size,
+                    key.model_source,
                     device=key.device,
                     compute_type=key.compute_type,
                     **kwargs,

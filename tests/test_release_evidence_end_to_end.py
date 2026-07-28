@@ -78,8 +78,10 @@ def test_legacy_release_baseline_is_rejected_even_if_marked_qualified(tmp_path: 
                 "aggregate": {"sample_count": 1, "failed_sample_count": 0},
                 "environment": {
                     "source_clean": True,
-                    "git_dirty": False,
-                    "model_identity_complete": True,
+                        "git_dirty": False,
+                        "model_identity_complete": True,
+                        "model_identifier": "large-v3",
+                        "model_revision": "0123456789abcdef0123456789abcdef01234567",
                 },
                 "qualification": {"release_eligible": True},
             }

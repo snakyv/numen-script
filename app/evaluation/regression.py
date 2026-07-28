@@ -39,6 +39,7 @@ class RegressionRules:
     min_metric_deltas: dict[str, float] = field(default_factory=dict)
     required_repeat_count: int = 1
     require_cold_run: bool = False
+    require_baseline_repeat_evidence: bool = False
     check_quality: bool = True
     check_performance: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -85,6 +86,9 @@ class RegressionRules:
             },
             required_repeat_count=int(payload.get("required_repeat_count", 1)),
             require_cold_run=bool(payload.get("require_cold_run", False)),
+            require_baseline_repeat_evidence=bool(
+                payload.get("require_baseline_repeat_evidence", False)
+            ),
             check_quality=bool(payload.get("check_quality", True)),
             check_performance=bool(payload.get("check_performance", True)),
             metadata=dict(payload.get("metadata", {})),
@@ -125,6 +129,8 @@ def evaluate_regression_gate(
     rules: RegressionRules,
     *,
     repeat_evidence: dict[str, Any] | None = None,
+    baseline_repeat_evidence: dict[str, Any] | None = None,
+    candidate_repeat_evidence: dict[str, Any] | None = None,
 ) -> RegressionGateResult:
     from app.storage.manifest import read_json
 
@@ -141,6 +147,14 @@ def evaluate_regression_gate(
     )
     baseline = read_json(Path(baseline_path))
     candidate = read_json(Path(candidate_path))
+    if candidate_repeat_evidence is None:
+        candidate_repeat_evidence = repeat_evidence
+    if candidate_repeat_evidence is None:
+        embedded = candidate.get("metadata", {}).get("repeat_evidence", {})
+        candidate_repeat_evidence = embedded if isinstance(embedded, dict) and embedded else None
+    if baseline_repeat_evidence is None:
+        embedded = baseline.get("metadata", {}).get("repeat_evidence", {})
+        baseline_repeat_evidence = embedded if isinstance(embedded, dict) and embedded else None
     deltas = comparison["aggregate_deltas"]
     violations: list[str] = []
 
@@ -223,7 +237,62 @@ def evaluate_regression_gate(
         elif float(value) < float(limit):
             violations.append(f"{metric} delta {float(value):.6f} is below {float(limit):.6f}.")
 
-    if rules.check_performance:
+    repeated_performance = bool(
+        rules.check_performance
+        and rules.require_baseline_repeat_evidence
+        and isinstance(baseline_repeat_evidence, dict)
+        and isinstance(candidate_repeat_evidence, dict)
+    )
+    if rules.check_performance and repeated_performance:
+        baseline_warm = baseline_repeat_evidence.get("partitions", {}).get("warm", {})
+        candidate_warm = candidate_repeat_evidence.get("partitions", {}).get("warm", {})
+
+        def warm_stat(partition: Any, metric: str, statistic: str = "median") -> float | None:
+            if not isinstance(partition, dict):
+                return None
+            metrics = partition.get("metrics", {})
+            summary = metrics.get(metric, {}) if isinstance(metrics, dict) else {}
+            value = summary.get(statistic) if isinstance(summary, dict) else None
+            return float(value) if isinstance(value, int | float) else None
+
+        baseline_rtf = warm_stat(baseline_warm, "rtf")
+        candidate_rtf = warm_stat(candidate_warm, "rtf")
+        baseline_wall_p95 = warm_stat(baseline_warm, "processing_seconds_p95")
+        candidate_wall_p95 = warm_stat(candidate_warm, "processing_seconds_p95")
+        performance_evidence = {
+            "method": "warm-repeat-median",
+            "baseline_warm_runs": baseline_warm.get("run_count", 0),
+            "candidate_warm_runs": candidate_warm.get("run_count", 0),
+            "baseline_rtf_median": baseline_rtf,
+            "candidate_rtf_median": candidate_rtf,
+            "baseline_processing_seconds_p95_median": baseline_wall_p95,
+            "candidate_processing_seconds_p95_median": candidate_wall_p95,
+            "claim_eligible": False,
+        }
+        comparison["performance_evidence"] = performance_evidence
+        if baseline_rtf is not None and baseline_rtf > 0.0 and candidate_rtf is not None:
+            ratio = candidate_rtf / baseline_rtf
+            performance_evidence["rtf_ratio"] = ratio
+            if ratio > rules.max_rtf_ratio:
+                violations.append(f"Warm median RTF ratio {ratio:.4f} exceeds {rules.max_rtf_ratio:.4f}.")
+        elif rules.fail_closed:
+            violations.append("Warm median RTF comparison is unavailable.")
+        if rules.max_p95_wall_ratio is not None:
+            if (
+                baseline_wall_p95 is not None
+                and baseline_wall_p95 > 0.0
+                and candidate_wall_p95 is not None
+            ):
+                p95_ratio = candidate_wall_p95 / baseline_wall_p95
+                performance_evidence["processing_seconds_p95_ratio"] = p95_ratio
+                if p95_ratio > rules.max_p95_wall_ratio:
+                    violations.append(
+                        f"Warm median sample-P95 wall-time ratio {p95_ratio:.4f} exceeds "
+                        f"{rules.max_p95_wall_ratio:.4f}."
+                    )
+            elif rules.fail_closed:
+                violations.append("Warm sample-P95 wall-time comparison is unavailable.")
+    elif rules.check_performance and not rules.require_baseline_repeat_evidence:
         baseline_rtf = baseline.get("aggregate", {}).get("rtf")
         candidate_rtf = candidate.get("aggregate", {}).get("rtf")
         if (
@@ -407,39 +476,91 @@ def evaluate_regression_gate(
                     f"exceeds {float(cer_margin):.6f}."
                 )
 
-    if repeat_evidence is None:
-        repeat_evidence = candidate.get("metadata", {}).get("repeat_evidence", {})
-    partitions = repeat_evidence.get("partitions", {}) if isinstance(repeat_evidence, dict) else {}
-    warm_partition = partitions.get("warm", {}) if isinstance(partitions, dict) else {}
-    cold_partition = partitions.get("cold", {}) if isinstance(partitions, dict) else {}
-    observed_repeats = (
-        int(
-            repeat_evidence.get(
+    def validate_repeat_evidence(
+        label: str,
+        evidence: dict[str, Any] | None,
+        run: dict[str, Any],
+        *,
+        required: bool,
+    ) -> None:
+        if not isinstance(evidence, dict):
+            if required:
+                violations.append(f"{label} repeat/stability evidence is missing.")
+            return
+        partitions = evidence.get("partitions", {})
+        warm = partitions.get("warm", {}) if isinstance(partitions, dict) else {}
+        cold = partitions.get("cold", {}) if isinstance(partitions, dict) else {}
+        warm_count = int(
+            evidence.get(
                 "observed_warm_runs",
-                warm_partition.get("run_count", 0) if isinstance(warm_partition, dict) else 0,
+                warm.get("run_count", 0) if isinstance(warm, dict) else 0,
             )
             or 0
         )
-        if isinstance(repeat_evidence, dict)
-        else 0
-    )
-    if rules.required_repeat_count > 1 and observed_repeats < rules.required_repeat_count:
-        violations.append(
-            f"Candidate has {observed_repeats} evidenced warm repeats; "
-            f"{rules.required_repeat_count} required."
-        )
-    if rules.require_cold_run and (
-        not isinstance(repeat_evidence, dict)
-        or int(
-            repeat_evidence.get(
+        cold_count = int(
+            evidence.get(
                 "observed_cold_runs",
-                cold_partition.get("run_count", 0) if isinstance(cold_partition, dict) else 0,
+                cold.get("run_count", 0) if isinstance(cold, dict) else 0,
             )
             or 0
         )
-        < 1
+        if rules.required_repeat_count > 1 and warm_count < rules.required_repeat_count:
+            violations.append(
+                f"{label} has {warm_count} evidenced warm repeats; "
+                f"{rules.required_repeat_count} required."
+            )
+        if rules.require_cold_run and cold_count < 1:
+            violations.append(f"{label} has no separately evidenced cold run.")
+        if evidence.get("complete") is not True:
+            violations.append(f"{label} stability evidence is incomplete.")
+        run_ids = evidence.get("run_ids", [])
+        if isinstance(run_ids, list) and run.get("run_id") not in run_ids:
+            violations.append(f"{label} selected run is absent from its stability evidence.")
+        expected_links = {
+            "corpus_identity": run.get("corpus_identity"),
+            "evaluation_policy_identity": run.get("evaluation_policy_identity"),
+            "dependency_identity": run.get("dependency_identity"),
+            "model_identity": run.get("model_identity"),
+            "configuration_identity": run.get("configuration", {}).get("configuration_identity"),
+            "hardware_label": run.get("hardware_label"),
+            "random_seed": run.get("random_seed"),
+        }
+        for key, expected in expected_links.items():
+            if evidence.get(key) != expected:
+                violations.append(f"{label} stability evidence has incompatible {key}.")
+
+    candidate_required = rules.required_repeat_count > 1 or rules.require_cold_run
+    validate_repeat_evidence(
+        "Candidate",
+        candidate_repeat_evidence,
+        candidate,
+        required=candidate_required,
+    )
+    validate_repeat_evidence(
+        "Baseline",
+        baseline_repeat_evidence,
+        baseline,
+        required=rules.require_baseline_repeat_evidence,
+    )
+    if isinstance(baseline_repeat_evidence, dict) and isinstance(
+        candidate_repeat_evidence, dict
     ):
-        violations.append("Candidate has no separately evidenced cold run.")
+        for key in (
+            "corpus_identity",
+            "evaluation_policy_identity",
+            "dependency_identity",
+            "model_identity",
+            "configuration_identity",
+            "hardware_label",
+            "random_seed",
+        ):
+            if baseline_repeat_evidence.get(key) != candidate_repeat_evidence.get(key):
+                violations.append(f"Baseline/candidate stability evidence differs in {key}.")
+    performance_evidence = comparison.get("performance_evidence")
+    if isinstance(performance_evidence, dict):
+        # Do not expose a positive performance-claim flag when either the
+        # repeat linkage or the actual regression thresholds failed.
+        performance_evidence["claim_eligible"] = not violations
 
     return RegressionGateResult(not violations, tuple(violations), comparison)
 
