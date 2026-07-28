@@ -123,7 +123,9 @@ class LocalTranscriptionWorker:
             base_config.log_dir,
             privacy_mode=base_config.privacy_mode,
         )
-        self._stop_requested = False
+        self._stop_event = threading.Event()
+        self._lifecycle_lock = threading.RLock()
+        self._current_job_id: str | None = None
         self._last_stale_scan_monotonic = 0.0
 
     @classmethod
@@ -145,7 +147,21 @@ class LocalTranscriptionWorker:
     def request_stop(self) -> None:
         """Ask the polling loop to stop after the current job or sleep cycle."""
 
-        self._stop_requested = True
+        with self._lifecycle_lock:
+            self._stop_event.set()
+
+    @property
+    def stop_requested(self) -> bool:
+        """Return whether the worker is draining and must not claim new work."""
+
+        return self._stop_event.is_set()
+
+    @property
+    def current_job_id(self) -> str | None:
+        """Return the currently owned job without exposing mutable worker state."""
+
+        with self._lifecycle_lock:
+            return self._current_job_id
 
     def install_signal_handlers(self) -> None:
         """Install SIGINT/SIGTERM handlers for graceful CLI shutdown."""
@@ -169,14 +185,14 @@ class LocalTranscriptionWorker:
             self.worker_config.poll_interval_seconds,
         )
 
-        while not self._stop_requested:
+        while not self._stop_event.is_set():
             processed = self.run_once()
 
             if self.worker_config.once:
                 break
 
             if not processed:
-                time.sleep(max(0.1, self.worker_config.poll_interval_seconds))
+                self._stop_event.wait(max(0.1, self.worker_config.poll_interval_seconds))
 
         self.logger.info("Worker stopped: id=%s", self.worker_config.worker_id)
 
@@ -188,11 +204,20 @@ class LocalTranscriptionWorker:
         """
 
         self._maybe_mark_stale_jobs()
-        job = self._claim_next_job()
+        with self._lifecycle_lock:
+            if self._stop_event.is_set():
+                return False
+            job = self._claim_next_job()
         if job is None:
             return False
 
-        self._process_claimed_job(job)
+        with self._lifecycle_lock:
+            self._current_job_id = job.id
+        try:
+            self._process_claimed_job(job)
+        finally:
+            with self._lifecycle_lock:
+                self._current_job_id = None
         return True
 
     def _claim_next_job(self) -> WebJob | None:
@@ -203,7 +228,6 @@ class LocalTranscriptionWorker:
             )
         except Exception:
             self.logger.exception("Failed to claim queued job")
-            time.sleep(max(0.1, self.worker_config.poll_interval_seconds))
             return None
 
     def _process_claimed_job(self, job: WebJob) -> None:
@@ -570,5 +594,10 @@ def run_local_worker(
             once=once,
         ),
     )
-    worker.install_signal_handlers()
-    worker.run_forever()
+    try:
+        worker.install_signal_handlers()
+        worker.run_forever()
+    finally:
+        repository = worker.repository
+        if isinstance(repository, SQLiteJobRepository):
+            repository.close()

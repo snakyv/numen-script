@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mimetypes
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,9 @@ TEMPLATES_DIR = PROJECT_ROOT / "templates"
 STATIC_DIR = PROJECT_ROOT / "static"
 COMPLETED_STATUSES = {"done", "completed"}
 ACTIVE_STATUSES = {"queued", "running", "cancelling"}
+WORKER_RUNTIME_STATES = {"stopped", "starting", "ready", "busy", "draining", "failed"}
+WORKER_RUNTIME_MODES = {"embedded", "external"}
+WorkerStatusProvider = Callable[[], Mapping[str, Any]]
 
 
 WEB_WORKER_CONFIG_FIELDS: tuple[str, ...] = (
@@ -686,6 +690,94 @@ def _create_web_config_from_form(
     return config
 
 
+def _worker_runtime_payload(provider: WorkerStatusProvider | None) -> dict[str, Any]:
+    """Normalize runtime status before exposing it to templates or polling."""
+
+    fallback = {
+        "mode": "external",
+        "state": "stopped",
+        "worker_id": None,
+        "current_job_id": None,
+        "alive": False,
+        "ready": False,
+        "accepting_jobs": False,
+        "last_error": None,
+    }
+    if provider is None:
+        return fallback
+
+    try:
+        raw = dict(provider())
+    except Exception as exc:
+        return {
+            **fallback,
+            "mode": "embedded",
+            "state": "failed",
+            "last_error": f"{type(exc).__name__}: {exc}",
+        }
+
+    mode = str(raw.get("mode") or "").strip().lower()
+    state = str(raw.get("state") or "").strip().lower()
+    if mode not in WORKER_RUNTIME_MODES:
+        mode = "external"
+    if state not in WORKER_RUNTIME_STATES:
+        state = "failed"
+
+    return {
+        "mode": mode,
+        "state": state,
+        "worker_id": str(raw["worker_id"]) if raw.get("worker_id") else None,
+        "current_job_id": str(raw["current_job_id"]) if raw.get("current_job_id") else None,
+        "alive": bool(raw.get("alive")),
+        "ready": bool(raw.get("ready")),
+        "accepting_jobs": bool(raw.get("accepting_jobs")),
+        "last_error": str(raw["last_error"]) if raw.get("last_error") else None,
+    }
+
+
+def _worker_hint(runtime: Mapping[str, Any]) -> dict[str, str]:
+    """Build one consistent queued-job message for server rendering and polling."""
+
+    mode = str(runtime.get("mode") or "external")
+    state = str(runtime.get("state") or "stopped")
+
+    if mode == "external":
+        return {
+            "state": state,
+            "title": "Queued and waiting for an external worker.",
+            "message": "Run python main.py worker --profile auto in a second terminal.",
+        }
+    if state in {"ready", "busy"}:
+        return {
+            "state": state,
+            "title": "Queued — local worker is ready.",
+            "message": "Processing will start automatically; no second terminal is required.",
+        }
+    if state == "starting":
+        return {
+            "state": state,
+            "title": "Queued — local worker is starting.",
+            "message": "Processing will begin as soon as the embedded worker is ready.",
+        }
+    if state == "draining":
+        return {
+            "state": state,
+            "title": "Queued — server is shutting down.",
+            "message": "This job remains durable and will be processed after the next server start.",
+        }
+    if state == "failed":
+        return {
+            "state": state,
+            "title": "Queued — local worker is unavailable.",
+            "message": "Restart the server and check /health/ready before submitting more work.",
+        }
+    return {
+        "state": state,
+        "title": "Queued — local worker is stopped.",
+        "message": "Restart the server to resume durable queued jobs.",
+    }
+
+
 def _create_queued_job(
     *,
     job_id: str,
@@ -713,7 +805,7 @@ def _create_queued_job(
         language=config.language,
         device=config.device or "auto",
         engine=config.engine or "profile",
-        progress_message="Queued. Start the local worker to process this job.",
+        progress_message="Queued. Waiting for an available local worker.",
         settings=settings,
     )
 
@@ -737,6 +829,7 @@ def register_web_routes(
     *,
     store: JobRepository,
     artifact_store: ArtifactStore,
+    worker_status_provider: WorkerStatusProvider | None = None,
 ) -> None:
     upload_dir = base_config.temp_dir / "web_uploads"
 
@@ -751,23 +844,33 @@ def register_web_routes(
         name="static",
     )
 
+    def current_worker_runtime() -> dict[str, Any]:
+        return _worker_runtime_payload(worker_status_provider)
+
     def render(
         request: Request,
         template: str,
         context: dict[str, Any] | None = None,
     ):
+        worker_runtime = current_worker_runtime()
         data: dict[str, Any] = {
             "request": request,
             "app_name": "Numen Script",
             "profiles": PROFILE_NAMES,
             "engines": ENGINE_NAMES,
             "default_config": base_config,
+            "worker_runtime": worker_runtime,
+            "worker_hint": _worker_hint(worker_runtime),
         }
 
         if context:
             data.update(context)
 
-        return templates.TemplateResponse(template, data)
+        return templates.TemplateResponse(
+            request=request,
+            name=template,
+            context=data,
+        )
 
     @app.get("/", response_class=HTMLResponse, response_model=None)
     def dashboard(request: Request):
@@ -919,7 +1022,12 @@ def register_web_routes(
         if job is None:
             return JSONResponse({"error": "job not found"}, status_code=404)
 
-        return _job_public_payload(job)
+        worker_runtime = current_worker_runtime()
+        return {
+            **_job_public_payload(job),
+            "worker_runtime": worker_runtime,
+            "worker_hint": _worker_hint(worker_runtime),
+        }
 
     @app.post("/jobs/{job_id}/delete", response_model=None)
     def delete_job(job_id: str):

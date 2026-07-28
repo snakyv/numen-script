@@ -185,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
     server = sub.add_parser("server", help="Запустить FastAPI server")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
+    server.add_argument(
+        "--no-embedded-worker",
+        action="store_true",
+        help="Не запускать встроенный worker; queued jobs должен обрабатывать отдельный worker-процесс.",
+    )
     add_common_options(server)
 
     worker = sub.add_parser("worker", help="Запустить локальный SQLite worker для queued jobs")
@@ -352,7 +357,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "server":
         config = _config_from_args(args)
-        run_server(args.host, args.port, config)
+        run_server(
+            args.host,
+            args.port,
+            config,
+            embedded_worker=not args.no_embedded_worker,
+        )
 
         return 0
 

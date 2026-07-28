@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from app import __version__
 from app.core.config import AppConfig
@@ -14,49 +15,105 @@ from app.storage.database import database_maintenance_lock
 from app.storage.job_gc import cancel_task, pending_deletion_gc_loop
 from app.storage.repository import SQLiteJobRepository
 from app.web.routes import register_web_routes
+from app.worker.supervisor import WorkerRuntimeSnapshot, WorkerSupervisor, external_worker_snapshot
+
+WorkerSupervisorFactory = Callable[[AppConfig], WorkerSupervisor]
 
 
-def create_app(config: AppConfig | None = None) -> FastAPI:
+def create_app(
+    config: AppConfig | None = None,
+    *,
+    embedded_worker: bool = False,
+    worker_supervisor_factory: WorkerSupervisorFactory | None = None,
+) -> FastAPI:
     """Build the FastAPI application and its process-scoped resources."""
 
     resolved_config = config or AppConfig.from_env()
     repository = SQLiteJobRepository(resolved_config.job_db_path)
     artifact_store = ArtifactStore.from_database_path(resolved_config.job_db_path)
     logger = logging.getLogger(__name__)
+    runtime: dict[str, WorkerSupervisor | None] = {"supervisor": None}
+
+    def worker_snapshot() -> WorkerRuntimeSnapshot:
+        supervisor = runtime["supervisor"]
+        return supervisor.snapshot() if supervisor is not None else external_worker_snapshot()
+
+    def worker_status_payload() -> dict[str, object]:
+        return worker_snapshot().to_dict()
+
+    def database_is_ready() -> bool:
+        try:
+            with repository.engine.connect() as connection:
+                connection.exec_driver_sql("SELECT 1 FROM jobs LIMIT 1")
+            return True
+        except Exception:
+            logger.exception("Database readiness probe failed")
+            return False
+
+    def readiness_response() -> JSONResponse:
+        database_ready = database_is_ready()
+        worker = worker_snapshot()
+        ready = database_ready and worker.ready
+        return JSONResponse(
+            {
+                "status": "ready" if ready else "unavailable",
+                "app": "Numen Script",
+                "database": "ready" if database_ready else "unavailable",
+                "worker": worker.to_dict(),
+            },
+            status_code=200 if ready else 503,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         gc_task: asyncio.Task[None] | None = None
+        supervisor: WorkerSupervisor | None = None
         app.state.config = resolved_config
         app.state.job_repository = repository
         app.state.artifact_store = artifact_store
+        app.state.worker_mode = "embedded" if embedded_worker else "external"
+        app.state.worker_supervisor = None
 
         try:
+            try:
 
-            def migrate_legacy_results() -> int:
-                with database_maintenance_lock(resolved_config.job_db_path):
-                    return repository.migrate_legacy_inline_results(artifact_store)
+                def migrate_legacy_results() -> int:
+                    with database_maintenance_lock(resolved_config.job_db_path):
+                        return repository.migrate_legacy_inline_results(artifact_store)
 
-            migrated = await asyncio.to_thread(migrate_legacy_results)
-            if migrated:
-                logger.info("Migrated legacy inline transcript results: %d", migrated)
-        except Exception:
-            logger.exception("Legacy inline result migration failed; compatibility reads remain enabled")
+                migrated = await asyncio.to_thread(migrate_legacy_results)
+                if migrated:
+                    logger.info("Migrated legacy inline transcript results: %d", migrated)
+            except Exception:
+                logger.exception("Legacy inline result migration failed; compatibility reads remain enabled")
 
-        if resolved_config.job_gc_enabled:
-            gc_task = asyncio.create_task(
-                pending_deletion_gc_loop(
-                    repository,
-                    resolved_config,
-                    logger,
-                    artifact_store,
-                ),
-                name="numen-job-gc",
-            )
+            if embedded_worker:
+                factory = worker_supervisor_factory or WorkerSupervisor
+                supervisor = factory(resolved_config)
+                runtime["supervisor"] = supervisor
+                app.state.worker_supervisor = supervisor
+                started = await asyncio.to_thread(supervisor.start)
+                if not started.ready:
+                    raise RuntimeError(
+                        "Embedded worker did not become ready: "
+                        f"state={started.state.value} error={started.last_error or 'unknown'}"
+                    )
 
-        try:
+            if resolved_config.job_gc_enabled:
+                gc_task = asyncio.create_task(
+                    pending_deletion_gc_loop(
+                        repository,
+                        resolved_config,
+                        logger,
+                        artifact_store,
+                    ),
+                    name="numen-job-gc",
+                )
+
             yield
         finally:
+            if supervisor is not None:
+                await asyncio.to_thread(supervisor.stop)
             await cancel_task(gc_task)
             repository.close()
 
@@ -67,26 +124,45 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
-    @app.get("/health")
-    def health() -> dict[str, str]:
+    @app.get("/health/live")
+    def health_live() -> dict[str, str]:
         return {
             "status": "ok",
             "app": "Numen Script",
         }
+
+    @app.get("/health/ready", response_model=None)
+    def health_ready():
+        return readiness_response()
+
+    @app.get("/health", response_model=None)
+    def health():
+        return readiness_response()
 
     register_web_routes(
         app,
         resolved_config,
         store=repository,
         artifact_store=artifact_store,
+        worker_status_provider=worker_status_payload,
     )
     return app
 
 
-def run_server(host: str, port: int, config: AppConfig | None = None) -> None:
+def run_server(
+    host: str,
+    port: int,
+    config: AppConfig | None = None,
+    *,
+    embedded_worker: bool = True,
+) -> None:
     try:
         import uvicorn
     except Exception as exc:
         raise RuntimeError("Для server нужен uvicorn. Выполните: pip install -r requirements.txt") from exc
 
-    uvicorn.run(create_app(config), host=host, port=port)
+    uvicorn.run(
+        create_app(config, embedded_worker=embedded_worker),
+        host=host,
+        port=port,
+    )

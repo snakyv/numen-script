@@ -38,9 +38,19 @@
     </div>
   </div>
 
-  <div id="workerHint" class="worker-hint {% if job.status != 'queued' %}hidden{% endif %}">
-    <strong>Queued and waiting for the local worker.</strong>
-    <span>Run <code>python main.py worker --profile auto</code> in a second terminal to process this job.</span>
+  <div
+    id="workerHint"
+    class="worker-hint {% if job.status != 'queued' %}hidden{% endif %}"
+    data-worker-mode="{{ worker_runtime.mode }}"
+    data-worker-state="{{ worker_runtime.state }}">
+    <strong id="workerHintTitle">{{ worker_hint.title }}</strong>
+    <span id="workerHintMessage">
+      {% if worker_runtime.mode == "external" %}
+        Run <code>python main.py worker --profile auto</code> in a second terminal.
+      {% else %}
+        {{ worker_hint.message }}
+      {% endif %}
+    </span>
   </div>
 
   <div class="job-action-bar" data-job-actions aria-label="Job actions">
@@ -296,5 +306,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/job.js?v=sprint2-compact-monitor-2"></script>
+<script src="/static/js/job.js?v=embedded-runtime-1"></script>
 {% endblock %}

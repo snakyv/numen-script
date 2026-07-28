@@ -832,6 +832,8 @@ class JobPoller {
     this.spinner = document.getElementById("spinner");
     this.doneActions = document.getElementById("doneActions");
     this.workerHint = document.getElementById("workerHint");
+    this.workerHintTitle = document.getElementById("workerHintTitle");
+    this.workerHintMessage = document.getElementById("workerHintMessage");
     this.progressCard = document.getElementById("progressCard");
     this.downloads = document.getElementById("doneDownloads");
 
@@ -950,7 +952,7 @@ class JobPoller {
     const isFailed = status === "failed";
 
     this.setSpinner(status);
-    this.updateWorkerHint(status);
+    this.updateWorkerHint(status, job);
     this.updateDoneActions(status, job);
 
     this.progressCard?.classList.toggle("is-processing", isActive);
@@ -996,7 +998,7 @@ class JobPoller {
     this.spinner.setAttribute("aria-label", isCompleted ? "Completed" : isFailed ? "Failed" : isCancelled ? "Cancelled" : "Processing");
   }
 
-  updateWorkerHint(status) {
+  updateWorkerHint(status, job) {
     if (!this.workerHint) {
       return;
     }
@@ -1004,6 +1006,18 @@ class JobPoller {
     const shouldShow = status === "queued";
 
     if (shouldShow) {
+      const runtime = job?.worker_runtime;
+      const hint = job?.worker_hint;
+
+      if (runtime && typeof runtime === "object") {
+        this.workerHint.dataset.workerMode = runtime.mode || "external";
+        this.workerHint.dataset.workerState = runtime.state || "stopped";
+      }
+      if (hint && typeof hint === "object") {
+        this.setText(this.workerHintTitle, hint.title || "Queued.");
+        this.setText(this.workerHintMessage, hint.message || "Waiting for an available worker.");
+      }
+
       this.workerHint.classList.remove("is-dismissing", "hidden");
       this.workerHint.setAttribute("aria-hidden", "false");
       return;
