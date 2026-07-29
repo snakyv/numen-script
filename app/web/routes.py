@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import logging
 import mimetypes
-import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import fields, replace
+from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -18,6 +19,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from app.api.errors import ApiContractError, api_error_response
 from app.api.schemas.jobs import (
     ArtifactSummaryResponse,
     JobActionResponse,
@@ -31,17 +33,23 @@ from app.api.schemas.jobs import (
     JobRunsResponse,
     JobSummaryResponse,
 )
+from app.api.schemas.transcriptions import TranscriptionAcceptedResponse
+from app.api.submission import SubmissionService
+from app.api.transcription_compat import (
+    compatibility_job_config,
+    compatibility_response,
+    ensure_sync_worker_available,
+    parse_compatibility_options,
+    wait_for_completed_transcription,
+)
 from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig
-from app.core.exceptions import MediaError
-from app.media.file_utils import MEDIA_EXTENSIONS
-from app.media.probe import get_media_duration_seconds
 from app.storage.artifact_store import (
     ArtifactNotFoundError,
     ArtifactSecurityError,
     ArtifactStore,
     ArtifactStoreError,
 )
-from app.storage.repository import JobRepository, WebJob, utc_now
+from app.storage.repository import JobRepository, WebJob
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
@@ -51,38 +59,7 @@ ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 WORKER_RUNTIME_STATES = {"stopped", "starting", "ready", "busy", "draining", "failed"}
 WORKER_RUNTIME_MODES = {"embedded", "external"}
 WorkerStatusProvider = Callable[[], Mapping[str, Any]]
-
-
-WEB_WORKER_CONFIG_FIELDS: tuple[str, ...] = (
-    "profile",
-    "language",
-    "device",
-    "engine",
-    "model_size",
-    "compute_type",
-    "beam_size",
-    "batch_size",
-    "audio_enhance",
-    "normalize_audio",
-    "remove_silence",
-    "explicit_overrides",
-    "word_timestamps",
-    "summary",
-    "chapters",
-    "action_items",
-    "keywords",
-    "diarize",
-    "min_speakers",
-    "max_speakers",
-    "export_docx",
-    "export_html",
-    "export_json",
-    "export_txt",
-    "export_txt_timestamps",
-    "export_srt",
-    "export_vtt",
-    "export_csv",
-)
+logger = logging.getLogger(__name__)
 
 
 def _bool_form(value: str | None) -> bool:
@@ -135,92 +112,6 @@ def _explicit_web_overrides(
     return tuple(sorted(overrides))
 
 
-def _safe_filename(filename: str) -> str:
-    raw = Path(filename or "upload.wav").name.strip() or "upload.wav"
-    suffix = Path(raw).suffix.lower()
-
-    if suffix not in MEDIA_EXTENSIONS:
-        raise ValueError(f"Unsupported media file extension: {suffix or '(empty)'}")
-
-    return raw
-
-
-def _format_size_limit(size_bytes: int) -> str:
-    gib = size_bytes / (1024**3)
-    if gib >= 1:
-        return f"{gib:.2f} GB"
-    mib = size_bytes / (1024**2)
-    return f"{mib:.0f} MB"
-
-
-async def _save_upload_with_limit(
-    upload: UploadFile,
-    destination: Path,
-    *,
-    max_bytes: int,
-) -> int:
-    """Stream an UploadFile to disk while enforcing a hard size limit."""
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    bytes_written = 0
-    chunk_size = 1024 * 1024
-
-    try:
-        with destination.open("wb") as target:
-            while True:
-                chunk = await upload.read(chunk_size)
-
-                if not chunk:
-                    break
-
-                bytes_written += len(chunk)
-
-                if bytes_written > max_bytes:
-                    raise ValueError(
-                        "Uploaded file is too large. " f"Limit: {_format_size_limit(max_bytes)}."
-                    )
-
-                target.write(chunk)
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
-    finally:
-        await upload.close()
-
-    if bytes_written <= 0:
-        destination.unlink(missing_ok=True)
-        raise ValueError("Uploaded file is empty.")
-
-    return bytes_written
-
-
-def _validate_uploaded_media_limits(
-    path: Path,
-    *,
-    max_duration_seconds: int,
-) -> float:
-    """Validate media duration with ffprobe before accepting a job."""
-
-    try:
-        duration = get_media_duration_seconds(path)
-    except MediaError as exc:
-        path.unlink(missing_ok=True)
-        raise ValueError(f"Could not inspect uploaded media with ffprobe: {exc}") from exc
-
-    if duration <= 0:
-        path.unlink(missing_ok=True)
-        raise ValueError("Uploaded file has no measurable media duration.")
-
-    if duration > max_duration_seconds:
-        path.unlink(missing_ok=True)
-        raise ValueError(
-            "Uploaded media is too long. "
-            f"Limit: {max_duration_seconds} seconds, got: {duration:.1f} seconds."
-        )
-
-    return duration
-
-
 def _safe_header_filename(filename: str) -> str:
     return (
         Path(filename)
@@ -245,30 +136,26 @@ def _is_inside_directory(path: Path, directory: Path) -> bool:
         return False
 
 
-def _jsonable(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, tuple):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, list):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    return value
-
-
-def _worker_config_overrides(config: AppConfig) -> dict[str, Any]:
-    available = {field.name for field in fields(config)}
-    payload: dict[str, Any] = {}
-
-    for name in WEB_WORKER_CONFIG_FIELDS:
-        if name in available:
-            payload[name] = _jsonable(getattr(config, name))
-
-    return payload
-
-
 _RESULT_NOT_LOADED = object()
+_PRIVATE_RESULT_METADATA_KEYS = frozenset(
+    {
+        "directory",
+        "directories",
+        "file",
+        "files",
+        "path",
+        "paths",
+    }
+)
+_PRIVATE_RESULT_METADATA_SUFFIXES = (
+    "_dir",
+    "_directory",
+    "_file",
+    "_files",
+    "_path",
+    "_paths",
+    "_root",
+)
 
 
 def _load_job_result(job: WebJob, artifact_store: ArtifactStore) -> dict[str, Any] | None:
@@ -279,6 +166,49 @@ def _load_job_result(job: WebJob, artifact_store: ArtifactStore) -> dict[str, An
     if artifact_store.is_reference(job.result):
         return artifact_store.load_json(job.id, job.result)
     return dict(job.result)
+
+
+def _public_transcription_result(job: WebJob, result: Mapping[str, Any]) -> dict[str, Any]:
+    """Project persisted pipeline output onto a filesystem-safe API payload.
+
+    Persisted results intentionally keep local paths for recovery and artifact
+    management. Those paths are implementation details and must never cross
+    the public HTTP boundary. Path-bearing metadata is recursively replaced
+    with schema-preserving empty values, while the top-level input name is
+    restored from the already-sanitized durable job metadata.
+    """
+
+    projected = _redact_result_path_metadata(result)
+    if not isinstance(projected, dict):  # Defensive guard for future refactors.
+        projected = {}
+    projected["input_file"] = _safe_header_filename(job.original_filename)
+    projected["media_url"] = f"/api/jobs/{job.id}/media"
+    return projected
+
+
+def _redact_result_path_metadata(value: Any, *, key: str | None = None) -> Any:
+    normalized_key = str(key or "").strip().lower()
+    if normalized_key and _is_private_result_metadata_key(normalized_key):
+        if isinstance(value, Mapping):
+            return {}
+        if isinstance(value, list | tuple):
+            return []
+        return None
+
+    if isinstance(value, Mapping):
+        return {
+            str(item_key): _redact_result_path_metadata(item_value, key=str(item_key))
+            for item_key, item_value in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_redact_result_path_metadata(item) for item in value]
+    return value
+
+
+def _is_private_result_metadata_key(key: str) -> bool:
+    return key in _PRIVATE_RESULT_METADATA_KEYS or key.endswith(
+        _PRIVATE_RESULT_METADATA_SUFFIXES
+    )
 
 
 def _download_urls(job: WebJob) -> dict[str, str]:
@@ -778,49 +708,41 @@ def _worker_hint(runtime: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-def _create_queued_job(
-    *,
-    job_id: str,
-    filename: str,
-    destination: Path,
-    config: AppConfig,
-    upload_size: int,
-    media_duration: float,
-) -> WebJob:
-    now = utc_now()
-    settings = {
-        "upload_size_bytes": upload_size,
-        "media_duration_seconds": media_duration,
-        "config_overrides": _worker_config_overrides(config),
-    }
-
-    return WebJob(
-        id=job_id,
-        status="queued",
-        original_filename=filename,
-        uploaded_path=str(destination),
-        created_at=now,
-        updated_at=now,
-        profile=config.profile,
-        language=config.language,
-        device=config.device or "auto",
-        engine=config.engine or "profile",
-        progress_message="Queued. Waiting for an available local worker.",
-        settings=settings,
-    )
-
-
 def _accepted_payload(job: WebJob) -> JSONResponse:
-    return JSONResponse(
-        {
-            "job_id": job.id,
-            "status": "queued",
-            "status_url": f"/api/jobs/{job.id}",
-            "job_url": f"/jobs/{job.id}",
-            "media_url": f"/media/{job.id}",
-        },
-        status_code=status.HTTP_202_ACCEPTED,
+    payload = TranscriptionAcceptedResponse(
+        job_id=job.id,
+        status="queued",
+        status_url=f"/api/jobs/{job.id}",
+        result_url=f"/api/jobs/{job.id}/result",
+        events_url=f"/api/jobs/{job.id}/events",
+        job_url=f"/jobs/{job.id}",
+        media_url=f"/media/{job.id}",
     )
+    return JSONResponse(
+        payload.model_dump(),
+        status_code=202,
+        headers={
+            "Location": payload.status_url,
+            "Retry-After": "1",
+        },
+    )
+
+
+async def _close_upload(upload: UploadFile | None) -> None:
+    if upload is None:
+        return
+    with suppress(Exception):
+        await upload.close()
+
+
+def _log_internal_contract_error(error: ApiContractError, *, route: str) -> None:
+    if error.error_type == "server_error":
+        logger.error(
+            "Transcription API failure: route=%s code=%s",
+            route,
+            error.code,
+            exc_info=error.__cause__,
+        )
 
 
 def register_web_routes(
@@ -832,6 +754,13 @@ def register_web_routes(
     worker_status_provider: WorkerStatusProvider | None = None,
 ) -> None:
     upload_dir = base_config.temp_dir / "web_uploads"
+    submission_service = SubmissionService(
+        upload_root=upload_dir,
+        repository=store,
+        max_upload_bytes=base_config.max_upload_bytes,
+        max_media_duration_seconds=base_config.max_media_duration_seconds,
+    )
+    app.state.submission_service = submission_service
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -851,6 +780,8 @@ def register_web_routes(
         request: Request,
         template: str,
         context: dict[str, Any] | None = None,
+        *,
+        status_code: int = 200,
     ):
         worker_runtime = current_worker_runtime()
         data: dict[str, Any] = {
@@ -870,6 +801,7 @@ def register_web_routes(
             request=request,
             name=template,
             context=data,
+            status_code=status_code,
         )
 
     @app.get("/", response_class=HTMLResponse, response_model=None)
@@ -900,7 +832,7 @@ def register_web_routes(
     @app.post("/upload", response_model=None)
     async def upload_file(
         request: Request,
-        file: UploadFile = File(...),  # noqa: B008
+        file: UploadFile | None = File(None),  # noqa: B008
         profile: str = Form("auto"),
         language: str = Form("auto"),
         device: str = Form("auto"),
@@ -923,62 +855,55 @@ def register_web_routes(
         export_docx: str | None = Form(None),
     ):
         try:
-            filename = _safe_filename(file.filename or "upload.wav")
-            job_id = uuid.uuid4().hex
-            job_dir = upload_dir / job_id
-            destination = job_dir / filename
+            try:
+                config = _create_web_config_from_form(
+                    base_config,
+                    profile=profile,
+                    language=language,
+                    device=device,
+                    engine=engine,
+                    model_size=model_size,
+                    compute_type=compute_type,
+                    beam_size=beam_size,
+                    batch_size=batch_size,
+                    audio_enhance=audio_enhance,
+                    normalize_audio=normalize_audio,
+                    remove_silence=remove_silence,
+                    word_timestamps=word_timestamps,
+                    summary=summary,
+                    chapters=chapters,
+                    action_items=action_items,
+                    keywords=keywords,
+                    diarize=diarize,
+                    min_speakers=min_speakers,
+                    max_speakers=max_speakers,
+                    export_docx=export_docx,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ApiContractError.invalid_request(
+                    code="invalid_transcription_options",
+                    message=str(exc),
+                ) from exc
 
-            upload_size = await _save_upload_with_limit(
-                file,
-                destination,
-                max_bytes=base_config.max_upload_bytes,
-            )
-            media_duration = _validate_uploaded_media_limits(
-                destination,
-                max_duration_seconds=base_config.max_media_duration_seconds,
-            )
-            config = _create_web_config_from_form(
-                base_config,
-                profile=profile,
-                language=language,
-                device=device,
-                engine=engine,
-                model_size=model_size,
-                compute_type=compute_type,
-                beam_size=beam_size,
-                batch_size=batch_size,
-                audio_enhance=audio_enhance,
-                normalize_audio=normalize_audio,
-                remove_silence=remove_silence,
-                word_timestamps=word_timestamps,
-                summary=summary,
-                chapters=chapters,
-                action_items=action_items,
-                keywords=keywords,
-                diarize=diarize,
-                min_speakers=min_speakers,
-                max_speakers=max_speakers,
-                export_docx=export_docx,
-            )
-            job = _create_queued_job(
-                job_id=job_id,
-                filename=filename,
-                destination=destination,
-                config=config,
-                upload_size=upload_size,
-                media_duration=media_duration,
-            )
-            store.create(job)
+            submitted = await submission_service.submit(file, config=config)
+            job = submitted.job
 
             if "application/json" in request.headers.get("accept", "").lower():
                 return _accepted_payload(job)
 
             return RedirectResponse(url=f"/jobs/{job.id}", status_code=303)
 
-        except Exception as exc:
+        except ApiContractError as exc:
+            await _close_upload(file)
+            _log_internal_contract_error(exc, route="/upload")
             if request.headers.get("accept", "").lower().find("application/json") >= 0:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-            return render(request, "upload.html", {"error": str(exc)})
+                return api_error_response(exc)
+            return render(
+                request,
+                "upload.html",
+                {"error": exc.message},
+                status_code=exc.status_code,
+            )
 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse, response_model=None)
     def job_detail(request: Request, job_id: str):
@@ -1353,7 +1278,7 @@ def register_web_routes(
         except ArtifactStoreError:
             return JSONResponse({"error": "result artifact could not be read"}, status_code=500)
 
-        return result
+        return _public_transcription_result(job, result)
 
     @app.get("/api/jobs/{job_id}/artifacts/{artifact_id}", response_model=None)
     def api_artifact_download(job_id: str, artifact_id: str):
@@ -1388,61 +1313,61 @@ def register_web_routes(
     def api_media(job_id: str):
         return media_file(job_id)
 
-    @app.post("/api/transcribe", response_model=None)
-    async def api_transcribe(file: UploadFile = File(...)):  # noqa: B008
-        filename = _safe_filename(file.filename or "upload.wav")
-        job_id = uuid.uuid4().hex
-        job_dir = upload_dir / job_id
-        destination = job_dir / filename
-
-        upload_size = await _save_upload_with_limit(
-            file,
-            destination,
-            max_bytes=base_config.max_upload_bytes,
-        )
-        media_duration = _validate_uploaded_media_limits(
-            destination,
-            max_duration_seconds=base_config.max_media_duration_seconds,
-        )
-        job = _create_queued_job(
-            job_id=job_id,
-            filename=filename,
-            destination=destination,
-            config=base_config,
-            upload_size=upload_size,
-            media_duration=media_duration,
-        )
-        store.create(job)
-        return _accepted_payload(job)
+    @app.post(
+        "/api/transcribe",
+        response_model=TranscriptionAcceptedResponse,
+        status_code=202,
+    )
+    async def api_transcribe(file: UploadFile | None = File(None)):  # noqa: B008
+        try:
+            submitted = await submission_service.submit(file, config=base_config)
+            return _accepted_payload(submitted.job)
+        except ApiContractError as exc:
+            await _close_upload(file)
+            _log_internal_contract_error(exc, route="/api/transcribe")
+            return api_error_response(exc)
 
     @app.post("/v1/audio/transcriptions", response_model=None)
-    async def openai_compatible(file: UploadFile = File(...)):  # noqa: B008
-        filename = _safe_filename(file.filename or "upload.wav")
-        job_id = uuid.uuid4().hex
-        job_dir = upload_dir / job_id
-        destination = job_dir / filename
-
-        upload_size = await _save_upload_with_limit(
-            file,
-            destination,
-            max_bytes=base_config.max_upload_bytes,
-        )
-        media_duration = _validate_uploaded_media_limits(
-            destination,
-            max_duration_seconds=base_config.max_media_duration_seconds,
-        )
-        job = _create_queued_job(
-            job_id=job_id,
-            filename=filename,
-            destination=destination,
-            config=base_config,
-            upload_size=upload_size,
-            media_duration=media_duration,
-        )
-        store.create(job)
-        payload = _accepted_payload(job)
-        payload.headers["X-Numen-Compatibility-Mode"] = "async-job"
-        return payload
+    async def openai_compatible(
+        file: UploadFile | None = File(None),  # noqa: B008
+        model: str | None = Form(None),
+        language: str | None = Form(None),
+        prompt: str | None = Form(None),
+        temperature: str | None = Form(None),
+        response_format: str = Form("json"),
+    ):
+        try:
+            options = parse_compatibility_options(
+                model=model,
+                response_format=response_format,
+                language=language,
+                prompt=prompt,
+                temperature=temperature,
+            )
+            ensure_sync_worker_available(current_worker_runtime())
+            job_config = compatibility_job_config(base_config, options)
+            submitted = await submission_service.submit(file, config=job_config)
+            completed = await wait_for_completed_transcription(
+                repository=store,
+                artifact_store=artifact_store,
+                job_id=submitted.job.id,
+                timeout_seconds=base_config.api_transcription_wait_timeout_seconds,
+                poll_interval_seconds=base_config.api_transcription_poll_interval_seconds,
+            )
+            return compatibility_response(
+                completed,
+                response_format=options.response_format,
+            )
+        except ApiContractError as exc:
+            await _close_upload(file)
+            _log_internal_contract_error(exc, route="/v1/audio/transcriptions")
+            headers: dict[str, str] = {}
+            if exc.job_id and exc.status_url:
+                headers["X-Numen-Job-ID"] = exc.job_id
+                headers["Location"] = exc.status_url
+            if exc.status_code == 504:
+                headers["Retry-After"] = "1"
+            return api_error_response(exc, headers=headers)
 
     @app.get("/robots.txt", response_class=PlainTextResponse, response_model=None)
     def robots():

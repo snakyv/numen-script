@@ -9,7 +9,21 @@ from app.core.models import OutputPaths
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".wmv", ".flv", ".mpeg", ".mpg", ".3gp"
 }
-AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".alac", ".amr", ".ape"}
+AUDIO_EXTENSIONS = {
+    ".aac",
+    ".aiff",
+    ".alac",
+    ".amr",
+    ".ape",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".mpga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".wma",
+}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 

@@ -125,11 +125,11 @@ def test_embedded_server_processes_uploaded_job_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.web import routes as routes_module
+    from app.api import submission as submission_module
 
     config = _config(tmp_path)
     _install_successful_transcriber(monkeypatch, tmp_path)
-    monkeypatch.setattr(routes_module, "get_media_duration_seconds", lambda _path: 1.0)
+    monkeypatch.setattr(submission_module, "get_media_duration_seconds", lambda _path: 1.0)
     app = create_app(
         config,
         embedded_worker=True,

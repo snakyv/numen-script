@@ -90,7 +90,11 @@ class UploadManager {
         const payload = await this.parseResponsePayload(response);
 
         if (!response.ok) {
-          throw new Error(payload.error || `Upload failed with HTTP ${response.status}`);
+          const publicMessage =
+            typeof payload.error === "string"
+              ? payload.error
+              : payload.error?.message;
+          throw new Error(publicMessage || `Upload failed with HTTP ${response.status}`);
         }
 
         const targetUrl = this.resolveJobUrl(payload, response);

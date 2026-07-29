@@ -463,6 +463,8 @@ class AppConfig:
     job_db_path: Path
     max_upload_bytes: int
     max_media_duration_seconds: int
+    api_transcription_wait_timeout_seconds: float
+    api_transcription_poll_interval_seconds: float
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -596,6 +598,14 @@ class AppConfig:
             job_db_path=Path(_env_str("JOB_DB_PATH", ".temp/web_jobs/jobs.sqlite3")),
             max_upload_bytes=_env_int("MAX_UPLOAD_BYTES", 2 * 1024 * 1024 * 1024),
             max_media_duration_seconds=_env_int("MAX_MEDIA_DURATION_SECONDS", 4 * 60 * 60),
+            api_transcription_wait_timeout_seconds=_env_float(
+                "API_TRANSCRIPTION_WAIT_TIMEOUT_SECONDS",
+                15 * 60,
+            ),
+            api_transcription_poll_interval_seconds=_env_float(
+                "API_TRANSCRIPTION_POLL_INTERVAL_SECONDS",
+                0.25,
+            ),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> AppConfig:
@@ -814,5 +824,21 @@ class AppConfig:
             raise ValueError("MAX_UPLOAD_BYTES must be at least 1 MB.")
         if self.max_media_duration_seconds < 1:
             raise ValueError("MAX_MEDIA_DURATION_SECONDS must be >= 1.")
+        if not 1.0 <= self.api_transcription_wait_timeout_seconds <= 86_400.0:
+            raise ValueError(
+                "API_TRANSCRIPTION_WAIT_TIMEOUT_SECONDS must be in range [1, 86400]."
+            )
+        if not 0.05 <= self.api_transcription_poll_interval_seconds <= 5.0:
+            raise ValueError(
+                "API_TRANSCRIPTION_POLL_INTERVAL_SECONDS must be in range [0.05, 5]."
+            )
+        if (
+            self.api_transcription_poll_interval_seconds
+            >= self.api_transcription_wait_timeout_seconds
+        ):
+            raise ValueError(
+                "API_TRANSCRIPTION_POLL_INTERVAL_SECONDS must be smaller than "
+                "API_TRANSCRIPTION_WAIT_TIMEOUT_SECONDS."
+            )
         for profile_name in self.benchmark_profiles:
             get_profile_definition(profile_name)

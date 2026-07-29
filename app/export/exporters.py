@@ -55,6 +55,16 @@ def export_srt(
     *,
     track: SubtitleTrack | None = None,
 ) -> None:
+    output_path.write_text(render_srt(result, track=track), encoding="utf-8")
+
+
+def render_srt(
+    result: TranscriptResult,
+    *,
+    track: SubtitleTrack | None = None,
+) -> str:
+    """Render SRT in memory using the same canonical subtitle timeline."""
+
     blocks = []
     for cue in _subtitle_track(result, track).cues:
         start = format_timestamp(cue.start, decimal_marker=",")
@@ -63,7 +73,7 @@ def export_srt(
             f"{cue.index}\n{start} --> {end}\n"
             f"{_cue_speaker_prefix(cue)}{cue.text}"
         )
-    output_path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+    return "\n\n".join(blocks) + "\n"
 
 
 def export_vtt(
@@ -72,12 +82,22 @@ def export_vtt(
     *,
     track: SubtitleTrack | None = None,
 ) -> None:
+    output_path.write_text(render_vtt(result, track=track), encoding="utf-8")
+
+
+def render_vtt(
+    result: TranscriptResult,
+    *,
+    track: SubtitleTrack | None = None,
+) -> str:
+    """Render WebVTT in memory using the same canonical subtitle timeline."""
+
     blocks = ["WEBVTT", ""]
     for cue in _subtitle_track(result, track).cues:
         blocks.append(f"{format_timestamp(cue.start)} --> {format_timestamp(cue.end)}")
         blocks.append(f"{_cue_speaker_prefix(cue)}{cue.text}")
         blocks.append("")
-    output_path.write_text("\n".join(blocks), encoding="utf-8")
+    return "\n".join(blocks)
 
 
 def export_ass(

@@ -8,13 +8,15 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from app.core.exceptions import MediaError
+from app.core.exceptions import MediaDependencyError, MediaError
 from app.core.models import AudioQualityReport
 
 
 def ensure_binary_available(binary_name: str) -> None:
     if shutil.which(binary_name) is None:
-        raise MediaError(f"Не найден '{binary_name}'. Установите FFmpeg и добавьте его в PATH.")
+        raise MediaDependencyError(
+            f"Не найден '{binary_name}'. Установите FFmpeg и добавьте его в PATH."
+        )
 
 
 def check_ffmpeg() -> None:
@@ -37,17 +39,20 @@ def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
         stdout = (exc.stdout or "").strip()
         raise MediaError(stderr or stdout or "Неизвестная ошибка FFmpeg/FFprobe.") from exc
     except FileNotFoundError as exc:
-        raise MediaError(f"Команда не найдена: {command[0]}") from exc
+        raise MediaDependencyError(f"Команда не найдена: {command[0]}") from exc
 
 
 def get_media_duration_seconds(input_path: Path) -> float:
     command = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(input_path)]
     result = run_command(command)
-    payload = json.loads(result.stdout)
-    raw = payload.get("format", {}).get("duration")
-    if raw is None:
-        raise MediaError(f"Не удалось определить длительность файла: {input_path}")
-    return float(raw)
+    try:
+        payload = json.loads(result.stdout)
+        raw = payload.get("format", {}).get("duration")
+        if raw is None:
+            raise ValueError("duration is missing")
+        return float(raw)
+    except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise MediaError(f"Не удалось определить длительность файла: {input_path}") from exc
 
 
 def inspect_media(input_path: Path) -> dict[str, Any]:
