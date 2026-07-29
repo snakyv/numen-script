@@ -327,7 +327,7 @@ Remove-Item $staging -Recurse -Force
 Remove-Item Env:STAGE7_JOB_DIR -ErrorAction SilentlyContinue
 Remove-Item Env:STAGE7_REUSE_LOG -ErrorAction SilentlyContinue
 
-Write-Host "" 
+Write-Host ""
 Write-Host "Stage timeline validation completed successfully." -ForegroundColor Green
 Write-Host "Send this file: $bundle" -ForegroundColor Green
 Get-FileHash $bundle -Algorithm SHA256

@@ -1,0 +1,58 @@
+* text=auto
+.gitattributes text eol=lf
+.gitignore text eol=lf
+
+# Cross-platform source files are always stored and checked out with LF.
+*.py text eol=lf
+*.pyi text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.ini text eol=lf
+*.cfg text eol=lf
+*.mako text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf
+*.sh text eol=lf
+.env.example text eol=lf
+
+# Native Windows command scripts keep stable CRLF bytes on every platform.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary artifacts must never pass through Git text conversion.
+*.zip binary
+*.7z binary
+*.tar binary
+*.gz binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.docx binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.ogg binary
+*.m4a binary
+*.mp4 binary
+*.mkv binary
+*.mov binary
+*.avi binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.npy binary
+*.npz binary
+*.pt binary
+*.bin binary
+*.safetensors binary

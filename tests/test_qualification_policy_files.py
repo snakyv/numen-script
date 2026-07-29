@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.evaluation.pcq_contract import verify_pcq_contract
+from app.evaluation.pcq_contract import PCQ_LOCK_SHA256, verify_pcq_contract
 from app.evaluation.qualification import (
     BUILTIN_POLICY_DIRECTORY,
     QualificationPolicy,
@@ -36,6 +36,39 @@ PCQ_CONTRACT_FILES = (
     Path("NORMALIZATION_V1.json"),
     Path("DATA_GOVERNANCE_TEMPLATE.json"),
     Path("policies/product_challenge_v1.json"),
+)
+
+REQUIRED_LF_ATTRIBUTES = (
+    ".gitattributes",
+    ".gitignore",
+    "*.py",
+    "*.pyi",
+    "*.json",
+    "*.md",
+    "*.toml",
+    "*.ini",
+    "*.mako",
+    "*.html",
+    "*.css",
+    "*.js",
+    "*.yml",
+    "*.yaml",
+    "*.txt",
+    ".env.example",
+)
+
+REQUIRED_CRLF_ATTRIBUTES = ("*.ps1", "*.bat", "*.cmd")
+
+REQUIRED_BINARY_ATTRIBUTES = (
+    "*.zip",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.wav",
+    "*.mp3",
+    "*.mp4",
+    "*.mov",
 )
 
 
@@ -68,6 +101,45 @@ def _policy_payload() -> dict[str, object]:
         },
         "corpus_requirements": {},
     }
+
+
+def _write_corpus_fixture(path: Path, *, missing_media: bool = False) -> Path:
+    samples: list[dict[str, object]] = []
+    if missing_media:
+        samples.append(
+            {
+                "sample_id": "missing-media",
+                "audio_path": "samples/missing.wav",
+                "reference_path": "references/missing.json",
+                "audio_sha256": "0" * 64,
+                "language": "en",
+                "duration_seconds": 1.0,
+                "split": "test",
+            }
+        )
+    payload = {
+        "schema_version": 1,
+        "corpus_id": "isolated-test-corpus",
+        "corpus_version": "1.0.0",
+        "samples": samples,
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return path
+
+
+def _read_gitattributes(project_root: Path) -> dict[str, frozenset[str]]:
+    attributes: dict[str, frozenset[str]] = {}
+    for raw_line in (project_root / ".gitattributes").read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        pattern, *values = line.split()
+        attributes[pattern] = frozenset(values)
+    return attributes
 
 
 def test_all_bundled_qualification_policies_are_present_and_valid() -> None:
@@ -133,8 +205,7 @@ def test_missing_policy_is_reported_without_python_traceback(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    project_root = Path(__file__).resolve().parents[1]
-    manifest = project_root / "benchmarks" / "corpus.public-smoke.local.json"
+    manifest = _write_corpus_fixture(tmp_path / "corpus.json")
 
     exit_code = main(
         [
@@ -170,10 +241,10 @@ def test_invalid_run_corpus_is_reported_without_python_traceback(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    project_root = Path(__file__).resolve().parents[1]
-    source_manifest = project_root / "benchmarks" / "corpus.public-smoke.local.json"
-    detached_manifest = tmp_path / "detached-corpus.local.json"
-    detached_manifest.write_text(source_manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    detached_manifest = _write_corpus_fixture(
+        tmp_path / "invalid-corpus.json",
+        missing_media=True,
+    )
 
     exit_code = main(
         [
@@ -249,9 +320,37 @@ def test_pcq_lock_rejects_intermediate_symlink_directory(tmp_path: Path) -> None
     assert any("symbolic link" in failure for failure in report["failures"])
 
 
+def test_pcq_contract_matches_trusted_lock_in_source_tree() -> None:
+    project_root = Path(__file__).resolve().parents[1]
+
+    report = verify_pcq_contract(project_root)
+
+    assert report["valid"], report["failures"]
+    assert report["lock_sha256"] == PCQ_LOCK_SHA256
+    assert {record["path"] for record in report["files"]} == {
+        relative.as_posix()
+        for relative in PCQ_CONTRACT_FILES
+        if relative != Path("PCQ_V1_LOCK.json")
+    }
+    assert all(record["valid"] for record in report["files"])
+
+
 @pytest.mark.parametrize("relative", PCQ_CONTRACT_FILES)
 def test_pcq_contract_files_have_platform_stable_line_endings(relative: Path) -> None:
     project_root = Path(__file__).resolve().parents[1]
     payload = (project_root / "benchmarks" / relative).read_bytes()
 
     assert b"\r\n" not in payload
+
+
+def test_gitattributes_enforces_cross_platform_source_bytes() -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    attributes = _read_gitattributes(project_root)
+
+    assert attributes["*"] == frozenset({"text=auto"})
+    for pattern in REQUIRED_LF_ATTRIBUTES:
+        assert {"text", "eol=lf"} <= attributes[pattern]
+    for pattern in REQUIRED_CRLF_ATTRIBUTES:
+        assert {"text", "eol=crlf"} <= attributes[pattern]
+    for pattern in REQUIRED_BINARY_ATTRIBUTES:
+        assert "binary" in attributes[pattern]

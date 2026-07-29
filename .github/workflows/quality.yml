@@ -1,0 +1,65 @@
+name: Cross-platform quality
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Python 3.12 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+
+    steps:
+      - name: Check out clean source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+
+      - name: Install lightweight test dependencies
+        run: python -m pip install -r requirements-test.txt
+
+      - name: Compile Python sources
+        run: python -m compileall -q app tests scripts
+
+      - name: Run Ruff
+        run: python -m ruff check app tests scripts
+
+      - name: Verify PCQ integrity contract
+        run: >-
+          python -c "from app.evaluation.pcq_contract import verify_pcq_contract;
+          report = verify_pcq_contract();
+          assert report['valid'], report['failures'];
+          print('PCQ integrity contract: valid')"
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+      - name: Verify clean checkout remains clean
+        run: >-
+          python -c "import subprocess;
+          status = subprocess.check_output(
+          ['git', 'status', '--porcelain'], text=True).strip();
+          assert not status, status;
+          print('Git worktree: clean')"
