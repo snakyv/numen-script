@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
 from app.core.models import TranscriptSegment
 from app.storage.manifest import read_json, write_json
 
-CHECKPOINT_VERSION = 6
+CHECKPOINT_VERSION = 7
 
 
 def checkpoint_path(checkpoints_dir: Path, index: int) -> Path:
@@ -16,6 +17,8 @@ def checkpoint_path(checkpoints_dir: Path, index: int) -> Path:
 def save_checkpoint(
     path: Path,
     *,
+    job_id: str,
+    chunk_index: int,
     status: str,
     segments: list[TranscriptSegment],
     detected_language: str | None,
@@ -35,11 +38,13 @@ def save_checkpoint(
     repair_ledger_hash: str = "",
     repair_state_hash: str = "",
     repair_state: dict[str, Any] | None = None,
-) -> None:
+) -> str:
     write_json(
         path,
         {
             "version": CHECKPOINT_VERSION,
+            "job_id": job_id,
+            "chunk_index": int(chunk_index),
             "status": status,
             "plan_version": plan_version,
             "plan_hash": plan_hash,
@@ -61,11 +66,14 @@ def save_checkpoint(
             "segments": [segment.to_dict() for segment in segments],
         },
     )
+    return _sha256(path)
 
 
 def load_checkpoint(
     path: Path,
     *,
+    expected_job_id: str | None = None,
+    expected_chunk_index: int | None = None,
     expected_plan_version: str | None = None,
     expected_plan_hash: str | None = None,
     expected_input_fingerprint: str | None = None,
@@ -82,6 +90,10 @@ def load_checkpoint(
     payload = read_json(path)
     if int(payload.get("version", 0) or 0) != CHECKPOINT_VERSION:
         raise RuntimeError(f"Unsupported checkpoint version: {path}")
+    if expected_job_id is not None and payload.get("job_id") != expected_job_id:
+        raise RuntimeError(f"Checkpoint job identity mismatch: {path}")
+    if expected_chunk_index is not None and payload.get("chunk_index") != expected_chunk_index:
+        raise RuntimeError(f"Checkpoint chunk index mismatch: {path}")
     if expected_plan_version is not None and payload.get("plan_version") != expected_plan_version:
         raise RuntimeError(f"Checkpoint plan version mismatch: {path}")
     if expected_plan_hash is not None and payload.get("plan_hash") != expected_plan_hash:
@@ -132,3 +144,11 @@ def load_checkpoint(
     ):
         raise RuntimeError(f"Checkpoint repair state identity mismatch: {path}")
     return payload
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()

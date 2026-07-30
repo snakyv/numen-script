@@ -29,7 +29,7 @@ def utc_datetime() -> datetime:
 def utc_now() -> str:
     """Return an ISO-8601 UTC timestamp for API and UI payloads."""
 
-    return utc_datetime().isoformat(timespec="seconds")
+    return utc_datetime().isoformat()
 
 
 def _parse_datetime(value: str | datetime | None) -> datetime:
@@ -49,7 +49,7 @@ def _format_datetime(value: datetime | None) -> str | None:
         return None
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat(timespec="seconds")
+    return value.astimezone(UTC).isoformat()
 
 
 _MAX_EVENT_MESSAGE_CHARS = 16_384
@@ -113,6 +113,22 @@ class JobRun:
     plan_hash: str | None = None
     input_fingerprint: str | None = None
     execution_plan_artifact_id: str | None = None
+    resume_from_run_id: str | None = None
+    recovery_reason: str | None = None
+    reused_chunks: int = 0
+    reused_audio_seconds: float = 0.0
+    resumed_from_chunk: int | None = None
+    fresh_start_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoverySweepResult:
+    """Outcome of one atomic stale-lease recovery scan."""
+
+    interrupted_runs: int = 0
+    recovery_attempts_created: int = 0
+    cancelled_runs: int = 0
+    exhausted_jobs: int = 0
 
 
 @dataclass(slots=True)
@@ -247,6 +263,15 @@ class JobRepository(ABC):
     ) -> bool: ...
 
     @abstractmethod
+    def run_is_owned(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+    ) -> bool: ...
+
+    @abstractmethod
     def update_progress(
         self,
         job_id: str,
@@ -320,6 +345,27 @@ class JobRepository(ABC):
         plan_hash: str,
         input_fingerprint: str,
     ) -> StoredArtifact: ...
+
+    @abstractmethod
+    def record_recovery_outcome(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        reused_chunks: int,
+        reused_audio_seconds: float,
+        resumed_from_chunk: int | None,
+        fresh_start_reason: str | None,
+    ) -> bool: ...
+
+    @abstractmethod
+    def recover_stale_running(
+        self,
+        *,
+        older_than_seconds: int,
+        max_recovery_attempts: int,
+    ) -> RecoverySweepResult: ...
 
     @abstractmethod
     def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int: ...
@@ -886,20 +932,40 @@ class SQLiteJobRepository(JobRepository):
     ) -> bool:
         now = utc_datetime()
         with self.session_factory.begin() as session:
-            result = session.execute(
-                update(JobRunRow)
-                .where(
-                    JobRunRow.id == run_id,
-                    JobRunRow.job_id == job_id,
-                    JobRunRow.worker_id == worker_id,
-                    JobRunRow.status.in_([JobStatus.RUNNING.value, JobStatus.CANCELLING.value]),
+            try:
+                row, run = self._owned_active_run(
+                    session,
+                    job_id,
+                    run_id,
+                    worker_id,
+                    now=now,
                 )
-                .values(
-                    heartbeat_at=now,
-                    lease_expires_at=now + timedelta(seconds=max(30, int(lease_seconds))),
+            except RuntimeError:
+                return False
+            run.heartbeat_at = now
+            run.lease_expires_at = now + timedelta(seconds=max(30, int(lease_seconds)))
+            row.updated_at = now
+            return True
+
+    def run_is_owned(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+    ) -> bool:
+        with self.session_factory() as session:
+            try:
+                self._owned_active_run(
+                    session,
+                    job_id,
+                    run_id,
+                    worker_id,
+                    now=utc_datetime(),
                 )
-            )
-            return bool(result.rowcount)
+            except RuntimeError:
+                return False
+            return True
 
     def update_progress(
         self,
@@ -914,16 +980,15 @@ class SQLiteJobRepository(JobRepository):
     ) -> bool:
         now = utc_datetime()
         with self.session_factory.begin() as session:
-            run = session.get(JobRunRow, run_id)
-            row = session.get(JobRow, job_id)
-            if (
-                row is None
-                or run is None
-                or run.job_id != job_id
-                or row.active_run_id != run_id
-                or run.worker_id != worker_id
-                or normalize_job_status(run.status) not in {JobStatus.RUNNING, JobStatus.CANCELLING}
-            ):
+            try:
+                row, run = self._owned_active_run(
+                    session,
+                    job_id,
+                    run_id,
+                    worker_id,
+                    now=now,
+                )
+            except RuntimeError:
                 return False
 
             run.progress_stage = str(stage)[:128] or "progress"
@@ -1051,10 +1116,22 @@ class SQLiteJobRepository(JobRepository):
             run = session.get(JobRunRow, run_id)
             if row is None or run is None or run.job_id != job_id:
                 return None
-            if run.worker_id != worker_id:
-                return None
-            if normalize_job_status(row.status) == JobStatus.CANCELLED:
+            if (
+                normalize_job_status(row.status) == JobStatus.CANCELLED
+                and row.active_run_id == run_id
+                and run.worker_id == worker_id
+            ):
                 return self._job_from_row(session, row)
+            try:
+                row, run = self._owned_active_run(
+                    session,
+                    job_id,
+                    run_id,
+                    worker_id,
+                    now=utc_datetime(),
+                )
+            except RuntimeError:
+                return None
             require_transition(run.status, JobStatus.CANCELLED)
             require_transition(row.status, JobStatus.CANCELLED)
             now = utc_datetime()
@@ -1136,59 +1213,272 @@ class SQLiteJobRepository(JobRepository):
             session.flush()
             return self._artifact_from_row(artifact)
 
+    def record_recovery_outcome(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        reused_chunks: int,
+        reused_audio_seconds: float,
+        resumed_from_chunk: int | None,
+        fresh_start_reason: str | None,
+    ) -> bool:
+        now = utc_datetime()
+        with self.session_factory.begin() as session:
+            try:
+                row, run = self._owned_active_run(
+                    session,
+                    job_id,
+                    run_id,
+                    worker_id,
+                    now=now,
+                )
+            except RuntimeError:
+                return False
+            run.reused_chunks = max(0, int(reused_chunks))
+            run.reused_audio_seconds = max(0.0, float(reused_audio_seconds))
+            run.resumed_from_chunk = (
+                None if resumed_from_chunk is None else max(1, int(resumed_from_chunk))
+            )
+            run.fresh_start_reason = (
+                None if fresh_start_reason is None else str(fresh_start_reason)[:128]
+            )
+            if run.reused_chunks:
+                message = (
+                    f"Reused {run.reused_chunks} committed chunks "
+                    f"({run.reused_audio_seconds:.1f}s)."
+                )
+            else:
+                message = (
+                    "Recovery started from the beginning"
+                    if run.fresh_start_reason is None
+                    else f"Recovery started fresh: {run.fresh_start_reason}"
+                )
+            run.progress_stage = "recovering"
+            run.progress_message = message
+            row.progress_message = message
+            row.updated_at = now
+            self._add_event_row(session, row, "recovering", message, run_id=run_id)
+            return True
+
+    def recover_stale_running(
+        self,
+        *,
+        older_than_seconds: int,
+        max_recovery_attempts: int,
+    ) -> RecoverySweepResult:
+        return self._sweep_stale_running(
+            older_than_seconds=older_than_seconds,
+            max_recovery_attempts=max(0, int(max_recovery_attempts)),
+        )
+
     def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
+        return self._sweep_stale_running(
+            older_than_seconds=older_than_seconds,
+            max_recovery_attempts=0,
+        ).interrupted_runs
+
+    def _sweep_stale_running(
+        self,
+        *,
+        older_than_seconds: int,
+        max_recovery_attempts: int,
+    ) -> RecoverySweepResult:
         now = utc_datetime()
         cutoff = now - timedelta(seconds=max(0, int(older_than_seconds)))
-        failed = 0
+        interrupted = 0
+        recovered = 0
+        cancelled = 0
+        exhausted = 0
+        stale_condition = or_(
+            JobRunRow.lease_expires_at < now,
+            (
+                JobRunRow.lease_expires_at.is_(None)
+                & (
+                    func.coalesce(
+                        JobRunRow.heartbeat_at,
+                        JobRunRow.started_at,
+                        JobRunRow.created_at,
+                    )
+                    < cutoff
+                )
+            ),
+        )
         with self.session_factory.begin() as session:
-            runs = session.scalars(
-                select(JobRunRow)
+            candidates = session.execute(
+                select(
+                    JobRunRow.id,
+                    JobRunRow.job_id,
+                    JobRunRow.status,
+                    JobRunRow.lease_expires_at,
+                    JobRunRow.heartbeat_at,
+                    JobRunRow.started_at,
+                    JobRunRow.created_at,
+                )
                 .join(JobRow, JobRow.active_run_id == JobRunRow.id)
                 .where(
                     JobRunRow.status.in_([JobStatus.RUNNING.value, JobStatus.CANCELLING.value]),
-                    or_(
-                        JobRunRow.lease_expires_at < now,
-                        (
-                            JobRunRow.lease_expires_at.is_(None)
-                            & func.coalesce(
-                                JobRunRow.heartbeat_at, JobRunRow.started_at, JobRunRow.created_at
-                            )
-                            < cutoff
-                        ),
-                    ),
+                    stale_condition,
                 )
             ).all()
-            for run in runs:
-                row = session.get(JobRow, run.job_id)
-                if row is None or row.active_run_id != run.id:
+            for (
+                run_id,
+                job_id,
+                status,
+                lease_expires_at,
+                heartbeat_at,
+                started_at,
+                created_at,
+            ) in candidates:
+                row = session.get(JobRow, job_id)
+                if (
+                    row is None
+                    or row.active_run_id != run_id
+                    or normalize_job_status(row.status)
+                    not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+                ):
                     continue
                 target = (
                     JobStatus.CANCELLED
-                    if normalize_job_status(run.status) == JobStatus.CANCELLING
+                    if normalize_job_status(status) == JobStatus.CANCELLING
                     else JobStatus.FAILED
                 )
-                run.status = target.value
-                run.progress_stage = target.value
-                run.progress_message = (
+                message = (
                     "Cancelled after worker interruption"
                     if target == JobStatus.CANCELLED
                     else "Failed: worker lease expired"
                 )
-                run.error_code = "worker_lease_expired" if target == JobStatus.FAILED else None
-                run.error_message = (
+                error_message = (
                     "The worker stopped heartbeating before the lease expired."
                     if target == JobStatus.FAILED
                     else None
                 )
-                run.finished_at = now
-                run.lease_expires_at = None
+                ownership_lost_at = (
+                    _parse_datetime(lease_expires_at)
+                    if lease_expires_at is not None
+                    else _parse_datetime(heartbeat_at or started_at or created_at)
+                    + timedelta(seconds=max(0, int(older_than_seconds)))
+                )
+                ownership_lost_at = min(now, ownership_lost_at)
+                claimed = session.execute(
+                    update(JobRunRow)
+                    .where(
+                        JobRunRow.id == run_id,
+                        JobRunRow.job_id == job_id,
+                        JobRunRow.status == status,
+                        stale_condition,
+                    )
+                    .values(
+                        status=target.value,
+                        progress_stage=target.value,
+                        progress_message=message,
+                        error_code=(
+                            "worker_lease_expired" if target == JobStatus.FAILED else None
+                        ),
+                        error_message=error_message,
+                        # The lease expiry is the fencing instant. Recording the
+                        # later sweep time would incorrectly trust files written
+                        # by a stale process in the gap before recovery scanning.
+                        finished_at=ownership_lost_at,
+                        lease_expires_at=None,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if not claimed.rowcount:
+                    continue
+
                 row.status = target.value
-                row.progress_message = run.progress_message
-                row.error = run.error_message
+                row.progress_message = message
+                row.error = error_message
                 row.updated_at = now
-                self._add_event_row(session, row, target.value, run.progress_message, run_id=run.id)
-                failed += 1
-        return failed
+                self._add_event_row(session, row, target.value, message, run_id=run_id)
+                session.flush()
+                interrupted += 1
+
+                if target == JobStatus.CANCELLED:
+                    cancelled += 1
+                    continue
+
+                prior_recoveries = int(
+                    session.scalar(
+                        select(func.count(JobRunRow.id)).where(
+                            JobRunRow.job_id == job_id,
+                            JobRunRow.recovery_reason.is_not(None),
+                        )
+                    )
+                    or 0
+                )
+                if prior_recoveries >= max_recovery_attempts:
+                    exhausted += 1
+                    continue
+
+                attempt = (
+                    int(
+                        session.scalar(
+                            select(func.coalesce(func.max(JobRunRow.attempt_number), 0)).where(
+                                JobRunRow.job_id == job_id
+                            )
+                        )
+                        or 0
+                    )
+                    + 1
+                )
+                recovery_run_id = _new_identifier()
+                recovery_message = "Recovering interrupted transcription"
+                recovery_run = JobRunRow(
+                    id=recovery_run_id,
+                    job_id=job_id,
+                    attempt_number=attempt,
+                    status=JobStatus.QUEUED.value,
+                    worker_id=None,
+                    created_at=now,
+                    claimed_at=None,
+                    started_at=None,
+                    finished_at=None,
+                    heartbeat_at=None,
+                    lease_expires_at=None,
+                    progress_stage="recovering",
+                    progress_percent=None,
+                    progress_message=recovery_message,
+                    error_code=None,
+                    error_message=None,
+                    resume_from_run_id=run_id,
+                    recovery_reason="worker_lease_expired",
+                    reused_chunks=0,
+                    reused_audio_seconds=0.0,
+                    resumed_from_chunk=None,
+                    fresh_start_reason=None,
+                )
+                session.add(recovery_run)
+                session.flush()
+
+                require_transition(row.status, JobStatus.QUEUED)
+                row.status = JobStatus.QUEUED.value
+                row.active_run_id = recovery_run_id
+                row.final_result_artifact_id = None
+                row.segment_count = 0
+                row.progress_message = recovery_message
+                row.error = None
+                row.legacy_result = None
+                row.legacy_files = {}
+                row.updated_at = now
+                self._add_event_row(
+                    session,
+                    row,
+                    "recovery_queued",
+                    f"Queued recovery attempt {attempt} after worker lease expiry.",
+                    run_id=recovery_run_id,
+                )
+                session.flush()
+                recovered += 1
+
+        return RecoverySweepResult(
+            interrupted_runs=interrupted,
+            recovery_attempts_created=recovered,
+            cancelled_runs=cancelled,
+            exhausted_jobs=exhausted,
+        )
 
     def _owned_active_run(
         self,
@@ -1196,15 +1486,24 @@ class SQLiteJobRepository(JobRepository):
         job_id: str,
         run_id: str,
         worker_id: str,
+        *,
+        now: datetime | None = None,
     ) -> tuple[JobRow, JobRunRow]:
         row = session.get(JobRow, job_id)
         run = session.get(JobRunRow, run_id)
+        checked_at = now or utc_datetime()
         if (
             row is None
             or run is None
             or run.job_id != job_id
             or row.active_run_id != run_id
             or run.worker_id != worker_id
+            or normalize_job_status(row.status)
+            not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+            or normalize_job_status(run.status)
+            not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+            or run.lease_expires_at is None
+            or _parse_datetime(run.lease_expires_at) <= checked_at
         ):
             raise RuntimeError("Worker does not own the active run")
         return row, run
@@ -1439,6 +1738,12 @@ class SQLiteJobRepository(JobRepository):
             plan_hash=row.plan_hash,
             input_fingerprint=row.input_fingerprint,
             execution_plan_artifact_id=row.execution_plan_artifact_id,
+            resume_from_run_id=row.resume_from_run_id,
+            recovery_reason=row.recovery_reason,
+            reused_chunks=max(0, int(row.reused_chunks or 0)),
+            reused_audio_seconds=max(0.0, float(row.reused_audio_seconds or 0.0)),
+            resumed_from_chunk=row.resumed_from_chunk,
+            fresh_start_reason=row.fresh_start_reason,
         )
 
     @staticmethod
@@ -1831,6 +2136,8 @@ class InMemoryJobRepository(JobRepository):
             or job.active_run_id != run_id
             or run.worker_id != worker_id
             or normalize_job_status(run.status) not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+            or run.lease_expires_at is None
+            or _parse_datetime(run.lease_expires_at) <= utc_datetime()
         ):
             return False
         now = utc_now()
@@ -1843,6 +2150,19 @@ class InMemoryJobRepository(JobRepository):
         )
         job.heartbeat_at = now
         job.lease_expires_at = lease_expires_at
+        return True
+
+    def run_is_owned(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+    ) -> bool:
+        try:
+            self._owned_run(job_id, run_id, worker_id)
+        except RuntimeError:
+            return False
         return True
 
     def update_progress(
@@ -2079,10 +2399,76 @@ class InMemoryJobRepository(JobRepository):
         self.add_event(job_id, "execution_plan", f"Execution plan resolved: {plan_hash}")
         return artifact
 
+    def record_recovery_outcome(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        reused_chunks: int,
+        reused_audio_seconds: float,
+        resumed_from_chunk: int | None,
+        fresh_start_reason: str | None,
+    ) -> bool:
+        try:
+            job, _run = self._owned_run(job_id, run_id, worker_id)
+        except RuntimeError:
+            return False
+        chunks = max(0, int(reused_chunks))
+        audio_seconds = max(0.0, float(reused_audio_seconds))
+        resumed = None if resumed_from_chunk is None else max(1, int(resumed_from_chunk))
+        fresh_reason = None if fresh_start_reason is None else str(fresh_start_reason)[:128]
+        message = (
+            f"Reused {chunks} committed chunks ({audio_seconds:.1f}s)."
+            if chunks
+            else "Recovery started from the beginning"
+            if fresh_reason is None
+            else f"Recovery started fresh: {fresh_reason}"
+        )
+        self._replace_run(
+            job_id,
+            run_id,
+            reused_chunks=chunks,
+            reused_audio_seconds=audio_seconds,
+            resumed_from_chunk=resumed,
+            fresh_start_reason=fresh_reason,
+            progress_stage="recovering",
+            progress_message=message,
+        )
+        job.progress_message = message
+        job.updated_at = utc_now()
+        self.add_event(job_id, "recovering", message)
+        return True
+
+    def recover_stale_running(
+        self,
+        *,
+        older_than_seconds: int,
+        max_recovery_attempts: int,
+    ) -> RecoverySweepResult:
+        return self._sweep_stale_running(
+            older_than_seconds=older_than_seconds,
+            max_recovery_attempts=max(0, int(max_recovery_attempts)),
+        )
+
     def mark_stale_running_as_failed(self, *, older_than_seconds: int) -> int:
+        return self._sweep_stale_running(
+            older_than_seconds=older_than_seconds,
+            max_recovery_attempts=0,
+        ).interrupted_runs
+
+    def _sweep_stale_running(
+        self,
+        *,
+        older_than_seconds: int,
+        max_recovery_attempts: int,
+    ) -> RecoverySweepResult:
         now = utc_datetime()
         cutoff = now - timedelta(seconds=max(0, int(older_than_seconds)))
+        interrupted = 0
         recovered = 0
+        cancelled = 0
+        exhausted = 0
         for job in list(self._jobs.values()):
             run = self._active_run(job.id)
             if run is None or normalize_job_status(run.status) not in {
@@ -2111,6 +2497,13 @@ class InMemoryJobRepository(JobRepository):
                 if target == JobStatus.FAILED
                 else None
             )
+            ownership_lost_at = (
+                _parse_datetime(run.lease_expires_at)
+                if run.lease_expires_at is not None
+                else _parse_datetime(reference_time)
+                + timedelta(seconds=max(0, int(older_than_seconds)))
+            )
+            ownership_lost_at = min(now, ownership_lost_at)
             self._replace_run(
                 job.id,
                 run.id,
@@ -2119,7 +2512,7 @@ class InMemoryJobRepository(JobRepository):
                 progress_message=message,
                 error_code="worker_lease_expired" if target == JobStatus.FAILED else None,
                 error_message=error_message,
-                finished_at=utc_now(),
+                finished_at=_format_datetime(ownership_lost_at),
                 lease_expires_at=None,
             )
             job.status = target.value
@@ -2127,8 +2520,66 @@ class InMemoryJobRepository(JobRepository):
             job.error = error_message
             job.updated_at = utc_now()
             self.add_event(job.id, target.value, message)
+            interrupted += 1
+
+            if target == JobStatus.CANCELLED:
+                cancelled += 1
+                continue
+            prior_recoveries = sum(
+                1 for item in self._runs[job.id] if item.recovery_reason is not None
+            )
+            if prior_recoveries >= max_recovery_attempts:
+                exhausted += 1
+                continue
+
+            attempt = max(item.attempt_number for item in self._runs[job.id]) + 1
+            recovery_run_id = _new_identifier()
+            recovery_message = "Recovering interrupted transcription"
+            recovery_run = JobRun(
+                id=recovery_run_id,
+                job_id=job.id,
+                attempt_number=attempt,
+                status=JobStatus.QUEUED.value,
+                worker_id=None,
+                created_at=utc_now(),
+                claimed_at=None,
+                started_at=None,
+                finished_at=None,
+                heartbeat_at=None,
+                lease_expires_at=None,
+                progress_stage="recovering",
+                progress_percent=None,
+                progress_message=recovery_message,
+                error_code=None,
+                error_message=None,
+                resume_from_run_id=run.id,
+                recovery_reason="worker_lease_expired",
+            )
+            self._runs[job.id].append(recovery_run)
+            self._artifacts[(job.id, recovery_run_id)] = []
+            require_transition(job.status, JobStatus.QUEUED)
+            job.status = JobStatus.QUEUED.value
+            job.active_run_id = recovery_run_id
+            job.attempt_number = attempt
+            job.worker_id = None
+            job.heartbeat_at = None
+            job.lease_expires_at = None
+            job.active_run = recovery_run
+            job.artifacts = []
+            job.result = None
+            job.files = {}
+            job.error = None
+            job.progress_message = recovery_message
+            job.updated_at = utc_now()
+            self.add_event(job.id, "recovery_queued", f"Queued recovery attempt {attempt}.")
             recovered += 1
-        return recovered
+
+        return RecoverySweepResult(
+            interrupted_runs=interrupted,
+            recovery_attempts_created=recovered,
+            cancelled_runs=cancelled,
+            exhausted_jobs=exhausted,
+        )
 
     def _active_run(self, job_id: str) -> JobRun | None:
         job = self._jobs.get(job_id)
@@ -2159,7 +2610,18 @@ class InMemoryJobRepository(JobRepository):
     def _owned_run(self, job_id: str, run_id: str, worker_id: str) -> tuple[WebJob, JobRun]:
         job = self._jobs.get(job_id)
         run = self._find_run(job_id, run_id)
-        if job is None or run is None or job.active_run_id != run_id or run.worker_id != worker_id:
+        if (
+            job is None
+            or run is None
+            or job.active_run_id != run_id
+            or run.worker_id != worker_id
+            or normalize_job_status(job.status)
+            not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+            or normalize_job_status(run.status)
+            not in {JobStatus.RUNNING, JobStatus.CANCELLING}
+            or run.lease_expires_at is None
+            or _parse_datetime(run.lease_expires_at) <= utc_datetime()
+        ):
             raise RuntimeError("Worker does not own the active run")
         return job, run
 
@@ -2176,6 +2638,7 @@ __all__ = [
     "JobRow",
     "JobRun",
     "JobRunRow",
+    "RecoverySweepResult",
     "SQLiteJobRepository",
     "StoredArtifact",
     "WebJob",

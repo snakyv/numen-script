@@ -34,6 +34,12 @@ class JobRunResponse(StrictResponseModel):
     plan_hash: str | None = None
     input_fingerprint: str | None = None
     execution_plan_artifact_id: str | None = None
+    resume_from_run_id: str | None = None
+    recovery_reason: str | None = None
+    reused_chunks: int = Field(default=0, ge=0)
+    reused_audio_seconds: float = Field(default=0.0, ge=0.0)
+    resumed_from_chunk: int | None = Field(default=None, ge=1)
+    fresh_start_reason: str | None = None
 
 
 class ArtifactSummaryResponse(StrictResponseModel):

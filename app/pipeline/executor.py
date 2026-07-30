@@ -9,6 +9,7 @@ from app.pipeline.context import PipelineContext
 from app.pipeline.contracts import ArtifactDescriptor, StageExecution, StageStatus
 from app.pipeline.errors import (
     PipelineCancelledError,
+    PipelineOwnershipLostError,
     StageArtifactCorruptionError,
     StageDependencyError,
 )
@@ -38,6 +39,7 @@ class PipelineExecutor:
         self.artifacts_directory = artifacts_directory
         self.artifacts_directory.mkdir(parents=True, exist_ok=True)
         self.root_directory = manifest_path.parent
+        self.context.check_ownership(boundary="pipeline_manifest_init")
         self.manifest = self.manifest_store.load_or_create(
             execution_id=context.execution_id,
             input_fingerprint=input_fingerprint,
@@ -50,7 +52,7 @@ class PipelineExecutor:
         self.manifest["plan_hash"] = (
             None if context.execution_plan is None else context.execution_plan.plan_hash
         )
-        self.manifest_store.save(self.manifest)
+        self._save_manifest("replace_context")
 
     def run(
         self,
@@ -62,6 +64,8 @@ class PipelineExecutor:
         self._ensure_dependencies_completed(stage)
         try:
             self.context.check_cancelled(boundary=f"before:{stage.stage_id}")
+        except PipelineOwnershipLostError:
+            raise
         except PipelineCancelledError as exc:
             self._record_pre_stage_cancellation(stage, exc)
             raise
@@ -101,7 +105,7 @@ class PipelineExecutor:
                 )
                 self.manifest["stages"][stage.stage_id] = record
                 self._update_progress(stage.stage_id, stage.stage_label, state="completed", reused=True)
-                self.manifest_store.save(self.manifest)
+                self._save_manifest(f"reuse:{stage.stage_id}")
                 self.context.emit(stage.stage_id, f"{stage.stage_label}: reused verified stage artifact.")
                 return StageExecution(
                     value=value,
@@ -147,7 +151,7 @@ class PipelineExecutor:
             self.manifest["stages"][stage.stage_id] = record
             self._append_lineage(stage, (artifact,))
             self._update_progress(stage.stage_id, stage.stage_label, state="completed", reused=False)
-            self.manifest_store.save(self.manifest)
+            self._save_manifest(f"commit:{stage.stage_id}")
             self.context.emit(stage.stage_id, f"{stage.stage_label}: completed in {wall_seconds:.2f}s.")
             return StageExecution(
                 value=value,
@@ -158,6 +162,11 @@ class PipelineExecutor:
                 wall_seconds=wall_seconds,
                 artifacts=(artifact,),
             )
+        except PipelineOwnershipLostError:
+            # Ownership loss is a fencing event, not a pipeline outcome. The
+            # revoked worker must not mutate even its control manifest after
+            # another attempt can become active.
+            raise
         except PipelineCancelledError as exc:
             self._record_stage_failure(
                 stage_id=stage.stage_id,
@@ -166,7 +175,7 @@ class PipelineExecutor:
                 error=exc,
             )
             self.manifest["status"] = "cancelled"
-            self.manifest_store.save(self.manifest)
+            self._save_manifest(f"cancel:{stage.stage_id}")
             raise
         except Exception as exc:
             self._record_stage_failure(
@@ -176,7 +185,7 @@ class PipelineExecutor:
                 error=exc,
             )
             self.manifest["status"] = "failed"
-            self.manifest_store.save(self.manifest)
+            self._save_manifest(f"fail:{stage.stage_id}")
             raise
 
     def record_observed_stage(
@@ -228,7 +237,7 @@ class PipelineExecutor:
             "error": None,
         }
         self._update_progress(stage_id, stage_label, state="completed", reused=reused)
-        self.manifest_store.save(self.manifest)
+        self._save_manifest(f"observe:{stage_id}")
 
     def complete_run(self) -> None:
         self.manifest["status"] = "completed"
@@ -242,12 +251,12 @@ class PipelineExecutor:
             "overall_progress": 1.0,
             "reused": False,
         }
-        self.manifest_store.save(self.manifest)
+        self._save_manifest("complete_run")
 
     def fail_run(self, error: Exception) -> None:
         self.manifest["status"] = "failed"
         self.manifest["last_error"] = f"{type(error).__name__}: {error}"
-        self.manifest_store.save(self.manifest)
+        self._save_manifest("fail_run")
 
     def stage_metrics(self) -> dict[str, Any]:
         return {
@@ -305,7 +314,7 @@ class PipelineExecutor:
             "overall_progress": self._completed_weight(),
             "reused": False,
         }
-        self.manifest_store.save(self.manifest)
+        self._save_manifest(f"pre_stage_cancel:{stage.stage_id}")
 
     def _record_stage_failure(
         self,
@@ -327,7 +336,7 @@ class PipelineExecutor:
         )
         self.manifest.setdefault("stages", {})[stage_id] = record
         self.manifest["last_error"] = record["error"]
-        self.manifest_store.save(self.manifest)
+        self._save_manifest(f"stage_failure:{stage_id}")
 
     def _update_progress(
         self,
@@ -374,7 +383,14 @@ class PipelineExecutor:
             "error": None,
         }
         self._update_progress(stage.stage_id, stage.stage_label, state="running", reused=False)
+        self._save_manifest(f"stage_running:{stage.stage_id}")
+
+    def _save_manifest(self, boundary: str) -> None:
+        """Fence every control-manifest mutation made by an active run."""
+
+        self.context.check_ownership(boundary=f"before_manifest:{boundary}")
         self.manifest_store.save(self.manifest)
+        self.context.check_ownership(boundary=f"after_manifest:{boundary}")
 
     def _persist_stage_artifact(
         self,

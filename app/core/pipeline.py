@@ -24,6 +24,8 @@ from app.media.decoder import (
 )
 from app.media.file_utils import ensure_directory
 from app.media.preprocessor import prepare_audio_for_transcription
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
+from app.pipeline.recovery import RecoveryReport, RecoverySource
 from app.planning import ExecutionDeviation, ExecutionPlanner, ResolvedExecutionPlan
 from app.postprocess.corrections import CorrectionDictionary, build_initial_prompt, load_vocabulary
 from app.postprocess.quality_checker import (
@@ -47,7 +49,11 @@ class LocalTranscriber:
         event_callback: Callable[[str, str], None] | None = None,
         plan_callback: Callable[[ResolvedExecutionPlan], None] | None = None,
         execution_id: str | None = None,
+        job_id: str | None = None,
         cancellation_check: Callable[[], bool] | None = None,
+        ownership_check: Callable[[], bool] | None = None,
+        recovery_source: RecoverySource | None = None,
+        recovery_callback: Callable[[RecoveryReport], None] | None = None,
         evaluation_controls: EvaluationControls | None = None,
     ) -> None:
         self.config = config
@@ -56,7 +62,11 @@ class LocalTranscriber:
         self.event_callback = event_callback
         self.plan_callback = plan_callback
         self.execution_id = execution_id
+        self.job_id = job_id
         self.cancellation_check = cancellation_check
+        self.ownership_check = ownership_check
+        self.recovery_source = recovery_source
+        self.recovery_callback = recovery_callback
         self.evaluation_controls = evaluation_controls or EvaluationControls()
         self.requested_profile = config.profile
         vocabulary = load_vocabulary(config.vocabulary_files)
@@ -67,6 +77,19 @@ class LocalTranscriber:
         self.execution_plan: ResolvedExecutionPlan | None = None
         self.execution_deviations: list[ExecutionDeviation] = []
         self.repair_coordinator: RepairCoordinator | None = None
+
+    def _check_active(self, boundary: str) -> None:
+        """Fence durable work before any externally visible commit boundary."""
+
+        self._check_ownership(boundary)
+        if self.cancellation_check is not None and self.cancellation_check():
+            raise PipelineCancelledError(f"Transcription was cancelled at {boundary}.")
+
+    def _check_ownership(self, boundary: str) -> None:
+        """Check only the lease fence, including while handling cancellation."""
+
+        if self.ownership_check is not None and not self.ownership_check():
+            raise PipelineOwnershipLostError(f"Worker lost run ownership at {boundary}.")
 
     def _emit_event(self, stage: str, message: str) -> None:
         """Send a lightweight pipeline event to the worker/repository boundary.
@@ -141,7 +164,10 @@ class LocalTranscriber:
         self.runtime = planning.runtime
         self.repair_coordinator = RepairCoordinator(
             execution_plan=self.execution_plan,
-            cancellation_check=self.cancellation_check,
+            cancellation_check=lambda: bool(
+                (self.cancellation_check is not None and self.cancellation_check())
+                or (self.ownership_check is not None and not self.ownership_check())
+            ),
         )
 
         strategy = planning.adaptive_strategy
@@ -678,4 +704,3 @@ class LocalTranscriber:
         from app.pipeline.runner import TypedPipelineRunner
 
         return TypedPipelineRunner(self).run(input_file)
-

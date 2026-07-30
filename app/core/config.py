@@ -451,6 +451,8 @@ class AppConfig:
     job_gc_enabled: bool
     job_gc_interval_seconds: float
     job_gc_pending_min_age_seconds: float
+    worker_auto_recovery: bool
+    worker_max_recovery_attempts: int
     adaptive_strategy: TranscriptionStrategy | None
     explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
@@ -582,6 +584,8 @@ class AppConfig:
             job_gc_enabled=_env_bool("JOB_GC_ENABLED", True),
             job_gc_interval_seconds=_env_float("JOB_GC_INTERVAL_SECONDS", 60.0),
             job_gc_pending_min_age_seconds=_env_float("JOB_GC_PENDING_MIN_AGE_SECONDS", 300.0),
+            worker_auto_recovery=_env_bool("WORKER_AUTO_RECOVERY", True),
+            worker_max_recovery_attempts=_env_int("WORKER_MAX_RECOVERY_ATTEMPTS", 2),
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
@@ -818,6 +822,8 @@ class AppConfig:
             raise ValueError("JOB_GC_INTERVAL_SECONDS must be >= 1.")
         if self.job_gc_pending_min_age_seconds < 0:
             raise ValueError("JOB_GC_PENDING_MIN_AGE_SECONDS must be >= 0.")
+        if not 0 <= self.worker_max_recovery_attempts <= 10:
+            raise ValueError("WORKER_MAX_RECOVERY_ATTEMPTS must be in range [0, 10].")
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
         if self.max_upload_bytes < 1024 * 1024:

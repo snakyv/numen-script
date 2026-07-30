@@ -9,6 +9,10 @@ class PipelineCancelledError(PipelineStageError):
     """Raised when cancellation is observed between atomic stage boundaries."""
 
 
+class PipelineOwnershipLostError(PipelineCancelledError):
+    """Raised when a durable worker no longer owns the active run."""
+
+
 class StageValidationError(PipelineStageError):
     """Raised when a stage produces an invalid output."""
 

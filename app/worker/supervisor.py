@@ -88,7 +88,10 @@ class WorkerSupervisor:
         logger: logging.Logger | None = None,
     ) -> None:
         self.config = config
-        self.worker_config = worker_config or WorkerConfig()
+        self.worker_config = worker_config or WorkerConfig(
+            auto_recovery_enabled=config.worker_auto_recovery,
+            max_recovery_attempts=config.worker_max_recovery_attempts,
+        )
         self.logger = logger or logging.getLogger(__name__)
         self._repository_factory = repository_factory or SQLiteJobRepository
         self._worker_factory = worker_factory or LocalTranscriptionWorker

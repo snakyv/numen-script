@@ -118,6 +118,17 @@ class JobRunRow(Base):
     plan_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     input_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     execution_plan_artifact_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    resume_from_run_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    recovery_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reused_chunks: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    reused_audio_seconds: Mapped[float] = mapped_column(
+        Float,
+        default=0.0,
+        server_default="0",
+        nullable=False,
+    )
+    resumed_from_chunk: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fresh_start_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     job: Mapped[JobRow] = relationship(back_populates="runs")
     artifacts: Mapped[list[ArtifactRow]] = relationship(

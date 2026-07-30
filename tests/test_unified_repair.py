@@ -831,6 +831,8 @@ def test_checkpoint_rejects_tampered_repair_state_identity(tmp_path: Path) -> No
     checkpoint = tmp_path / "repair-checkpoint.json"
     save_checkpoint(
         checkpoint,
+        job_id="repair-job",
+        chunk_index=0,
         status="done",
         segments=[],
         detected_language="en",

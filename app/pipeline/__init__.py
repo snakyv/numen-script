@@ -2,6 +2,7 @@ from app.pipeline.context import PipelineContext
 from app.pipeline.contracts import ArtifactDescriptor, StageExecution, StageProgress, StageStatus
 from app.pipeline.errors import (
     PipelineCancelledError,
+    PipelineOwnershipLostError,
     PipelineStageError,
     StageArtifactCorruptionError,
     StageDependencyError,
@@ -21,6 +22,7 @@ __all__ = [
     "PipelineCancelledError",
     "PipelineContext",
     "PipelineExecutor",
+    "PipelineOwnershipLostError",
     "PipelineGraph",
     "PipelineStageError",
     "StageArtifactCorruptionError",

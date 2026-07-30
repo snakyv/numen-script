@@ -21,7 +21,14 @@ from app.media.decoder import (
 from app.media.file_utils import build_output_paths, ensure_directory, sanitize_filename
 from app.media.probe import check_ffmpeg, get_media_duration_seconds
 from app.pipeline import PipelineContext, PipelineExecutor
+from app.pipeline.errors import PipelineOwnershipLostError
 from app.pipeline.fingerprints import hash_file, hash_value, package_versions
+from app.pipeline.recovery import (
+    RecoveryExpectations,
+    RecoveryRejectedError,
+    RecoveryReport,
+    import_recovery_prefix,
+)
 from app.pipeline.serialization import (
     audio_chunk_from_payload,
     audio_preparation_from_payload,
@@ -107,12 +114,13 @@ class TypedPipelineRunner:
         execution_id = transcriber.execution_id or f"local-{uuid.uuid4().hex}"
         pipeline_context = PipelineContext(
             execution_id=execution_id,
-            job_id=None,
+            job_id=transcriber.job_id,
             run_id=transcriber.execution_id,
             input_path=input_file,
             output_directory=paths.base_dir,
             logger=transcriber.logger,
             cancellation_check=transcriber.cancellation_check,
+            ownership_check=transcriber.ownership_check,
             event_callback=transcriber.event_callback,
         )
         pipeline_executor = PipelineExecutor(
@@ -288,95 +296,52 @@ class TypedPipelineRunner:
 
         resume_manifest: dict[str, Any] | None = None
         resume_repair_state: dict[str, Any] | None = None
-        if transcriber.execution_plan.persistence.resume_enabled and paths.manifest_path.exists():
-            candidate_manifest = store.load()
-            previous_execution_id = candidate_manifest.get("execution_id")
-            if transcriber.execution_id is not None and previous_execution_id != transcriber.execution_id:
-                transcriber.logger.info(
-                    "Resume state belongs to another run (%s); starting fresh run %s.",
-                    previous_execution_id,
-                    transcriber.execution_id,
-                )
-                transcriber._emit_event(
-                    "preparing", "Previous checkpoints belong to another run; starting fresh."
-                )
-            else:
-                if int(candidate_manifest.get("version", 0) or 0) != ManifestStore.VERSION:
-                    raise RuntimeError("Resume refused: manifest schema version is unsupported.")
-                if candidate_manifest.get("plan_version") != transcriber.execution_plan.plan_version:
-                    raise RuntimeError("Resume refused: manifest execution-plan version differs.")
-                if candidate_manifest.get("plan_hash") != transcriber.execution_plan.plan_hash:
-                    raise RuntimeError(
-                        "Resume refused: manifest execution plan differs from the current resolved plan."
-                    )
-                if (
-                    candidate_manifest.get("input_fingerprint")
-                    != transcriber.execution_plan.input_fingerprint
-                ):
-                    raise RuntimeError("Resume refused: input media fingerprint differs from the manifest.")
-                if candidate_manifest.get("prepared_audio_fingerprint") != prepared_audio_fingerprint:
-                    raise RuntimeError("Resume refused: prepared audio differs from the manifest.")
-                if candidate_manifest.get("model_identity") != model_identity:
-                    raise RuntimeError("Resume refused: model identity differs from the manifest.")
-                if candidate_manifest.get("segmentation_owner") != effective_owner.value:
-                    raise RuntimeError("Resume refused: segmentation owner differs from the manifest.")
-                if candidate_manifest.get("speech_window_plan_hash") != speech_window_plan_hash:
-                    raise RuntimeError("Resume refused: speech-window plan differs from the manifest.")
-                if candidate_manifest.get("chunk_plan_hash") != chunk_plan_hash:
-                    raise RuntimeError("Resume refused: chunk plan differs from the manifest.")
-                if candidate_manifest.get("repair_policy_version") != repair_coordinator.policy_version:
-                    raise RuntimeError("Resume refused: repair policy version differs from the manifest.")
-                resume_manifest = candidate_manifest
-                resume_repair_state = dict(candidate_manifest.get("repair_state", {}))
-                if candidate_manifest.get("repair_state_hash", "") != resume_repair_state.get(
-                    "state_hash", ""
-                ):
-                    raise RuntimeError("Resume refused: repair state identity differs from the manifest.")
+        recovery_lineage: list[str] = []
 
-        if resume_manifest is not None:
-            manifest = resume_manifest
-            for entry in manifest.get("chunks", []):
-                if entry.get("status") != "done":
-                    break
-                cp = checkpoint_path(paths.checkpoints_dir, int(entry["index"]))
-                if not cp.exists():
-                    break
-                payload = load_checkpoint(
-                    cp,
-                    expected_plan_version=transcriber.execution_plan.plan_version,
-                    expected_plan_hash=transcriber.execution_plan.plan_hash,
-                    expected_input_fingerprint=transcriber.execution_plan.input_fingerprint,
-                    expected_prepared_audio_fingerprint=prepared_audio_fingerprint,
-                    expected_model_identity=model_identity,
-                    expected_execution_id=transcriber.execution_id,
-                    expected_segmentation_owner=effective_owner.value,
-                    expected_speech_window_plan_hash=speech_window_plan_hash,
-                    expected_chunk_plan_hash=chunk_plan_hash,
-                    expected_repair_policy_version=repair_coordinator.policy_version,
-                )
-                if not resume_repair_state:
-                    resume_repair_state = dict(payload.get("repair_state", {}))
-                for data in payload.get("segments", []):
-                    all_segments.append(segment_from_dict(data))
-                speech_windows_total += int(payload.get("speech_windows_count", 0) or 0)
-                speech_duration_total += float(payload.get("speech_duration", 0.0) or 0.0)
-                if first_language is None and payload.get("detected_language"):
-                    first_language = payload.get("detected_language")
-                    first_language_probability = payload.get("language_probability")
-                stats = entry.get("stats", {}) or {}
-                asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
-                if stats:
-                    chunk_telemetry.append({"index": int(entry["index"]), **stats})
-                    segmentation_report.register_chunk_stats(stats)
-                start_idx = int(entry["index"]) + 1
-            if resume_repair_state:
-                repair_coordinator.restore(resume_repair_state)
-            transcriber.logger.info("Resume: starting from chunk %d", start_idx)
-            transcriber._emit_event("preparing", f"Resume enabled: starting from chunk {start_idx + 1}.")
-        else:
-            transcriber._reset_output_state(paths)
-            transcriber._emit_event("preparing", "Creating fresh manifest and checkpoint state.")
-            manifest = store.create(
+        def create_manifest(
+            *,
+            resume_from_run_id: str | None = None,
+            lineage: list[str] | None = None,
+            fresh_start_reason: str | None = None,
+            chunk_overrides: dict[int, dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            transcriber._check_active("before_manifest_create")
+            chunk_entries = [
+                {
+                    "index": c.index,
+                    "start": c.start,
+                    "duration": c.duration,
+                    "drop_overlap_before": c.drop_overlap_before,
+                    "source": c.source.value,
+                    "speech_window_index": c.speech_window_index,
+                    "timeline_start": c.timeline_start,
+                    "timeline_end": c.timeline_end,
+                    "content_start": c.content_start,
+                    "content_end": c.content_end,
+                    "left_padding": c.left_padding,
+                    "right_padding": c.right_padding,
+                    "overlap_left": c.overlap_left,
+                    "overlap_right": c.overlap_right,
+                    "segmentation_owner": c.segmentation_owner.value,
+                    "internal_vad_allowed": c.internal_vad_allowed,
+                    "source_window_ids": list(c.source_window_ids),
+                    "status": "pending",
+                    "segment_count": 0,
+                    "speech_windows_count": 0,
+                    "speech_duration": 0.0,
+                    "error": None,
+                    "stats": {},
+                    "checkpoint_sha256": None,
+                    "producer_execution_id": None,
+                    "committed_at_utc": None,
+                }
+                for c in chunk_plan
+            ]
+            for index, override in (chunk_overrides or {}).items():
+                if not 0 <= index < len(chunk_entries):
+                    raise RuntimeError(f"Recovery chunk index is outside the current plan: {index}")
+                chunk_entries[index].update(override)
+            created_manifest = store.create(
                 input_file=input_file,
                 total_duration=original_duration,
                 runtime={
@@ -391,47 +356,264 @@ class TypedPipelineRunner:
                 prepared_audio_fingerprint=prepared_audio_fingerprint,
                 model_identity=model_identity,
                 execution_id=transcriber.execution_id,
+                job_id=transcriber.job_id,
+                resume_from_run_id=resume_from_run_id,
+                recovery_lineage=lineage,
                 segmentation_owner=effective_owner.value,
                 speech_window_plan_hash=speech_window_plan_hash,
                 chunk_plan_hash=chunk_plan_hash,
                 repair_policy_version=repair_coordinator.policy_version,
                 repair_state=repair_coordinator.state_dict(),
-                chunks=[
-                    {
-                        "index": c.index,
-                        "start": c.start,
-                        "duration": c.duration,
-                        "drop_overlap_before": c.drop_overlap_before,
-                        "source": c.source.value,
-                        "speech_window_index": c.speech_window_index,
-                        "timeline_start": c.timeline_start,
-                        "timeline_end": c.timeline_end,
-                        "content_start": c.content_start,
-                        "content_end": c.content_end,
-                        "left_padding": c.left_padding,
-                        "right_padding": c.right_padding,
-                        "overlap_left": c.overlap_left,
-                        "overlap_right": c.overlap_right,
-                        "segmentation_owner": c.segmentation_owner.value,
-                        "internal_vad_allowed": c.internal_vad_allowed,
-                        "source_window_ids": list(c.source_window_ids),
-                        "status": "pending",
-                        "segment_count": 0,
-                        "speech_windows_count": 0,
-                        "speech_duration": 0.0,
-                        "error": None,
-                        "stats": {},
-                    }
-                    for c in chunk_plan
-                ],
+                chunks=chunk_entries,
             )
+            if fresh_start_reason is not None:
+                created_manifest["fresh_start_reason"] = fresh_start_reason
+                store.save(created_manifest)
+            transcriber._check_active("after_manifest_create")
+            return created_manifest
+
+        def consume_checkpoint(entry: dict[str, Any], payload: dict[str, Any]) -> None:
+            nonlocal first_language
+            nonlocal first_language_probability
+            nonlocal speech_windows_total
+            nonlocal speech_duration_total
+            nonlocal start_idx
+            nonlocal asr_inference_seconds_total
+            nonlocal resume_repair_state
+
+            for data in payload.get("segments", []):
+                all_segments.append(segment_from_dict(data))
+            speech_windows_total += int(payload.get("speech_windows_count", 0) or 0)
+            speech_duration_total += float(payload.get("speech_duration", 0.0) or 0.0)
+            if first_language is None and payload.get("detected_language"):
+                first_language = payload.get("detected_language")
+                first_language_probability = payload.get("language_probability")
+            stats = entry.get("stats", {}) or {}
+            asr_inference_seconds_total += float(stats.get("inference_seconds", 0.0) or 0.0)
+            if stats:
+                chunk_telemetry.append({"index": int(entry["index"]), **stats})
+                segmentation_report.register_chunk_stats(stats)
+            start_idx = int(entry["index"]) + 1
+            resume_repair_state = dict(payload.get("repair_state", {}))
+
+        if transcriber.recovery_source is not None:
+            transcriber._check_active("before_recovery_import")
+            transcriber._reset_output_state(paths)
+            transcriber._emit_event(
+                "recovering",
+                f"Validating committed chunks from interrupted run {transcriber.recovery_source.run_id}.",
+            )
+            try:
+                recovered = import_recovery_prefix(
+                    transcriber.recovery_source,
+                    target_checkpoints_dir=paths.checkpoints_dir,
+                    expectations=RecoveryExpectations(
+                        job_id=transcriber.job_id or "",
+                        plan_version=transcriber.execution_plan.plan_version,
+                        plan_hash=transcriber.execution_plan.plan_hash,
+                        input_fingerprint=transcriber.execution_plan.input_fingerprint,
+                        prepared_audio_fingerprint=prepared_audio_fingerprint,
+                        model_identity=model_identity,
+                        segmentation_owner=effective_owner.value,
+                        speech_window_plan_hash=speech_window_plan_hash,
+                        chunk_plan_hash=chunk_plan_hash,
+                        repair_policy_version=repair_coordinator.policy_version,
+                        audio_duration_seconds=transcription_duration,
+                    ),
+                )
+            except RecoveryRejectedError as exc:
+                transcriber.logger.warning(
+                    "Recovery source rejected: run_id=%s reason=%s detail=%s",
+                    transcriber.recovery_source.run_id,
+                    exc.reason,
+                    exc.detail,
+                )
+                transcriber._reset_output_state(paths)
+                manifest = create_manifest(
+                    resume_from_run_id=transcriber.recovery_source.run_id,
+                    fresh_start_reason=exc.reason,
+                )
+                report = RecoveryReport(
+                    source_run_id=transcriber.recovery_source.run_id,
+                    reused_chunks=0,
+                    reused_audio_seconds=0.0,
+                    resumed_from_chunk=None,
+                    fresh_start_reason=exc.reason,
+                )
+                transcriber._emit_event(
+                    "recovering",
+                    f"Recovery checkpoints were rejected ({exc.reason}); starting from the beginning.",
+                )
+            else:
+                recovery_lineage = list(recovered.lineage_run_ids)
+                fresh_reason = None if recovered.reused_chunks else "no_committed_chunks"
+                recovered_entries: dict[int, dict[str, Any]] = {}
+                for recovered_chunk in recovered.chunks:
+                    source_entry = recovered_chunk.manifest_entry
+                    recovered_entry = {
+                        "status": "done",
+                        "segment_count": int(source_entry.get("segment_count", 0) or 0),
+                        "speech_windows_count": int(
+                            source_entry.get("speech_windows_count", 0) or 0
+                        ),
+                        "speech_duration": float(source_entry.get("speech_duration", 0.0) or 0.0),
+                        "error": None,
+                        "stats": dict(source_entry.get("stats", {}) or {}),
+                        "checkpoint_sha256": recovered_chunk.checkpoint_sha256,
+                        "producer_execution_id": recovered_chunk.producer_run_id,
+                        "recovered_from_run_id": recovered.source_run_id,
+                        "committed_at_utc": source_entry.get("committed_at_utc"),
+                    }
+                    recovered_entries[recovered_chunk.index] = recovered_entry
+                    consume_checkpoint(source_entry, recovered_chunk.checkpoint_payload)
+                if resume_repair_state:
+                    repair_coordinator.restore(resume_repair_state)
+                manifest = create_manifest(
+                    resume_from_run_id=recovered.source_run_id,
+                    lineage=recovery_lineage,
+                    fresh_start_reason=fresh_reason,
+                    chunk_overrides=recovered_entries,
+                )
+                manifest["recovery_import"] = {
+                    "source_run_id": recovered.source_run_id,
+                    "reused_chunks": recovered.reused_chunks,
+                    "reused_audio_seconds": recovered.reused_audio_seconds,
+                }
+                store.save(manifest)
+                resumed_from_chunk = (
+                    recovered.reused_chunks + 1
+                    if 0 < recovered.reused_chunks < len(chunk_plan)
+                    else None
+                )
+                report = RecoveryReport(
+                    source_run_id=recovered.source_run_id,
+                    reused_chunks=recovered.reused_chunks,
+                    reused_audio_seconds=recovered.reused_audio_seconds,
+                    resumed_from_chunk=resumed_from_chunk,
+                    fresh_start_reason=fresh_reason,
+                )
+                if recovered.reused_chunks:
+                    transcriber._emit_event(
+                        "recovering",
+                        f"Reused {recovered.reused_chunks} committed chunks "
+                        f"({recovered.reused_audio_seconds:.1f}s); resuming from chunk "
+                        f"{resumed_from_chunk}/{len(chunk_plan)}.",
+                    )
+                else:
+                    transcriber._emit_event(
+                        "recovering",
+                        "Interrupted run had no committed chunks; starting from the beginning.",
+                    )
+
+            transcriber._check_active("after_recovery_import")
+            if transcriber.recovery_callback is not None:
+                transcriber.recovery_callback(report)
+        elif transcriber.execution_plan.persistence.resume_enabled and paths.manifest_path.exists():
+            candidate_manifest = store.load()
+            previous_execution_id = candidate_manifest.get("execution_id")
+            if transcriber.execution_id is not None and previous_execution_id != transcriber.execution_id:
+                transcriber.logger.info(
+                    "Resume state belongs to another run (%s); starting fresh run %s.",
+                    previous_execution_id,
+                    transcriber.execution_id,
+                )
+                transcriber._reset_output_state(paths)
+                manifest = create_manifest(fresh_start_reason="execution_id_mismatch")
+            else:
+                if int(candidate_manifest.get("version", 0) or 0) != ManifestStore.VERSION:
+                    raise RuntimeError("Resume refused: manifest schema version is unsupported.")
+                identity_checks = (
+                    (
+                        "plan_version",
+                        transcriber.execution_plan.plan_version,
+                        "execution-plan version",
+                    ),
+                    ("plan_hash", transcriber.execution_plan.plan_hash, "execution plan"),
+                    (
+                        "input_fingerprint",
+                        transcriber.execution_plan.input_fingerprint,
+                        "input media",
+                    ),
+                    (
+                        "prepared_audio_fingerprint",
+                        prepared_audio_fingerprint,
+                        "prepared audio",
+                    ),
+                    ("model_identity", model_identity, "model identity"),
+                    ("segmentation_owner", effective_owner.value, "segmentation owner"),
+                    (
+                        "speech_window_plan_hash",
+                        speech_window_plan_hash,
+                        "speech-window plan",
+                    ),
+                    ("chunk_plan_hash", chunk_plan_hash, "chunk plan"),
+                    (
+                        "repair_policy_version",
+                        repair_coordinator.policy_version,
+                        "repair policy",
+                    ),
+                )
+                for field_name, expected, label in identity_checks:
+                    if candidate_manifest.get(field_name) != expected:
+                        raise RuntimeError(f"Resume refused: {label} differs from the manifest.")
+                if (
+                    transcriber.job_id is not None
+                    and candidate_manifest.get("job_id") != transcriber.job_id
+                ):
+                    raise RuntimeError("Resume refused: job identity differs from the manifest.")
+                candidate_repair_state = dict(candidate_manifest.get("repair_state", {}))
+                if candidate_manifest.get("repair_state_hash", "") != candidate_repair_state.get(
+                    "state_hash", ""
+                ):
+                    raise RuntimeError("Resume refused: repair state identity differs from the manifest.")
+                resume_manifest = candidate_manifest
+                manifest = resume_manifest
+                for entry in manifest.get("chunks", []):
+                    if entry.get("status") != "done":
+                        break
+                    index = int(entry["index"])
+                    cp = checkpoint_path(paths.checkpoints_dir, index)
+                    if not cp.exists():
+                        break
+                    expected_digest = str(entry.get("checkpoint_sha256") or "")
+                    if not expected_digest or hash_file(cp) != expected_digest:
+                        raise RuntimeError("Resume refused: committed checkpoint digest differs.")
+                    payload = load_checkpoint(
+                        cp,
+                        expected_job_id=transcriber.job_id,
+                        expected_chunk_index=index,
+                        expected_plan_version=transcriber.execution_plan.plan_version,
+                        expected_plan_hash=transcriber.execution_plan.plan_hash,
+                        expected_input_fingerprint=transcriber.execution_plan.input_fingerprint,
+                        expected_prepared_audio_fingerprint=prepared_audio_fingerprint,
+                        expected_model_identity=model_identity,
+                        expected_execution_id=transcriber.execution_id,
+                        expected_segmentation_owner=effective_owner.value,
+                        expected_speech_window_plan_hash=speech_window_plan_hash,
+                        expected_chunk_plan_hash=chunk_plan_hash,
+                        expected_repair_policy_version=repair_coordinator.policy_version,
+                    )
+                    consume_checkpoint(entry, payload)
+                if resume_repair_state:
+                    repair_coordinator.restore(resume_repair_state)
+                transcriber.logger.info("Resume: starting from chunk %d", start_idx)
+                transcriber._emit_event(
+                    "preparing",
+                    f"Resume enabled: starting from chunk {start_idx + 1}.",
+                )
+        else:
+            transcriber._reset_output_state(paths)
+            transcriber._emit_event("preparing", "Creating fresh manifest and checkpoint state.")
+            manifest = create_manifest()
 
         def persist_repair_state(state: dict[str, Any]) -> None:
+            transcriber._check_active("before_repair_state_commit")
             manifest["repair_policy_version"] = repair_coordinator.policy_version
             manifest["repair_ledger_hash"] = state.get("ledger_hash", "")
             manifest["repair_state_hash"] = state.get("state_hash", "")
             manifest["repair_state"] = state
             store.save(manifest)
+            transcriber._check_active("after_repair_state_commit")
 
         repair_coordinator.set_state_callback(persist_repair_state)
 
@@ -522,11 +704,14 @@ class TypedPipelineRunner:
                 manifest["repair_ledger_hash"] = repair_artifact.repair_state.get("ledger_hash", "")
                 manifest["repair_state_hash"] = repair_artifact.repair_state.get("state_hash", "")
                 manifest["repair_state"] = repair_artifact.repair_state
+                transcriber._check_active("before_reused_repair_manifest_commit")
                 store.save(manifest)
+                transcriber._check_active("after_reused_repair_manifest_commit")
 
             raw_transcript_path = paths.base_dir / "raw_transcript.json"
             reconciled_transcript_path = paths.base_dir / "reconciled_transcript.json"
             repaired_transcript_path = paths.base_dir / "repaired_transcript.json"
+            transcriber._check_active("before_repair_artifact_views")
             write_json(
                 raw_transcript_path,
                 {
@@ -551,6 +736,7 @@ class TypedPipelineRunner:
                     "segments": segments_to_payload(repair_artifact.repaired_segments),
                 },
             )
+            transcriber._check_active("after_repair_artifact_views")
 
             merged_segments = clone_segments(repair_artifact.repaired_segments)
             first_language = repair_artifact.first_language
@@ -683,6 +869,7 @@ class TypedPipelineRunner:
             )
             assembly_artifact = assembly_execution.value
             assembled_transcript_path = paths.base_dir / "assembled_transcript.json"
+            transcriber._check_active("before_assembly_artifact")
             write_json(
                 assembled_transcript_path,
                 {
@@ -693,6 +880,7 @@ class TypedPipelineRunner:
                     "segments": segments_to_payload(assembly_artifact.assembled_segments),
                 },
             )
+            transcriber._check_active("after_assembly_artifact")
             correction_identity = (
                 hash_file(transcriber.config.correction_dict)
                 if transcriber.config.correction_dict is not None
@@ -730,6 +918,7 @@ class TypedPipelineRunner:
             )
             merged_segments = postprocessing_execution.value.segments
             final_transcript_path = paths.base_dir / "final_transcript.json"
+            transcriber._check_active("before_final_transcript_artifact")
             write_json(
                 final_transcript_path,
                 {
@@ -738,6 +927,7 @@ class TypedPipelineRunner:
                     "segments": segments_to_payload(merged_segments),
                 },
             )
+            transcriber._check_active("after_final_transcript_artifact")
             stage_timings.postprocess_seconds += (
                 assembly_execution.wall_seconds + postprocessing_execution.wall_seconds
             )
@@ -749,6 +939,7 @@ class TypedPipelineRunner:
                 or transcriber.execution_plan.enrichment.action_items
                 or transcriber.execution_plan.enrichment.keywords
             ):
+                transcriber._check_active("before_summary")
                 summary_started = time.perf_counter()
                 transcriber._emit_event("summary", "Building summary, chapters, action items, or keywords.")
                 summary_payload = build_summary(
@@ -757,6 +948,7 @@ class TypedPipelineRunner:
                     need_actions=transcriber.execution_plan.enrichment.action_items,
                     need_keywords=transcriber.execution_plan.enrichment.keywords,
                 )
+                transcriber._check_active("after_summary")
                 stage_timings.summary_seconds = time.perf_counter() - summary_started
 
             processing_seconds = time.perf_counter() - pipeline_started
@@ -831,6 +1023,7 @@ class TypedPipelineRunner:
             )
 
             def publish_exports() -> ExportArtifact:
+                transcriber._check_active("before_export_publication")
                 transcriber._emit_event("exporting", "Writing transcript exports to disk.")
                 published = export_all(result, paths, transcriber.config)
                 segmentation_report_path = paths.manifest_path.with_name("segmentation_report.json")
@@ -850,6 +1043,7 @@ class TypedPipelineRunner:
                 published["repaired_transcript"] = repaired_transcript_path
                 published["assembled_transcript"] = assembled_transcript_path
                 published["final_transcript"] = final_transcript_path
+                transcriber._check_active("after_export_publication")
                 file_hashes = {key: hash_file(path) for key, path in published.items() if path.is_file()}
                 return ExportArtifact(
                     files={key: str(path) for key, path in published.items()},
@@ -875,8 +1069,10 @@ class TypedPipelineRunner:
             )
             saved = {key: Path(raw_path) for key, raw_path in export_execution.value.files.items()}
             stage_timings.export_seconds = export_execution.wall_seconds
+            transcriber._check_active("before_pipeline_completion")
             pipeline_executor.complete_run()
             lineage_path = paths.base_dir / "artifact_lineage.json"
+            transcriber._check_active("before_lineage_artifact")
             write_json(
                 lineage_path,
                 {
@@ -886,6 +1082,7 @@ class TypedPipelineRunner:
                     "edges": list(pipeline_executor.manifest.get("lineage", [])),
                 },
             )
+            transcriber._check_active("after_lineage_artifact")
             saved["pipeline_manifest"] = paths.base_dir / "pipeline_manifest.json"
             saved["artifact_lineage"] = lineage_path
             if audio_preparation and audio_preparation.prepared_audio_path:
@@ -926,9 +1123,13 @@ class TypedPipelineRunner:
                 }
                 for item in transcriber.execution_deviations
             ]
+            transcriber._check_active("before_final_manifest_commit")
             store.save(manifest)
+            transcriber._check_active("after_final_manifest_commit")
             transcriber._emit_event("completed", "Pipeline completed and manifest saved.")
             return result, saved
+        except PipelineOwnershipLostError:
+            raise
         except Exception as exc:
             pipeline_executor.fail_run(exc)
             raise

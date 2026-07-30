@@ -69,9 +69,16 @@ def ensure_directory(path: Path) -> Path:
     return path
 
 
+def output_directory_name(input_file: Path) -> str:
+    """Return the deterministic pipeline directory name without creating it."""
+
+    safe_stem = sanitize_filename(input_file.stem)
+    return f"{safe_stem}_{short_file_hash(input_file)}"
+
+
 def build_output_paths(output_root: Path, input_file: Path) -> OutputPaths:
     safe_stem = sanitize_filename(input_file.stem)
-    base_dir = ensure_directory(output_root / f"{safe_stem}_{short_file_hash(input_file)}")
+    base_dir = ensure_directory(output_root / output_directory_name(input_file))
     checkpoints_dir = ensure_directory(base_dir / "checkpoints")
     return OutputPaths(
         base_dir=base_dir,

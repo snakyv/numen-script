@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from app.core.models import ASRAttemptResult, ChunkQualityAudioFeatures, QualityDecision, TranscriptSegment
+from app.pipeline.errors import PipelineCancelledError
 from app.planning import ResolvedExecutionPlan
 from app.repair.budget import UnifiedRepairBudget
 from app.repair.comparator import RepairCandidateComparator
@@ -933,6 +934,8 @@ class RepairCoordinator:
             return
         try:
             self.state_callback(self.state_dict())
+        except PipelineCancelledError:
+            raise
         except Exception as exc:
             raise RepairStatePersistenceError(
                 f"Failed to persist durable repair state: {type(exc).__name__}: {exc}"

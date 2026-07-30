@@ -262,6 +262,8 @@ def test_checkpoint_rejects_different_plan_or_input(tmp_path: Path) -> None:
     checkpoint = tmp_path / "checkpoint.json"
     save_checkpoint(
         checkpoint,
+        job_id="checkpoint-job",
+        chunk_index=0,
         status="done",
         segments=[TranscriptSegment(id=1, start=0.0, end=1.0, text="hello")],
         detected_language="en",
@@ -291,7 +293,7 @@ def test_checkpoint_rejects_different_plan_or_input(tmp_path: Path) -> None:
         expected_speech_window_plan_hash="e" * 64,
         expected_chunk_plan_hash="f" * 64,
     )
-    assert loaded["version"] == 6
+    assert loaded["version"] == 7
 
     with pytest.raises(RuntimeError, match="plan hash"):
         load_checkpoint(checkpoint, expected_plan_hash="c" * 64)
@@ -317,7 +319,7 @@ def test_database_head_contains_execution_plan_columns(tmp_path: Path) -> None:
         with repository.engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             columns = {row[1] for row in connection.execute(text("PRAGMA table_info(job_runs)")).all()}
-        assert revision == "0002_execution_plans"
+        assert revision == "0003_worker_recovery"
         assert {
             "plan_version",
             "planner_version",
@@ -569,7 +571,7 @@ def test_migration_from_stage2_head_preserves_existing_run(tmp_path: Path) -> No
     finally:
         connection.close()
 
-    assert revision == "0002_execution_plans"
+    assert revision == "0003_worker_recovery"
     assert run == ("existing-run", "existing-job", "failed", None, None)
     assert job_count == 1
     assert violations == []

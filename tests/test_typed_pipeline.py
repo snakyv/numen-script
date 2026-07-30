@@ -9,7 +9,11 @@ import pytest
 
 from app.core.models import TranscriptSegment
 from app.pipeline import PipelineContext, PipelineExecutor
-from app.pipeline.errors import PipelineCancelledError, StageDependencyError
+from app.pipeline.errors import (
+    PipelineCancelledError,
+    PipelineOwnershipLostError,
+    StageDependencyError,
+)
 from app.pipeline.graph import PipelineGraph
 from app.pipeline.runner import _source_path
 from app.pipeline.stage import JsonPipelineStage
@@ -183,6 +187,19 @@ class _CancelAfterExecuteStage(_CountingStage):
         return result
 
 
+class _LoseOwnershipAfterExecuteStage(_CountingStage):
+    stage_id = "ownership-after"
+
+    def __init__(self, calls: list[int], ownership_state: dict[str, bool]) -> None:
+        super().__init__(calls)
+        self.ownership_state = ownership_state
+
+    def execute(self, context: PipelineContext, stage_input: int) -> int:
+        result = super().execute(context, stage_input)
+        self.ownership_state["owned"] = False
+        return result
+
+
 class _PlanIndependentStage(_CountingStage):
     stage_id = "plan-independent"
 
@@ -221,6 +238,35 @@ def test_cancellation_after_execute_never_commits_completed_stage(tmp_path: Path
     assert record["status"] == "cancelled"
     assert executor.manifest["status"] == "cancelled"
     assert not (tmp_path / "pipeline_artifacts" / "cancel-after.json").exists()
+
+
+def test_ownership_loss_never_commits_or_rewrites_pipeline_state(tmp_path: Path) -> None:
+    ownership_state = {"owned": True}
+    context = PipelineContext(
+        execution_id="fenced-run",
+        job_id="fenced-job",
+        run_id="fenced-run",
+        input_path=tmp_path / "audio.wav",
+        output_directory=tmp_path,
+        logger=logging.getLogger("typed-pipeline-fence"),
+        ownership_check=lambda: ownership_state["owned"],
+    )
+    executor = PipelineExecutor(
+        context=context,
+        manifest_path=tmp_path / "pipeline_manifest.json",
+        artifacts_directory=tmp_path / "pipeline_artifacts",
+        input_fingerprint="input-v1",
+    )
+    calls: list[int] = []
+
+    with pytest.raises(PipelineOwnershipLostError):
+        executor.run(_LoseOwnershipAfterExecuteStage(calls, ownership_state), 5)
+
+    assert calls == [5]
+    persisted = json.loads((tmp_path / "pipeline_manifest.json").read_text(encoding="utf-8"))
+    assert persisted["status"] == "running"
+    assert persisted["stages"]["ownership-after"]["status"] == "running"
+    assert not (tmp_path / "pipeline_artifacts" / "ownership-after.json").exists()
 
 
 def test_stage_progress_reaches_completion(tmp_path: Path) -> None:

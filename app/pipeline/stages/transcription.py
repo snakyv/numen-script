@@ -18,6 +18,7 @@ from app.media.decoder import (
     slice_audio_array,
 )
 from app.pipeline.context import PipelineContext
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 from app.pipeline.serialization import segments_from_payload, segments_to_payload
 from app.pipeline.stage import JsonPipelineStage
 from app.pipeline.stages.artifacts import TranscriptionRepairArtifact
@@ -31,7 +32,7 @@ from app.segmentation import (
     reconcile_chunk_boundaries,
 )
 from app.storage.checkpoints import checkpoint_path, save_checkpoint
-from app.storage.manifest import ManifestStore
+from app.storage.manifest import ManifestStore, now_utc_iso
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +234,8 @@ class TranscriptionRepairExecutor:
                     int(decoded_audio.shape[0]),
                     transcriber.execution_plan.preparation.target_sample_rate,
                 )
+            except (PipelineOwnershipLostError, PipelineCancelledError):
+                raise
             except Exception as exc:
                 decoded_audio = None
                 transcriber._emit_event(
@@ -245,8 +248,7 @@ class TranscriptionRepairExecutor:
                 )
 
         for idx in range(start_idx, total_chunks):
-            if transcriber.cancellation_check is not None and transcriber.cancellation_check():
-                raise RuntimeError("Transcription cancelled before the next chunk.")
+            transcriber._check_active(f"before_chunk:{idx}")
             chunk = chunk_plan[idx]
             chunk_file = temp_root / f"chunk_{chunk.index:04d}.wav"
             transcriber.logger.info(
@@ -259,6 +261,7 @@ class TranscriptionRepairExecutor:
             transcriber._emit_event("progress", f"Progress: {idx + 1}/{total_chunks}")
             transcriber._emit_event("transcribing", f"Transcribing chunk {idx + 1}/{total_chunks}.")
             manifest["chunks"][idx]["status"] = "running"
+            transcriber._check_active(f"before_chunk_manifest:{idx}")
             store.save(manifest)
 
             try:
@@ -282,6 +285,7 @@ class TranscriptionRepairExecutor:
                     )
                     chunk_input = chunk_file
 
+                transcriber._check_active(f"before_asr:{idx}")
                 speech_count, speech_duration = speech_plan.overlap_stats(chunk.start, chunk.end)
                 chunk_result = asr_orchestrator.transcribe_chunk(
                     chunk_input,
@@ -295,6 +299,7 @@ class TranscriptionRepairExecutor:
                     source=chunk.source.value,
                     internal_vad_allowed=chunk.internal_vad_allowed,
                 )
+                transcriber._check_active(f"after_asr:{idx}")
                 segments = transcriber._postprocess_segments(
                     chunk_result.segments,
                     split_sentences=True,
@@ -317,9 +322,13 @@ class TranscriptionRepairExecutor:
                 speech_windows_total += speech_count
                 speech_duration_total += speech_duration
 
+                transcriber._check_active(f"before_repair_checkpoint:{idx}")
+                repair_coordinator.checkpoint_chunk(f"chunk:{idx:06d}")
                 repair_state = repair_coordinator.state_dict()
-                save_checkpoint(
+                checkpoint_digest = save_checkpoint(
                     checkpoint_path(paths.checkpoints_dir, chunk.index),
+                    job_id=transcriber.job_id or "",
+                    chunk_index=chunk.index,
                     status="done",
                     segments=segments,
                     detected_language=detected_language,
@@ -340,6 +349,7 @@ class TranscriptionRepairExecutor:
                     repair_state_hash=repair_state["state_hash"],
                     repair_state=repair_state,
                 )
+                transcriber._check_active(f"before_checkpoint_commit:{idx}")
                 entry = manifest["chunks"][idx]
                 entry.update(
                     {
@@ -349,6 +359,9 @@ class TranscriptionRepairExecutor:
                         "speech_duration": round(speech_duration, 3),
                         "error": None,
                         "stats": stats,
+                        "checkpoint_sha256": checkpoint_digest,
+                        "producer_execution_id": transcriber.execution_id,
+                        "committed_at_utc": now_utc_iso(),
                     }
                 )
                 manifest["repair_policy_version"] = repair_coordinator.policy_version
@@ -356,7 +369,7 @@ class TranscriptionRepairExecutor:
                 manifest["repair_state_hash"] = repair_state["state_hash"]
                 manifest["repair_state"] = repair_state
                 store.save(manifest)
-                repair_coordinator.checkpoint_chunk(f"chunk:{idx:06d}")
+                transcriber._check_active(f"after_checkpoint_commit:{idx}")
 
                 partial = transcriber._build_partial_result(
                     input_file,
@@ -374,7 +387,18 @@ class TranscriptionRepairExecutor:
                     "chunk_done",
                     f"Chunk done: {idx + 1}/{total_chunks}; segments={len(segments)}",
                 )
+            except PipelineOwnershipLostError:
+                raise
+            except PipelineCancelledError as exc:
+                transcriber._check_ownership(f"before_chunk_cancel_commit:{idx}")
+                manifest["chunks"][idx]["status"] = "cancelled"
+                manifest["chunks"][idx]["error"] = str(exc)
+                manifest["status"] = "cancelled"
+                manifest["last_error"] = str(exc)
+                store.save(manifest)
+                raise
             except Exception as exc:
+                transcriber._check_ownership(f"before_chunk_failure_commit:{idx}")
                 manifest["chunks"][idx]["status"] = "failed"
                 manifest["chunks"][idx]["error"] = str(exc)
                 manifest["status"] = "failed"

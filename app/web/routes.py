@@ -296,6 +296,12 @@ def _job_run_response(run: Any) -> JobRunResponse:
         plan_hash=run.plan_hash,
         input_fingerprint=run.input_fingerprint,
         execution_plan_artifact_id=run.execution_plan_artifact_id,
+        resume_from_run_id=run.resume_from_run_id,
+        recovery_reason=run.recovery_reason,
+        reused_chunks=run.reused_chunks,
+        reused_audio_seconds=run.reused_audio_seconds,
+        resumed_from_chunk=run.resumed_from_chunk,
+        fresh_start_reason=run.fresh_start_reason,
     )
 
 

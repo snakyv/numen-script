@@ -49,7 +49,7 @@ def _fsync_directory(directory: Path) -> None:
 
 
 class ManifestStore:
-    VERSION = 8
+    VERSION = 9
 
     def __init__(self, manifest_path: Path) -> None:
         self.manifest_path = manifest_path
@@ -65,6 +65,9 @@ class ManifestStore:
         prepared_audio_fingerprint: str,
         model_identity: str,
         execution_id: str | None,
+        job_id: str | None = None,
+        resume_from_run_id: str | None = None,
+        recovery_lineage: list[str] | None = None,
         segmentation_owner: str,
         speech_window_plan_hash: str,
         chunk_plan_hash: str,
@@ -77,7 +80,10 @@ class ManifestStore:
             "status": "running",
             "created_at_utc": created,
             "updated_at_utc": created,
+            "job_id": job_id,
             "execution_id": execution_id,
+            "resume_from_run_id": resume_from_run_id,
+            "recovery_lineage": list(recovery_lineage or []),
             "input_file": str(input_file),
             "input_name": input_file.name,
             "input_fingerprint": execution_plan["input_fingerprint"],

@@ -15,7 +15,9 @@ from typing import Any
 from app.core.config import AppConfig
 from app.core.pipeline import LocalTranscriber
 from app.core.resource_manager import release_torch_memory
-from app.media.file_utils import validate_input_file
+from app.media.file_utils import output_directory_name, validate_input_file
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
+from app.pipeline.recovery import RecoveryReport, RecoverySource
 from app.planning import ResolvedExecutionPlan, execution_plan_to_dict
 from app.storage.artifact_store import ArtifactStore
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob
@@ -38,6 +40,8 @@ class WorkerConfig:
     lease_seconds: int = 120
     heartbeat_interval_seconds: float = 30.0
     stale_scan_interval_seconds: float = 60.0
+    auto_recovery_enabled: bool = True
+    max_recovery_attempts: int = 2
     once: bool = False
 
 
@@ -64,6 +68,8 @@ class _RunHeartbeat:
         self.interval_seconds = min(requested_interval, max(1.0, self.lease_seconds / 3))
         self.logger = logger
         self._stop = threading.Event()
+        self._ownership_lost = threading.Event()
+        self._lease_deadline_monotonic = time.monotonic() + self.lease_seconds
         self._thread = threading.Thread(
             target=self._run,
             name=f"numen-heartbeat-{run_id[:8]}",
@@ -78,6 +84,12 @@ class _RunHeartbeat:
         self._stop.set()
         self._thread.join(timeout=self.interval_seconds + 1.0)
 
+    @property
+    def ownership_lost(self) -> bool:
+        """Return whether lease renewal proved that this worker was fenced out."""
+
+        return self._ownership_lost.is_set()
+
     def _run(self) -> None:
         while not self._stop.wait(self.interval_seconds):
             try:
@@ -88,13 +100,23 @@ class _RunHeartbeat:
                     lease_seconds=self.lease_seconds,
                 )
                 if not renewed:
+                    self.logger.warning(
+                        "Run ownership lost during heartbeat: job_id=%s run_id=%s",
+                        self.job_id,
+                        self.run_id,
+                    )
+                    self._ownership_lost.set()
                     return
+                self._lease_deadline_monotonic = time.monotonic() + self.lease_seconds
             except Exception:
                 self.logger.exception(
                     "Run heartbeat failed: job_id=%s run_id=%s",
                     self.job_id,
                     self.run_id,
                 )
+                if time.monotonic() >= self._lease_deadline_monotonic:
+                    self._ownership_lost.set()
+                    return
 
 
 class LocalTranscriptionWorker:
@@ -257,8 +279,10 @@ class LocalTranscriptionWorker:
 
         try:
             with heartbeat:
-                self.repository.add_event(
+                self._ensure_run_owned(job.id, run_id, heartbeat, boundary="worker_start")
+                self._update_progress(
                     job.id,
+                    run_id,
                     "worker",
                     f"Attempt {job.attempt_number} started by {self.worker_config.worker_id}",
                 )
@@ -269,36 +293,53 @@ class LocalTranscriptionWorker:
                     "Preparing runtime configuration from saved job settings.",
                 )
 
-                job_config = self._build_job_config(job)
+                self._update_progress(job.id, run_id, "validating", "Validating uploaded media path.")
+                input_path = validate_input_file(job.uploaded_path)
+                self._ensure_run_owned(job.id, run_id, heartbeat, boundary="input_validated")
+
+                job_config = self._build_job_config(job, run_id)
                 job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
+                recovery_source = self._build_recovery_source(job, input_path)
                 transcriber_kwargs = {
                     "event_callback": lambda stage, message: self._record_pipeline_event(
                         job.id,
                         run_id,
                         stage,
                         message,
+                        heartbeat,
                     ),
                     "plan_callback": lambda plan: self._persist_execution_plan(
                         job.id,
                         run_id,
                         plan,
+                        heartbeat,
                     ),
                     "execution_id": run_id,
                 }
-                if "cancellation_check" in inspect.signature(LocalTranscriber).parameters:
+                if self._transcriber_accepts("job_id"):
+                    transcriber_kwargs["job_id"] = job.id
+                if self._transcriber_accepts("cancellation_check"):
                     transcriber_kwargs["cancellation_check"] = lambda: self._job_was_cancelled(job.id)
+                if self._transcriber_accepts("ownership_check"):
+                    transcriber_kwargs["ownership_check"] = lambda: self._run_is_owned(
+                        job.id,
+                        run_id,
+                        heartbeat,
+                    )
+                if recovery_source is not None and self._transcriber_accepts("recovery_source"):
+                    transcriber_kwargs["recovery_source"] = recovery_source
+                if recovery_source is not None and self._transcriber_accepts("recovery_callback"):
+                    transcriber_kwargs["recovery_callback"] = lambda report: self._record_recovery_outcome(
+                        job.id,
+                        run_id,
+                        report,
+                        heartbeat,
+                    )
                 transcriber = LocalTranscriber(
                     job_config,
                     job_logger,
                     **transcriber_kwargs,
                 )
-
-                if self._job_was_cancelled(job.id):
-                    self._finalize_cancellation(job.id, run_id)
-                    return
-
-                self._update_progress(job.id, run_id, "validating", "Validating uploaded media path.")
-                input_path = validate_input_file(job.uploaded_path)
 
                 if self._job_was_cancelled(job.id):
                     self._finalize_cancellation(job.id, run_id)
@@ -311,6 +352,7 @@ class LocalTranscriptionWorker:
                     "Running transcription pipeline...",
                 )
                 result, saved = transcriber.transcribe_file(input_path)
+                self._ensure_run_owned(job.id, run_id, heartbeat, boundary="pipeline_returned")
 
                 if self._job_was_cancelled(job.id):
                     self._finalize_cancellation(job.id, run_id)
@@ -334,16 +376,34 @@ class LocalTranscriptionWorker:
                     else round(time.perf_counter() - started, 4)
                 )
                 chunks_processed = telemetry.chunk_count if telemetry is not None else None
+                self._ensure_run_owned(
+                    job.id,
+                    run_id,
+                    heartbeat,
+                    boundary="before_result_publication",
+                )
                 published = self.artifact_store.publish_transcription_records(
                     job.id,
                     result_payload=result.to_dict(),
                     exported_files=saved,
                     run_id=run_id,
                 )
+                self._ensure_run_owned(
+                    job.id,
+                    run_id,
+                    heartbeat,
+                    boundary="after_result_publication",
+                )
                 export_records = dict(published.exports)
                 segmentation_payload = result.settings.get("segmentation_report")
                 repair_payload = result.settings.get("repair_report")
                 if "segmentation_report" not in export_records and isinstance(segmentation_payload, dict):
+                    self._ensure_run_owned(
+                        job.id,
+                        run_id,
+                        heartbeat,
+                        boundary="before_segmentation_report_publication",
+                    )
                     export_records["segmentation_report"] = self.artifact_store.save_json(
                         job.id,
                         kind="segmentation_report",
@@ -353,6 +413,12 @@ class LocalTranscriptionWorker:
                         overwrite=True,
                     )
                 if "repair_report" not in export_records and isinstance(repair_payload, dict):
+                    self._ensure_run_owned(
+                        job.id,
+                        run_id,
+                        heartbeat,
+                        boundary="before_repair_report_publication",
+                    )
                     export_records["repair_report"] = self.artifact_store.save_json(
                         job.id,
                         kind="repair_report",
@@ -361,7 +427,8 @@ class LocalTranscriptionWorker:
                         run_id=run_id,
                         overwrite=True,
                     )
-                self.repository.complete_run(
+                self._ensure_run_owned(job.id, run_id, heartbeat, boundary="before_complete_run")
+                completed = self.repository.complete_run(
                     job.id,
                     run_id,
                     worker_id=self.worker_config.worker_id,
@@ -376,6 +443,10 @@ class LocalTranscriptionWorker:
                     execution_time=execution_time,
                     chunks_processed=chunks_processed,
                 )
+                if completed.active_run_id != run_id or completed.status != "completed":
+                    raise PipelineOwnershipLostError(
+                        f"Run completion was not committed for owned run {run_id}."
+                    )
                 self.logger.info(
                     "Job completed: id=%s run_id=%s execution_time=%.2fs",
                     job.id,
@@ -383,7 +454,31 @@ class LocalTranscriptionWorker:
                     execution_time or 0.0,
                 )
 
+        except PipelineOwnershipLostError as exc:
+            self.logger.warning(
+                "Fenced worker abandoned revoked run: id=%s run_id=%s reason=%s",
+                job.id,
+                run_id,
+                exc,
+            )
+        except PipelineCancelledError:
+            if self._run_is_owned(job.id, run_id, heartbeat) and self._job_was_cancelled(job.id):
+                self._finalize_cancellation(job.id, run_id)
+            else:
+                self.logger.warning(
+                    "Pipeline cancellation observed after ownership loss: id=%s run_id=%s",
+                    job.id,
+                    run_id,
+                )
         except Exception as exc:
+            if not self._run_is_owned(job.id, run_id, heartbeat):
+                self.logger.warning(
+                    "Worker exception ignored after ownership loss: id=%s run_id=%s error=%s",
+                    job.id,
+                    run_id,
+                    exc,
+                )
+                return
             if self._job_was_cancelled(job.id):
                 self.logger.info(
                     "Job raised after cancellation; preserving cancellation: id=%s run_id=%s",
@@ -396,18 +491,19 @@ class LocalTranscriptionWorker:
             tb = traceback.format_exc()
             self.logger.error("Job failed: id=%s run_id=%s error=%s", job.id, run_id, exc)
             self.logger.debug("Job traceback: id=%s run_id=%s\n%s", job.id, run_id, tb)
-            self.repository.fail_run(
+            failed = self.repository.fail_run(
                 job.id,
                 run_id,
                 worker_id=self.worker_config.worker_id,
                 error_code=type(exc).__name__,
                 error_message=str(exc),
             )
-            self.repository.add_event(
-                job.id,
-                "worker_error",
-                "Detailed traceback was written to the worker log.",
-            )
+            if failed is None:
+                self.logger.warning(
+                    "Run failure was fenced out: id=%s run_id=%s",
+                    job.id,
+                    run_id,
+                )
         finally:
             release_torch_memory(self.logger, reason="worker_job_finished")
 
@@ -416,9 +512,11 @@ class LocalTranscriptionWorker:
         job_id: str,
         run_id: str,
         plan: ResolvedExecutionPlan,
+        heartbeat: _RunHeartbeat,
     ) -> None:
         """Atomically publish and bind the immutable plan before model loading."""
 
+        self._ensure_run_owned(job_id, run_id, heartbeat, boundary="before_execution_plan")
         record = self.artifact_store.save_json(
             job_id,
             kind="execution_plan",
@@ -427,6 +525,7 @@ class LocalTranscriptionWorker:
             run_id=run_id,
             overwrite=False,
         )
+        self._ensure_run_owned(job_id, run_id, heartbeat, boundary="after_execution_plan")
         self.repository.attach_execution_plan(
             job_id,
             run_id,
@@ -437,6 +536,70 @@ class LocalTranscriptionWorker:
             plan_hash=plan.plan_hash,
             input_fingerprint=plan.input_fingerprint,
         )
+
+    @staticmethod
+    def _transcriber_accepts(parameter_name: str) -> bool:
+        parameters = inspect.signature(LocalTranscriber).parameters
+        return parameter_name in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+
+    def _run_is_owned(
+        self,
+        job_id: str,
+        run_id: str,
+        heartbeat: _RunHeartbeat,
+    ) -> bool:
+        if heartbeat.ownership_lost:
+            return False
+        try:
+            return self.repository.run_is_owned(
+                job_id,
+                run_id,
+                worker_id=self.worker_config.worker_id,
+            )
+        except Exception:
+            self.logger.exception(
+                "Could not prove run ownership: job_id=%s run_id=%s",
+                job_id,
+                run_id,
+            )
+            return False
+
+    def _ensure_run_owned(
+        self,
+        job_id: str,
+        run_id: str,
+        heartbeat: _RunHeartbeat,
+        *,
+        boundary: str,
+    ) -> None:
+        if not self._run_is_owned(job_id, run_id, heartbeat):
+            raise PipelineOwnershipLostError(
+                f"Worker lost ownership of run {run_id} at {boundary}."
+            )
+
+    def _record_recovery_outcome(
+        self,
+        job_id: str,
+        run_id: str,
+        report: RecoveryReport,
+        heartbeat: _RunHeartbeat,
+    ) -> None:
+        self._ensure_run_owned(job_id, run_id, heartbeat, boundary="before_recovery_outcome")
+        recorded = self.repository.record_recovery_outcome(
+            job_id,
+            run_id,
+            worker_id=self.worker_config.worker_id,
+            reused_chunks=report.reused_chunks,
+            reused_audio_seconds=report.reused_audio_seconds,
+            resumed_from_chunk=report.resumed_from_chunk,
+            fresh_start_reason=report.fresh_start_reason,
+        )
+        if not recorded:
+            raise PipelineOwnershipLostError(
+                f"Recovery outcome was fenced out for run {run_id}."
+            )
 
     def _job_was_cancelled(self, job_id: str) -> bool:
         try:
@@ -475,15 +638,25 @@ class LocalTranscriptionWorker:
             lease_seconds=self.worker_config.lease_seconds,
         )
         if not updated and not self._job_was_cancelled(job_id):
-            raise RuntimeError(f"Worker lost ownership of run {run_id}")
+            raise PipelineOwnershipLostError(f"Worker lost ownership of run {run_id}")
 
-    def _record_pipeline_event(self, job_id: str, run_id: str, stage: str, message: str) -> None:
+    def _record_pipeline_event(
+        self,
+        job_id: str,
+        run_id: str,
+        stage: str,
+        message: str,
+        heartbeat: _RunHeartbeat,
+    ) -> None:
         """Persist one pipeline event while renewing the active run lease."""
 
         try:
             if self._job_was_cancelled(job_id):
                 return
+            self._ensure_run_owned(job_id, run_id, heartbeat, boundary=f"event:{stage}")
             self._update_progress(job_id, run_id, stage, message)
+        except PipelineOwnershipLostError:
+            raise
         except Exception:
             self.logger.exception(
                 "Failed to record pipeline event: job_id=%s run_id=%s stage=%s",
@@ -492,7 +665,7 @@ class LocalTranscriptionWorker:
                 stage,
             )
 
-    def _build_job_config(self, job: WebJob) -> AppConfig:
+    def _build_job_config(self, job: WebJob, run_id: str) -> AppConfig:
         """Reconstruct job-specific AppConfig from stored DB params.
 
         Secrets such as HF_TOKEN are intentionally not persisted in SQLite. They
@@ -514,8 +687,45 @@ class LocalTranscriptionWorker:
 
         converted = self._convert_config_overrides(overrides)
         config = replace(self.base_config, **converted) if converted else self.base_config
+        run_directory = self.artifact_store.run_directory(job.id, run_id)
+        config = replace(
+            config,
+            output_dir=run_directory / "workspace",
+            temp_dir=run_directory / "temp",
+            log_dir=run_directory / "logs",
+        )
         config.validate()
         return config
+
+    def _build_recovery_source(
+        self,
+        job: WebJob,
+        input_path: Path,
+    ) -> RecoverySource | None:
+        active_run = job.active_run
+        if active_run is None or not active_run.resume_from_run_id:
+            return None
+
+        source_run_id = active_run.resume_from_run_id
+        source_run = next(
+            (candidate for candidate in self.repository.list_runs(job.id) if candidate.id == source_run_id),
+            None,
+        )
+        source_directory = self.artifact_store.run_directory(
+            job.id,
+            source_run_id,
+            create=False,
+        )
+        pipeline_directory = source_directory / "workspace" / output_directory_name(input_path)
+        return RecoverySource(
+            job_id=job.id,
+            run_id=source_run_id,
+            manifest_path=pipeline_directory / "manifest.json",
+            checkpoints_dir=pipeline_directory / "checkpoints",
+            interrupted_at_utc="" if source_run is None else (source_run.finished_at or ""),
+            interrupted_status="" if source_run is None else source_run.status,
+            interruption_error_code=None if source_run is None else source_run.error_code,
+        )
 
     def _convert_config_overrides(self, overrides: dict[str, Any]) -> dict[str, Any]:
         path_fields = {
@@ -561,6 +771,28 @@ class LocalTranscriptionWorker:
         self._mark_stale_jobs_if_supported()
 
     def _mark_stale_jobs_if_supported(self) -> None:
+        if self.worker_config.auto_recovery_enabled:
+            recover = getattr(self.repository, "recover_stale_running", None)
+            if callable(recover):
+                try:
+                    outcome = recover(
+                        older_than_seconds=self.worker_config.stale_job_timeout_seconds,
+                        max_recovery_attempts=self.worker_config.max_recovery_attempts,
+                    )
+                except Exception:
+                    self.logger.exception("Failed to recover stale jobs")
+                    return
+
+                if outcome.interrupted_runs:
+                    self.logger.warning(
+                        "Recovered stale runs: interrupted=%d queued=%d cancelled=%d exhausted=%d",
+                        outcome.interrupted_runs,
+                        outcome.recovery_attempts_created,
+                        outcome.cancelled_runs,
+                        outcome.exhausted_jobs,
+                    )
+                return
+
         marker = getattr(self.repository, "mark_stale_running_as_failed", None)
         if not callable(marker):
             return
@@ -591,6 +823,8 @@ def run_local_worker(
             worker_id=worker_id or _default_worker_id(),
             poll_interval_seconds=poll_interval_seconds,
             stale_job_timeout_seconds=stale_job_timeout_seconds,
+            auto_recovery_enabled=config.worker_auto_recovery,
+            max_recovery_attempts=config.worker_max_recovery_attempts,
             once=once,
         ),
     )
