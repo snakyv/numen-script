@@ -7,8 +7,8 @@ from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.segmentation.contracts import SegmentationOwner
 
-PLAN_VERSION = "3"
-PLANNER_VERSION = "execution-planner-v3"
+PLAN_VERSION = "4"
+PLANNER_VERSION = "execution-planner-v4"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +35,26 @@ class ModelPlan:
                 self.engine,
             )
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceAdmissionPlan:
+    policy_version: str
+    status: str
+    requested_model_name: str
+    requested_device: str
+    requested_compute_type: str
+    requested_engine: str
+    requested_batch_size: int
+    effective_model_name: str
+    effective_device: str
+    effective_compute_type: str
+    effective_engine: str
+    effective_batch_size: int
+    total_vram_mb: int | None
+    free_vram_mb: int | None
+    estimated_required_vram_mb: int | None
+    reasons: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +191,7 @@ class ResolvedExecutionPlan:
     persistence: PersistencePlan
     decision_reasons: tuple[str, ...]
     warnings: tuple[str, ...]
+    resource_admission: ResourceAdmissionPlan | None = None
     plan_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:

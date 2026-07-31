@@ -1,7 +1,7 @@
 from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.planning.planner import ExecutionPlanner, PlanningResult
-from app.planning.plans import ExecutionDeviation, ResolvedExecutionPlan
+from app.planning.plans import ExecutionDeviation, ResolvedExecutionPlan, ResourceAdmissionPlan
 from app.planning.serialization import (
     ExecutionPlanIntegrityError,
     execution_plan_from_dict,
@@ -19,6 +19,7 @@ __all__ = [
     "HardwareFacts",
     "PlanningResult",
     "ResolvedExecutionPlan",
+    "ResourceAdmissionPlan",
     "SegmentationOwner",
     "TranscriptionIntent",
     "execution_plan_from_dict",

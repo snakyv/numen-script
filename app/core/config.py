@@ -381,6 +381,11 @@ class AppConfig:
     cpu_threads: int
     num_workers: int
     model_cache_max_items: int
+    resource_aware_runtime: bool
+    resource_fallback_max_attempts: int
+    resource_vram_headroom_ratio: float
+    resource_vram_headroom_mb: int
+    resource_unknown_vram_conservative: bool
     sample_rate: int
     export_txt: bool
     export_txt_timestamps: bool
@@ -500,6 +505,14 @@ class AppConfig:
             cpu_threads=_env_int("CPU_THREADS", 0),
             num_workers=_env_int("NUM_WORKERS", 1),
             model_cache_max_items=_env_int("MODEL_CACHE_MAX_ITEMS", 2),
+            resource_aware_runtime=_env_bool("RESOURCE_AWARE_RUNTIME", True),
+            resource_fallback_max_attempts=_env_int("RESOURCE_FALLBACK_MAX_ATTEMPTS", 2),
+            resource_vram_headroom_ratio=_env_float("RESOURCE_VRAM_HEADROOM_RATIO", 0.15),
+            resource_vram_headroom_mb=_env_int("RESOURCE_VRAM_HEADROOM_MB", 512),
+            resource_unknown_vram_conservative=_env_bool(
+                "RESOURCE_UNKNOWN_VRAM_CONSERVATIVE",
+                True,
+            ),
             sample_rate=_env_int("SAMPLE_RATE", 16000),
             export_txt=_env_bool("EXPORT_TXT", True),
             export_txt_timestamps=_env_bool("EXPORT_TXT_TIMESTAMPS", True),
@@ -676,6 +689,11 @@ class AppConfig:
             "language_window_size",
             "language_window_min_probability",
             "model_cache_max_items",
+            "resource_aware_runtime",
+            "resource_fallback_max_attempts",
+            "resource_vram_headroom_ratio",
+            "resource_vram_headroom_mb",
+            "resource_unknown_vram_conservative",
             "job_gc_enabled",
             "job_gc_interval_seconds",
             "job_gc_pending_min_age_seconds",
@@ -814,6 +832,12 @@ class AppConfig:
             raise ValueError("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT must be >= 0.")
         if self.model_cache_max_items < 1:
             raise ValueError("MODEL_CACHE_MAX_ITEMS must be >= 1.")
+        if not 0 <= self.resource_fallback_max_attempts <= 5:
+            raise ValueError("RESOURCE_FALLBACK_MAX_ATTEMPTS must be in range [0, 5].")
+        if not 0.0 <= self.resource_vram_headroom_ratio <= 0.5:
+            raise ValueError("RESOURCE_VRAM_HEADROOM_RATIO must be in range [0, 0.5].")
+        if self.resource_vram_headroom_mb < 0:
+            raise ValueError("RESOURCE_VRAM_HEADROOM_MB must be >= 0.")
         if self.language_window_size < 1:
             raise ValueError("LANGUAGE_WINDOW_SIZE must be >= 1.")
         if not (0.0 <= self.language_window_min_probability <= 1.0):

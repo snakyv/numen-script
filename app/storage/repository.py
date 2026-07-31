@@ -119,6 +119,11 @@ class JobRun:
     reused_audio_seconds: float = 0.0
     resumed_from_chunk: int | None = None
     fresh_start_reason: str | None = None
+    fallback_from_run_id: str | None = None
+    fallback_reason: str | None = None
+    fallback_step: int | None = None
+    runtime_overrides: dict[str, Any] = field(default_factory=dict)
+    resource_evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +165,17 @@ class WebJob:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceFallbackResult:
+    """Atomic result of failing an owned run and optionally queuing a fallback."""
+
+    job: WebJob
+    queued: bool
+    previous_run_id: str
+    fallback_run_id: str | None
+    fallback_step: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +329,21 @@ class JobRepository(ABC):
         error_code: str,
         error_message: str,
     ) -> WebJob | None: ...
+
+    @abstractmethod
+    def fail_run_and_queue_resource_fallback(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        error_code: str,
+        error_message: str,
+        fallback_reason: str,
+        runtime_overrides: dict[str, Any],
+        resource_evidence: dict[str, Any],
+        max_fallback_attempts: int,
+    ) -> ResourceFallbackResult | None: ...
 
     @abstractmethod
     def finalize_cancellation(
@@ -1104,6 +1135,129 @@ class SQLiteJobRepository(JobRepository):
             session.flush()
             return self._job_from_row(session, row)
 
+    def fail_run_and_queue_resource_fallback(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        error_code: str,
+        error_message: str,
+        fallback_reason: str,
+        runtime_overrides: dict[str, Any],
+        resource_evidence: dict[str, Any],
+        max_fallback_attempts: int,
+    ) -> ResourceFallbackResult | None:
+        """Fence the failed attempt and atomically queue one bounded fallback."""
+
+        with self.session_factory.begin() as session:
+            try:
+                row, run = self._owned_active_run(session, job_id, run_id, worker_id)
+            except RuntimeError:
+                return None
+
+            now = utc_datetime()
+            bounded_error = _bounded_text(error_message, limit=_MAX_ERROR_MESSAGE_CHARS)
+            require_transition(run.status, JobStatus.FAILED)
+            require_transition(row.status, JobStatus.FAILED)
+            run.status = JobStatus.FAILED.value
+            run.progress_stage = JobStatus.FAILED.value
+            run.progress_message = "Failed: CUDA resource exhausted"
+            run.error_code = str(error_code)[:128]
+            run.error_message = bounded_error
+            run.finished_at = now
+            run.heartbeat_at = now
+            run.lease_expires_at = None
+            row.status = JobStatus.FAILED.value
+            row.progress_message = run.progress_message
+            row.error = bounded_error
+            row.updated_at = now
+            self._add_event_row(
+                session,
+                row,
+                "resource_exhausted",
+                bounded_error,
+                run_id=run_id,
+            )
+
+            current_step = max(0, int(run.fallback_step or 0))
+            next_step = current_step + 1
+            allowed = next_step <= max(0, int(max_fallback_attempts))
+            if not allowed:
+                session.flush()
+                return ResourceFallbackResult(
+                    job=self._job_from_row(session, row),
+                    queued=False,
+                    previous_run_id=run_id,
+                    fallback_run_id=None,
+                    fallback_step=next_step,
+                )
+
+            attempt = (
+                int(
+                    session.scalar(
+                        select(func.coalesce(func.max(JobRunRow.attempt_number), 0)).where(
+                            JobRunRow.job_id == job_id
+                        )
+                    )
+                    or 0
+                )
+                + 1
+            )
+            fallback_run_id = _new_identifier()
+            message = f"Queued resource fallback attempt {attempt} (step {next_step})"
+            fallback_run = JobRunRow(
+                id=fallback_run_id,
+                job_id=job_id,
+                attempt_number=attempt,
+                status=JobStatus.QUEUED.value,
+                worker_id=None,
+                created_at=now,
+                claimed_at=None,
+                started_at=None,
+                finished_at=None,
+                heartbeat_at=None,
+                lease_expires_at=None,
+                progress_stage="resource_fallback",
+                progress_percent=None,
+                progress_message=message,
+                error_code=None,
+                error_message=None,
+                fallback_from_run_id=run_id,
+                fallback_reason=str(fallback_reason)[:128],
+                fallback_step=next_step,
+                runtime_overrides=dict(runtime_overrides),
+                resource_evidence=dict(resource_evidence),
+            )
+            session.add(fallback_run)
+            session.flush()
+
+            require_transition(row.status, JobStatus.QUEUED)
+            row.status = JobStatus.QUEUED.value
+            row.active_run_id = fallback_run_id
+            row.final_result_artifact_id = None
+            row.segment_count = 0
+            row.progress_message = message
+            row.error = None
+            row.legacy_result = None
+            row.legacy_files = {}
+            row.updated_at = now
+            self._add_event_row(
+                session,
+                row,
+                "resource_fallback",
+                message,
+                run_id=fallback_run_id,
+            )
+            session.flush()
+            return ResourceFallbackResult(
+                job=self._job_from_row(session, row),
+                queued=True,
+                previous_run_id=run_id,
+                fallback_run_id=fallback_run_id,
+                fallback_step=next_step,
+            )
+
     def finalize_cancellation(
         self,
         job_id: str,
@@ -1332,8 +1486,10 @@ class SQLiteJobRepository(JobRepository):
                 created_at,
             ) in candidates:
                 row = session.get(JobRow, job_id)
+                source_run = session.get(JobRunRow, run_id)
                 if (
                     row is None
+                    or source_run is None
                     or row.active_run_id != run_id
                     or normalize_job_status(row.status)
                     not in {JobStatus.RUNNING, JobStatus.CANCELLING}
@@ -1449,6 +1605,11 @@ class SQLiteJobRepository(JobRepository):
                     reused_audio_seconds=0.0,
                     resumed_from_chunk=None,
                     fresh_start_reason=None,
+                    fallback_from_run_id=source_run.fallback_from_run_id,
+                    fallback_reason=source_run.fallback_reason,
+                    fallback_step=source_run.fallback_step,
+                    runtime_overrides=dict(source_run.runtime_overrides or {}),
+                    resource_evidence=dict(source_run.resource_evidence or {}),
                 )
                 session.add(recovery_run)
                 session.flush()
@@ -1744,6 +1905,11 @@ class SQLiteJobRepository(JobRepository):
             reused_audio_seconds=max(0.0, float(row.reused_audio_seconds or 0.0)),
             resumed_from_chunk=row.resumed_from_chunk,
             fresh_start_reason=row.fresh_start_reason,
+            fallback_from_run_id=row.fallback_from_run_id,
+            fallback_reason=row.fallback_reason,
+            fallback_step=row.fallback_step,
+            runtime_overrides=dict(row.runtime_overrides or {}),
+            resource_evidence=dict(row.resource_evidence or {}),
         )
 
     @staticmethod
@@ -2295,6 +2461,110 @@ class InMemoryJobRepository(JobRepository):
         self.add_event(job_id, "failed", bounded_error)
         return job
 
+    def fail_run_and_queue_resource_fallback(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        error_code: str,
+        error_message: str,
+        fallback_reason: str,
+        runtime_overrides: dict[str, Any],
+        resource_evidence: dict[str, Any],
+        max_fallback_attempts: int,
+    ) -> ResourceFallbackResult | None:
+        """Mirror the SQLite atomic resource-fallback transition for tests."""
+
+        try:
+            job, run = self._owned_run(job_id, run_id, worker_id)
+        except RuntimeError:
+            return None
+
+        require_transition(job.status, JobStatus.FAILED)
+        require_transition(run.status, JobStatus.FAILED)
+        now = utc_now()
+        bounded_error = _bounded_text(error_message, limit=_MAX_ERROR_MESSAGE_CHARS)
+        self._replace_run(
+            job_id,
+            run_id,
+            status=JobStatus.FAILED.value,
+            progress_stage=JobStatus.FAILED.value,
+            progress_message="Failed: CUDA resource exhausted",
+            error_code=str(error_code)[:128],
+            error_message=bounded_error,
+            finished_at=now,
+            heartbeat_at=now,
+            lease_expires_at=None,
+        )
+        job.status = JobStatus.FAILED.value
+        job.error = bounded_error
+        job.progress_message = "Failed: CUDA resource exhausted"
+        job.updated_at = now
+        self.add_event(job_id, "resource_exhausted", bounded_error)
+
+        next_step = max(0, int(run.fallback_step or 0)) + 1
+        if next_step > max(0, int(max_fallback_attempts)):
+            return ResourceFallbackResult(
+                job=job,
+                queued=False,
+                previous_run_id=run_id,
+                fallback_run_id=None,
+                fallback_step=next_step,
+            )
+
+        attempt = max(item.attempt_number for item in self._runs[job_id]) + 1
+        fallback_run_id = _new_identifier()
+        message = f"Queued resource fallback attempt {attempt} (step {next_step})"
+        fallback_run = JobRun(
+            id=fallback_run_id,
+            job_id=job_id,
+            attempt_number=attempt,
+            status=JobStatus.QUEUED.value,
+            worker_id=None,
+            created_at=now,
+            claimed_at=None,
+            started_at=None,
+            finished_at=None,
+            heartbeat_at=None,
+            lease_expires_at=None,
+            progress_stage="resource_fallback",
+            progress_percent=None,
+            progress_message=message,
+            error_code=None,
+            error_message=None,
+            fallback_from_run_id=run_id,
+            fallback_reason=str(fallback_reason)[:128],
+            fallback_step=next_step,
+            runtime_overrides=dict(runtime_overrides),
+            resource_evidence=dict(resource_evidence),
+        )
+        self._runs[job_id].append(fallback_run)
+        self._artifacts[(job_id, fallback_run_id)] = []
+
+        require_transition(job.status, JobStatus.QUEUED)
+        job.status = JobStatus.QUEUED.value
+        job.active_run_id = fallback_run_id
+        job.attempt_number = attempt
+        job.worker_id = None
+        job.heartbeat_at = None
+        job.lease_expires_at = None
+        job.active_run = fallback_run
+        job.artifacts = []
+        job.result = None
+        job.files = {}
+        job.error = None
+        job.progress_message = message
+        job.updated_at = now
+        self.add_event(job_id, "resource_fallback", message)
+        return ResourceFallbackResult(
+            job=job,
+            queued=True,
+            previous_run_id=run_id,
+            fallback_run_id=fallback_run_id,
+            fallback_step=next_step,
+        )
+
     def finalize_cancellation(
         self,
         job_id: str,
@@ -2554,6 +2824,11 @@ class InMemoryJobRepository(JobRepository):
                 error_message=None,
                 resume_from_run_id=run.id,
                 recovery_reason="worker_lease_expired",
+                fallback_from_run_id=run.fallback_from_run_id,
+                fallback_reason=run.fallback_reason,
+                fallback_step=run.fallback_step,
+                runtime_overrides=dict(run.runtime_overrides),
+                resource_evidence=dict(run.resource_evidence),
             )
             self._runs[job.id].append(recovery_run)
             self._artifacts[(job.id, recovery_run_id)] = []
@@ -2639,6 +2914,7 @@ __all__ = [
     "JobRun",
     "JobRunRow",
     "RecoverySweepResult",
+    "ResourceFallbackResult",
     "SQLiteJobRepository",
     "StoredArtifact",
     "WebJob",

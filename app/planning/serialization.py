@@ -14,6 +14,7 @@ from app.planning.plans import (
     PreparationPlan,
     RepairPlan,
     ResolvedExecutionPlan,
+    ResourceAdmissionPlan,
     SegmentationPlan,
 )
 from app.segmentation.contracts import SegmentationOwner
@@ -49,6 +50,16 @@ def execution_plan_from_dict(
         segmentation_payload.get("fallback_owner", segmentation_payload["owner"])
     )
 
+    resource_payload = payload.get("resource_admission")
+    if isinstance(resource_payload, Mapping):
+        normalized_resource = dict(resource_payload)
+        normalized_resource["reasons"] = tuple(
+            str(item) for item in normalized_resource.get("reasons", ())
+        )
+        resource_admission = ResourceAdmissionPlan(**normalized_resource)
+    else:
+        resource_admission = None
+
     plan = ResolvedExecutionPlan(
         plan_version=str(payload["plan_version"]),
         planner_version=str(payload["planner_version"]),
@@ -65,6 +76,7 @@ def execution_plan_from_dict(
         persistence=PersistencePlan(**persistence_payload),
         decision_reasons=tuple(str(item) for item in payload.get("decision_reasons", ())),
         warnings=tuple(str(item) for item in payload.get("warnings", ())),
+        resource_admission=resource_admission,
         plan_hash=str(payload.get("plan_hash", "")),
     )
     if verify_hash:

@@ -8,6 +8,12 @@ from typing import Any
 import numpy as np
 
 from app.asr.base import ASREngine
+from app.asr.failures import (
+    InferenceResourceExhaustedError,
+    ModelLoadError,
+    ModelSourceUnavailableError,
+    classify_asr_failure,
+)
 from app.asr.model_source import resolve_faster_whisper_model_source
 from app.core.exceptions import ASRError
 from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment, TranscriptWord
@@ -62,8 +68,13 @@ class FasterWhisperEngine(ASREngine):
             )
             self.logger.info("Модель загружена.")
             return model
+        except ValueError as exc:
+            raise ModelSourceUnavailableError(str(exc)) from exc
         except Exception as exc:
-            raise ASRError(
+            classified = classify_asr_failure(exc)
+            if classified is not None:
+                raise classified from exc
+            raise ModelLoadError(
                 "Не удалось загрузить faster-whisper модель. Проверьте интернет при первом запуске, "
                 "CUDA/cuDNN для GPU или используйте --device cpu."
             ) from exc
@@ -166,6 +177,14 @@ class FasterWhisperEngine(ASREngine):
 
             raw_segments = list(segments_iter)
         except Exception as exc:
+            classified = classify_asr_failure(exc)
+            if classified is not None and classified.resource_fallback_eligible:
+                raise InferenceResourceExhaustedError(
+                    "CUDA memory was exhausted while decoding an audio chunk.",
+                    resource_code=classified.error_code,
+                ) from exc
+            if classified is not None:
+                raise classified from exc
             strategy = "primary" if decode_options is None else decode_options.strategy_name
             name = "in-memory-audio" if input_kind == "array" else Path(chunk_input).name
             raise ASRError(f"Ошибка распознавания чанка {name} ({strategy}): {exc}") from exc

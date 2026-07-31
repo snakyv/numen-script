@@ -6,6 +6,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
+from app.asr.failures import (
+    ModelLoadError,
+    ModelSourceUnavailableError,
+    classify_asr_failure,
+)
 from app.asr.faster_whisper_engine import FasterWhisperEngine
 from app.asr.model_source import resolve_faster_whisper_model_source
 from app.core.config import AppConfig
@@ -51,7 +56,7 @@ class FasterWhisperModelManager:
         try:
             source = resolve_faster_whisper_model_source(settings.model_size)
         except ValueError as exc:
-            raise ASRError(str(exc)) from exc
+            raise ModelSourceUnavailableError(str(exc)) from exc
         key = FasterWhisperModelKey(
             model_size=settings.model_size,
             model_source=source.identifier,
@@ -62,6 +67,9 @@ class FasterWhisperModelManager:
             num_workers=max(0, int(num_workers)),
         )
 
+        # Serialize cache misses and native model construction. The current
+        # local worker is single-job, but this prevents duplicate heavyweight
+        # loads if API/CLI callers use the manager concurrently in the future.
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None:
@@ -74,30 +82,74 @@ class FasterWhisperModelManager:
                 )
                 return cached
 
-        model = self._load_model(key, logger)
+            # GPU allocators cannot honor an LRU limit if eviction happens only
+            # after the new allocation. Keep at most one distinct CUDA model
+            # resident and make room before construction, including max_items=1.
+            if key.device == "cuda":
+                self._evict_keys_locked(
+                    [cached_key for cached_key in self._cache if cached_key.device == "cuda"],
+                    logger,
+                    reason="cuda_model_switch",
+                )
+            while len(self._cache) >= self.max_items:
+                self._evict_oldest_locked(logger, reason="model_cache_capacity")
 
-        with self._lock:
+            model = self._load_model(key, logger)
             self._cache[key] = model
             self._cache.move_to_end(key)
-            while len(self._cache) > self.max_items:
-                evicted_key, evicted_model = self._cache.popitem(last=False)
-                logger.info(
-                    "Evicting cached Faster-Whisper model: model=%s device=%s compute=%s",
-                    evicted_key.model_size,
-                    evicted_key.device,
-                    evicted_key.compute_type,
-                )
-                try:
-                    del evicted_model
-                finally:
-                    release_torch_memory(logger, reason="faster_whisper_lru_eviction")
+            return model
 
-        return model
+    def configure(self, *, max_items: int, logger: logging.Logger | None = None) -> None:
+        """Apply a new capacity immediately instead of waiting for another miss."""
+
+        with self._lock:
+            self.max_items = max(1, int(max_items))
+            while len(self._cache) > self.max_items:
+                self._evict_oldest_locked(logger, reason="model_cache_reconfigured")
 
     def clear(self, logger: logging.Logger | None = None) -> None:
         with self._lock:
             self._cache.clear()
         release_torch_memory(logger, reason="faster_whisper_cache_clear")
+
+    def cache_keys(self) -> tuple[FasterWhisperModelKey, ...]:
+        with self._lock:
+            return tuple(self._cache)
+
+    def _evict_keys_locked(
+        self,
+        keys: list[FasterWhisperModelKey],
+        logger: logging.Logger | None,
+        *,
+        reason: str,
+    ) -> None:
+        for key in keys:
+            model = self._cache.pop(key, None)
+            if model is None:
+                continue
+            if logger is not None:
+                logger.info(
+                    "Evicting cached Faster-Whisper model before allocation: "
+                    "model=%s device=%s compute=%s reason=%s",
+                    key.model_size,
+                    key.device,
+                    key.compute_type,
+                    reason,
+                )
+            del model
+        if keys:
+            release_torch_memory(logger, reason=f"faster_whisper_{reason}")
+
+    def _evict_oldest_locked(
+        self,
+        logger: logging.Logger | None,
+        *,
+        reason: str,
+    ) -> None:
+        if not self._cache:
+            return
+        key = next(iter(self._cache))
+        self._evict_keys_locked([key], logger, reason=reason)
 
     @staticmethod
     def _load_model(key: FasterWhisperModelKey, logger: logging.Logger) -> Any:
@@ -130,7 +182,10 @@ class FasterWhisperModelManager:
             logger.info("Модель загружена.")
             return model
         except Exception as exc:
-            raise ASRError(
+            classified = classify_asr_failure(exc)
+            if classified is not None:
+                raise classified from exc
+            raise ModelLoadError(
                 "Не удалось загрузить faster-whisper модель. Проверьте интернет при первом запуске, "
                 "CUDA/cuDNN для GPU или используйте --device cpu."
             ) from exc
@@ -144,7 +199,7 @@ def build_asr_engine(settings: RuntimeSettings, config: AppConfig, logger: loggi
 
     max_items = max(1, int(getattr(config, "model_cache_max_items", 2) or 2))
     if _GLOBAL_MANAGER.max_items != max_items:
-        _GLOBAL_MANAGER.max_items = max_items
+        _GLOBAL_MANAGER.configure(max_items=max_items, logger=logger)
 
     model = _GLOBAL_MANAGER.get_model(
         settings=settings,

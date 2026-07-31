@@ -319,7 +319,7 @@ def test_database_head_contains_execution_plan_columns(tmp_path: Path) -> None:
         with repository.engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             columns = {row[1] for row in connection.execute(text("PRAGMA table_info(job_runs)")).all()}
-        assert revision == "0003_worker_recovery"
+        assert revision == "0004_resource_fallback"
         assert {
             "plan_version",
             "planner_version",
@@ -425,8 +425,8 @@ def test_worker_persists_plan_before_completing_run(
     completed = repository.get("worker-plan-job")
     assert completed is not None and completed.status == "completed"
     run = repository.list_runs(completed.id)[0]
-    assert run.plan_version == "3"
-    assert run.planner_version == "execution-planner-v3"
+    assert run.plan_version == "4"
+    assert run.planner_version == "execution-planner-v4"
     assert run.plan_hash is not None
     assert run.input_fingerprint is not None
     assert run.execution_plan_artifact_id is not None
@@ -571,7 +571,7 @@ def test_migration_from_stage2_head_preserves_existing_run(tmp_path: Path) -> No
     finally:
         connection.close()
 
-    assert revision == "0003_worker_recovery"
+    assert revision == "0004_resource_fallback"
     assert run == ("existing-run", "existing-job", "failed", None, None)
     assert job_count == 1
     assert violations == []

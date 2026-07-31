@@ -12,9 +12,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from app.asr.failures import classify_asr_failure, failure_code, public_failure_message
+from app.asr.model_manager import clear_model_cache
+from app.asr.resource_policy import ResourceAdmissionPolicy
 from app.core.config import AppConfig
+from app.core.models import RuntimeSettings
 from app.core.pipeline import LocalTranscriber
 from app.core.resource_manager import release_torch_memory
+from app.core.runtime import detect_runtime_resources
 from app.media.file_utils import output_directory_name, validate_input_file
 from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 from app.pipeline.recovery import RecoveryReport, RecoverySource
@@ -276,6 +281,8 @@ class LocalTranscriptionWorker:
             interval_seconds=self.worker_config.heartbeat_interval_seconds,
             logger=self.logger,
         )
+        job_config: AppConfig | None = None
+        transcriber: LocalTranscriber | None = None
 
         try:
             with heartbeat:
@@ -491,12 +498,20 @@ class LocalTranscriptionWorker:
             tb = traceback.format_exc()
             self.logger.error("Job failed: id=%s run_id=%s error=%s", job.id, run_id, exc)
             self.logger.debug("Job traceback: id=%s run_id=%s\n%s", job.id, run_id, tb)
+            if self._handle_resource_failure(
+                job,
+                run_id,
+                exc,
+                job_config=job_config,
+                runtime=None if transcriber is None else transcriber.runtime,
+            ):
+                return
             failed = self.repository.fail_run(
                 job.id,
                 run_id,
                 worker_id=self.worker_config.worker_id,
-                error_code=type(exc).__name__,
-                error_message=str(exc),
+                error_code=failure_code(exc),
+                error_message=public_failure_message(exc),
             )
             if failed is None:
                 self.logger.warning(
@@ -506,6 +521,101 @@ class LocalTranscriptionWorker:
                 )
         finally:
             release_torch_memory(self.logger, reason="worker_job_finished")
+
+    def _handle_resource_failure(
+        self,
+        job: WebJob,
+        run_id: str,
+        exc: BaseException,
+        *,
+        job_config: AppConfig | None,
+        runtime: RuntimeSettings | None,
+    ) -> bool:
+        """Queue one strictly safer run only for a confirmed CUDA OOM."""
+
+        classified = classify_asr_failure(exc)
+        if (
+            classified is None
+            or not classified.resource_fallback_eligible
+            or job_config is None
+            or runtime is None
+            or not job_config.resource_aware_runtime
+        ):
+            return False
+
+        # Drop all native references before measuring free VRAM and before a
+        # later attempt constructs a different model. This is deliberately
+        # process-wide because the local worker executes one heavy job at once.
+        clear_model_cache(self.logger)
+        release_torch_memory(self.logger, reason="confirmed_cuda_oom")
+        hardware = detect_runtime_resources(self.logger)
+        decision = ResourceAdmissionPolicy.from_config(job_config).next_fallback(
+            runtime,
+            hardware=hardware,
+            config=job_config,
+        )
+        error_code = failure_code(classified)
+        resource_code = str(getattr(classified, "resource_code", error_code))
+        error_message = public_failure_message(classified)
+        if decision is None:
+            failed = self.repository.fail_run(
+                job.id,
+                run_id,
+                worker_id=self.worker_config.worker_id,
+                error_code=error_code,
+                error_message=(
+                    f"{error_message} No safer automatic runtime is permitted by the "
+                    "current explicit configuration."
+                ),
+            )
+            if failed is None:
+                self.logger.warning(
+                    "Resource failure was fenced out: id=%s run_id=%s",
+                    job.id,
+                    run_id,
+                )
+            return True
+
+        evidence = decision.evidence() | {
+            "failure_code": error_code,
+            "resource_code": resource_code,
+            "source_run_id": run_id,
+        }
+        outcome = self.repository.fail_run_and_queue_resource_fallback(
+            job.id,
+            run_id,
+            worker_id=self.worker_config.worker_id,
+            error_code=error_code,
+            error_message=error_message,
+            fallback_reason=resource_code,
+            runtime_overrides=decision.runtime_overrides(),
+            resource_evidence=evidence,
+            max_fallback_attempts=job_config.resource_fallback_max_attempts,
+        )
+        if outcome is None:
+            self.logger.warning(
+                "Resource fallback was fenced out: id=%s run_id=%s",
+                job.id,
+                run_id,
+            )
+        elif outcome.queued:
+            self.logger.warning(
+                "Queued bounded resource fallback: id=%s previous_run=%s "
+                "fallback_run=%s step=%d runtime=%s",
+                job.id,
+                run_id,
+                outcome.fallback_run_id,
+                outcome.fallback_step,
+                decision.runtime_overrides(),
+            )
+        else:
+            self.logger.error(
+                "Resource fallback limit exhausted: id=%s run_id=%s attempted_step=%d",
+                job.id,
+                run_id,
+                outcome.fallback_step,
+            )
+        return True
 
     def _persist_execution_plan(
         self,
@@ -684,6 +794,11 @@ class LocalTranscriptionWorker:
         overrides.setdefault("device", job.device)
         if job.engine != "profile":
             overrides.setdefault("engine", job.engine)
+        if job.active_run is not None:
+            # Runtime fallback values are server-authored run state, not new
+            # user overrides. Merge them last while preserving the original
+            # explicit_overrides tuple used by admission policy.
+            overrides.update(job.active_run.runtime_overrides)
 
         converted = self._convert_config_overrides(overrides)
         config = replace(self.base_config, **converted) if converted else self.base_config

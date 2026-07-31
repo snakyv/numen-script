@@ -40,6 +40,11 @@ class JobRunResponse(StrictResponseModel):
     reused_audio_seconds: float = Field(default=0.0, ge=0.0)
     resumed_from_chunk: int | None = Field(default=None, ge=1)
     fresh_start_reason: str | None = None
+    fallback_from_run_id: str | None = None
+    fallback_reason: str | None = None
+    fallback_step: int | None = Field(default=None, ge=1)
+    runtime_overrides: dict[str, object] = Field(default_factory=dict)
+    resource_evidence: dict[str, object] = Field(default_factory=dict)
 
 
 class ArtifactSummaryResponse(StrictResponseModel):

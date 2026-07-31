@@ -22,6 +22,30 @@ def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult
     if plan.model.device == "cuda" and not plan.hardware_facts.cuda_available:
         errors.append("CUDA execution was selected but the hardware snapshot reports no CUDA device.")
 
+    resource = plan.resource_admission
+    if resource is not None:
+        effective_identity = (
+            resource.effective_model_name,
+            resource.effective_device,
+            resource.effective_compute_type,
+            resource.effective_engine,
+            resource.effective_batch_size,
+        )
+        model_identity = (
+            plan.model.model_name,
+            plan.model.device,
+            plan.model.compute_type,
+            plan.model.engine,
+            plan.model.batch_size,
+        )
+        if effective_identity != model_identity:
+            errors.append("Resource admission evidence does not match the effective model plan.")
+        if (
+            resource.estimated_required_vram_mb is not None
+            and resource.estimated_required_vram_mb < 0
+        ):
+            errors.append("estimated_required_vram_mb must not be negative.")
+
     if plan.model.batch_size < 1:
         errors.append("batch_size must be at least 1.")
     if plan.model.engine != "batched" and plan.model.batch_size > 1:

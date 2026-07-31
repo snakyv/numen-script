@@ -302,6 +302,11 @@ def _job_run_response(run: Any) -> JobRunResponse:
         reused_audio_seconds=run.reused_audio_seconds,
         resumed_from_chunk=run.resumed_from_chunk,
         fresh_start_reason=run.fresh_start_reason,
+        fallback_from_run_id=run.fallback_from_run_id,
+        fallback_reason=run.fallback_reason,
+        fallback_step=run.fallback_step,
+        runtime_overrides=run.runtime_overrides,
+        resource_evidence=run.resource_evidence,
     )
 
 
@@ -427,6 +432,8 @@ def _event_label(stage: str) -> str:
         "preparation": "Preparing audio",
         "segmentation": "Segmenting speech",
         "runtime": "Resolving runtime",
+        "resource_exhausted": "GPU memory exhausted",
+        "resource_fallback": "Resource fallback queued",
         "model": "Loading model",
         "audio": "Preparing audio",
         "vad": "Detecting speech",
@@ -468,7 +475,7 @@ def _event_label(stage: str) -> str:
 def _event_state(stage: str) -> str:
     normalized = str(stage or "event").strip().lower()
 
-    if normalized in {"failed", "traceback", "error"}:
+    if normalized in {"failed", "traceback", "error", "resource_exhausted"}:
         return "danger"
 
     if normalized in {"cancelled", "pending_deletion", "deleted"}:
@@ -488,6 +495,7 @@ def _event_state(stage: str) -> str:
         "preparation",
         "segmentation",
         "runtime",
+        "resource_fallback",
         "model",
         "audio",
         "vad",

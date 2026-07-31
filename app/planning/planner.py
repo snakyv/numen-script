@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from app.asr.resource_policy import ResourceAdmissionPolicy, apply_resource_runtime
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.models import AudioQualityReport, HardwareResources, RuntimeSettings
 from app.core.profile_selector import AdaptiveProfileSelector
@@ -20,6 +21,7 @@ from app.planning.plans import (
     PreparationPlan,
     RepairPlan,
     ResolvedExecutionPlan,
+    ResourceAdmissionPlan,
     SegmentationPlan,
 )
 from app.planning.validation import validate_execution_plan
@@ -76,6 +78,14 @@ class ExecutionPlanner:
             resources=hardware_resources,
         )
         runtime = replace(runtime, initial_prompt=initial_prompt)
+        resource_decision = ResourceAdmissionPolicy.from_config(effective_config).admit(
+            runtime,
+            hardware=hardware_resources,
+            config=effective_config,
+        )
+        runtime = resource_decision.effective_runtime
+        effective_config = apply_resource_runtime(effective_config, runtime)
+        reasons = (*reasons, *resource_decision.reasons)
         audio_facts = AudioFacts.from_quality_report(input_path, audio_quality)
         hardware_facts = HardwareFacts.from_resources(hardware_resources)
         intent = TranscriptionIntent.from_config(config)
@@ -235,6 +245,24 @@ class ExecutionPlanner:
             ),
             decision_reasons=tuple(reasons),
             warnings=(),
+            resource_admission=ResourceAdmissionPlan(
+                policy_version=resource_decision.policy_version,
+                status=resource_decision.status.value,
+                requested_model_name=resource_decision.requested_runtime.model_size,
+                requested_device=resource_decision.requested_runtime.device,
+                requested_compute_type=resource_decision.requested_runtime.compute_type,
+                requested_engine=resource_decision.requested_runtime.engine,
+                requested_batch_size=resource_decision.requested_runtime.batch_size,
+                effective_model_name=runtime.model_size,
+                effective_device=runtime.device,
+                effective_compute_type=runtime.compute_type,
+                effective_engine=runtime.engine,
+                effective_batch_size=runtime.batch_size,
+                total_vram_mb=resource_decision.total_vram_mb,
+                free_vram_mb=resource_decision.free_vram_mb,
+                estimated_required_vram_mb=resource_decision.estimate.required_vram_mb,
+                reasons=resource_decision.reasons,
+            ),
         )
         validation = validate_execution_plan(candidate)
         candidate = replace(candidate, warnings=validation.warnings)

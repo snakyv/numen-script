@@ -129,6 +129,21 @@ class JobRunRow(Base):
     )
     resumed_from_chunk: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fresh_start_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fallback_from_run_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    fallback_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fallback_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    runtime_overrides: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=dict,
+        server_default="{}",
+        nullable=False,
+    )
+    resource_evidence: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=dict,
+        server_default="{}",
+        nullable=False,
+    )
 
     job: Mapped[JobRow] = relationship(back_populates="runs")
     artifacts: Mapped[list[ArtifactRow]] = relationship(
