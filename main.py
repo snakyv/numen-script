@@ -17,6 +17,8 @@ if __name__ == "__main__":
             "inspect",
             "benchmark",
             "evaluate",
+            "doctor",
+            "prepare-model",
             "server",
             "worker",
             "clean",

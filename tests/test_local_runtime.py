@@ -26,6 +26,7 @@ def _config(tmp_path: Path) -> AppConfig:
         temp_dir=tmp_path / "temp",
         job_db_path=tmp_path / "db" / "jobs.sqlite3",
         job_gc_enabled=False,
+        asr_preflight_enabled=False,
     )
 
 

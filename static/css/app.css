@@ -244,6 +244,59 @@ textarea {
   color: var(--muted);
 }
 
+.runtime-card {
+  position: relative;
+  margin-top: 14px;
+  padding-left: 42px;
+}
+
+.runtime-card strong {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.35;
+  letter-spacing: 0;
+}
+
+.runtime-indicator {
+  position: absolute;
+  top: 20px;
+  left: 18px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--muted);
+  box-shadow: 0 0 0 5px rgba(139, 131, 117, 0.12);
+}
+
+.runtime-ready .runtime-indicator,
+.runtime-available .runtime-indicator {
+  background: var(--green);
+  box-shadow: 0 0 0 5px rgba(111, 140, 95, 0.14);
+}
+
+.runtime-preparing .runtime-indicator,
+.runtime-degraded .runtime-indicator {
+  background: var(--yellow);
+  box-shadow: 0 0 0 5px rgba(184, 138, 45, 0.14);
+  animation: runtime-pulse 1.8s ease-in-out infinite;
+}
+
+.runtime-unavailable .runtime-indicator {
+  background: var(--red);
+  box-shadow: 0 0 0 5px rgba(182, 93, 76, 0.14);
+}
+
+@keyframes runtime-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
 .main {
   width: 100%;
   max-width: 1460px;
@@ -807,6 +860,12 @@ textarea {
   border-color: rgba(182, 93, 76, 0.23);
   background: var(--red-bg);
   color: var(--red);
+}
+
+.alert-warning {
+  border-color: rgba(184, 138, 45, 0.24);
+  background: var(--yellow-bg);
+  color: var(--gold-deep);
 }
 
 .progress-card {

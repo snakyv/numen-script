@@ -381,6 +381,10 @@ class AppConfig:
     cpu_threads: int
     num_workers: int
     model_cache_max_items: int
+    asr_preflight_enabled: bool
+    asr_preflight_strict: bool
+    asr_model_preload: bool
+    asr_model_preload_timeout_seconds: float
     resource_aware_runtime: bool
     resource_fallback_max_attempts: int
     resource_vram_headroom_ratio: float
@@ -505,6 +509,13 @@ class AppConfig:
             cpu_threads=_env_int("CPU_THREADS", 0),
             num_workers=_env_int("NUM_WORKERS", 1),
             model_cache_max_items=_env_int("MODEL_CACHE_MAX_ITEMS", 2),
+            asr_preflight_enabled=_env_bool("ASR_PREFLIGHT_ENABLED", True),
+            asr_preflight_strict=_env_bool("ASR_PREFLIGHT_STRICT", False),
+            asr_model_preload=_env_bool("ASR_MODEL_PRELOAD", False),
+            asr_model_preload_timeout_seconds=_env_float(
+                "ASR_MODEL_PRELOAD_TIMEOUT_SECONDS",
+                600.0,
+            ),
             resource_aware_runtime=_env_bool("RESOURCE_AWARE_RUNTIME", True),
             resource_fallback_max_attempts=_env_int("RESOURCE_FALLBACK_MAX_ATTEMPTS", 2),
             resource_vram_headroom_ratio=_env_float("RESOURCE_VRAM_HEADROOM_RATIO", 0.15),
@@ -689,6 +700,10 @@ class AppConfig:
             "language_window_size",
             "language_window_min_probability",
             "model_cache_max_items",
+            "asr_preflight_enabled",
+            "asr_preflight_strict",
+            "asr_model_preload",
+            "asr_model_preload_timeout_seconds",
             "resource_aware_runtime",
             "resource_fallback_max_attempts",
             "resource_vram_headroom_ratio",
@@ -832,6 +847,14 @@ class AppConfig:
             raise ValueError("REALTIME_MICRO_RESCUE_MIN_SCORE_IMPROVEMENT must be >= 0.")
         if self.model_cache_max_items < 1:
             raise ValueError("MODEL_CACHE_MAX_ITEMS must be >= 1.")
+        if not 1.0 <= self.asr_model_preload_timeout_seconds <= 7_200.0:
+            raise ValueError(
+                "ASR_MODEL_PRELOAD_TIMEOUT_SECONDS must be in range [1, 7200]."
+            )
+        if self.asr_preflight_strict and not self.asr_preflight_enabled:
+            raise ValueError(
+                "ASR_PREFLIGHT_STRICT requires ASR_PREFLIGHT_ENABLED=true."
+            )
         if not 0 <= self.resource_fallback_max_attempts <= 5:
             raise ValueError("RESOURCE_FALLBACK_MAX_ATTEMPTS must be in range [0, 5].")
         if not 0.0 <= self.resource_vram_headroom_ratio <= 0.5:

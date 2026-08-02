@@ -11,6 +11,9 @@ from typing import Any
 from app.core.exceptions import MediaDependencyError, MediaError
 from app.core.models import AudioQualityReport
 
+_WINDOWS_PATH_RE = re.compile(r"(?i)(?<!\w)[a-z]:[\\/][^\s]+")
+_POSIX_PATH_RE = re.compile(r"(?<![\w:])/(?:[^/\s]+/)+[^/\s]+")
+
 
 def ensure_binary_available(binary_name: str) -> None:
     if shutil.which(binary_name) is None:
@@ -24,7 +27,33 @@ def check_ffmpeg() -> None:
     ensure_binary_available("ffprobe")
 
 
-def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
+def get_binary_version(binary_name: str) -> str:
+    """Execute a media binary and return its public first version line.
+
+    ``shutil.which`` alone is insufficient for readiness: a stale executable
+    can exist on PATH while failing to start because one of its native
+    dependencies is missing. The returned line deliberately contains no
+    executable path or command stderr.
+    """
+
+    ensure_binary_available(binary_name)
+    completed = run_command([binary_name, "-version"], timeout_seconds=5.0)
+    output = (completed.stdout or completed.stderr or "").strip()
+    first_line = output.splitlines()[0].strip() if output else ""
+    if not first_line:
+        raise MediaDependencyError(
+            f"'{binary_name}' started but did not return version information."
+        )
+    public_line = _WINDOWS_PATH_RE.sub("<path>", first_line)
+    public_line = _POSIX_PATH_RE.sub("<path>", public_line)
+    return public_line[:240]
+
+
+def run_command(
+    command: list[str],
+    *,
+    timeout_seconds: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             command,
@@ -33,6 +62,7 @@ def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout_seconds,
         )
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
@@ -40,6 +70,10 @@ def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
         raise MediaError(stderr or stdout or "Неизвестная ошибка FFmpeg/FFprobe.") from exc
     except FileNotFoundError as exc:
         raise MediaDependencyError(f"Команда не найдена: {command[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MediaDependencyError(
+            f"Команда '{command[0]}' не ответила за отведённое время."
+        ) from exc
 
 
 def get_media_duration_seconds(input_path: Path) -> float:

@@ -610,6 +610,120 @@ class DashboardController {
   }
 }
 
+class RuntimeStatusController {
+  constructor({ intervalMs = 15000 } = {}) {
+    this.root = document.querySelector("[data-runtime-status]");
+    this.intervalMs = intervalMs;
+    this.timer = null;
+
+    if (!this.root || !window.fetch) {
+      return;
+    }
+
+    this.refresh();
+    this.timer = window.setInterval(() => {
+      if (!document.hidden) {
+        this.refresh();
+      }
+    }, this.intervalMs);
+  }
+
+  async refresh() {
+    try {
+      const response = await fetch(this.root.dataset.runtimeUrl || "/api/runtime", {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const payload = await response.json();
+      this.render(this.hint(payload));
+    } catch (_error) {
+      this.render({
+        state: "unknown",
+        title: "Runtime status unavailable",
+        message: "The status endpoint could not be reached.",
+      });
+    }
+  }
+
+  hint(payload) {
+    const status = String(payload?.status || "unknown");
+    const modelState = String(payload?.model?.state || "empty");
+
+    if (status === "preparing" || modelState === "loading") {
+      return {
+        state: "preparing",
+        title: "Preparing transcription model",
+        message: "The server remains responsive while model preparation runs.",
+      };
+    }
+    if (status === "unavailable") {
+      if (payload?.strict && modelState === "empty") {
+        return {
+          state: "unavailable",
+          title: "Strict runtime is waiting for a model",
+          message: "Restart the server with --preload-model and a deterministic profile or model.",
+        };
+      }
+      const failed = Array.isArray(payload?.checks)
+        ? payload.checks.find((check) => check?.status === "failed")
+        : null;
+      return {
+        state: "unavailable",
+        title: "Transcription runtime unavailable",
+        message:
+          failed?.message ||
+          payload?.model?.last_error_message ||
+          "Run python main.py doctor for diagnostics.",
+      };
+    }
+    if (modelState === "ready") {
+      return {
+        state: "ready",
+        title: "Transcription runtime ready",
+        message: "The ASR model is loaded in the process cache.",
+      };
+    }
+    if (status === "disabled") {
+      return {
+        state: "disabled",
+        title: "Runtime preflight disabled",
+        message: "Model capability will be verified only when a job starts.",
+      };
+    }
+    if (["available", "degraded"].includes(status)) {
+      return {
+        state: status,
+        title: "Transcription dependencies ready",
+        message: "The model will be loaded when the first matching job starts.",
+      };
+    }
+    return {
+      state: "unknown",
+      title: "Checking transcription runtime",
+      message: "Runtime capability information is not available yet.",
+    };
+  }
+
+  render({ state, title, message }) {
+    if (!this.root) {
+      return;
+    }
+
+    ["ready", "available", "preparing", "degraded", "unavailable", "disabled", "unknown"]
+      .forEach((value) => this.root.classList.remove(`runtime-${value}`));
+    this.root.classList.add(`runtime-${state}`);
+
+    const titleElement = this.root.querySelector("[data-runtime-title]");
+    const messageElement = this.root.querySelector("[data-runtime-message]");
+    if (titleElement) {
+      titleElement.textContent = title;
+    }
+    if (messageElement) {
+      messageElement.textContent = message;
+    }
+  }
+}
+
 class AppController {
   constructor() {
     window.Numen = window.Numen || {};
@@ -617,6 +731,7 @@ class AppController {
     window.Numen.modal = new ModalManager();
 
     this.dashboard = new DashboardController();
+    this.runtimeStatus = new RuntimeStatusController();
 
     this.bindCopyButtons();
     this.bindReducedMotion();

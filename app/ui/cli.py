@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from app.api.server import run_server
+from app.asr.model_lifecycle import ASRRuntimeService, RuntimePreparationError
 from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig, iter_profile_descriptions
 from app.core.pipeline import LocalTranscriber
 from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
@@ -190,7 +192,53 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Не запускать встроенный worker; queued jobs должен обрабатывать отдельный worker-процесс.",
     )
+    server.add_argument(
+        "--preload-model",
+        dest="asr_model_preload",
+        action="store_true",
+        default=None,
+        help="Подготовить одну явно определённую модель в фоне при запуске server.",
+    )
+    server.add_argument(
+        "--strict-runtime",
+        dest="asr_preflight_strict",
+        action="store_true",
+        default=None,
+        help="Не считать /health/ready успешным, пока модель не загружена.",
+    )
+    server.add_argument(
+        "--no-runtime-preflight",
+        dest="asr_preflight_enabled",
+        action="store_false",
+        default=None,
+        help="Отключить product runtime preflight (не рекомендуется).",
+    )
     add_common_options(server)
+
+    doctor = sub.add_parser("doctor", help="Проверить готовность production ASR runtime")
+    doctor.add_argument(
+        "--deep",
+        action="store_true",
+        help="Загрузить выбранную модель; может потребоваться скачивание.",
+    )
+    doctor.add_argument(
+        "--audio",
+        default=None,
+        help="Выполнить полный deep smoke на указанном аудио/видео файле.",
+    )
+    doctor.add_argument("--json", action="store_true", help="Вывести машинно-читаемый JSON.")
+    add_common_options(doctor)
+
+    prepare_model = sub.add_parser(
+        "prepare-model",
+        help="Скачать, проверить и загрузить одну детерминированную ASR-модель",
+    )
+    prepare_model.add_argument(
+        "--json",
+        action="store_true",
+        help="Вывести машинно-читаемый JSON.",
+    )
+    add_common_options(prepare_model)
 
     worker = sub.add_parser("worker", help="Запустить локальный SQLite worker для queued jobs")
     worker.add_argument(
@@ -278,6 +326,140 @@ def _print_benchmark_summary(report, output_path: Path | None) -> None:
         )
 
 
+def _print_runtime_payload(payload: dict[str, object]) -> None:
+    print("ASR production runtime")
+    print(f"Status: {payload.get('status', 'unknown')}")
+
+    checks = payload.get("checks")
+    if isinstance(checks, list):
+        for raw in checks:
+            if not isinstance(raw, dict):
+                continue
+            status = str(raw.get("status") or "unknown").upper()
+            name = str(raw.get("name") or "runtime")
+            message = str(raw.get("message") or "")
+            print(f"{status:<9} {name:<22} {message}")
+
+    runtime = payload.get("effective_runtime")
+    if isinstance(runtime, dict):
+        print(
+            "Effective runtime: "
+            f"model={runtime.get('model')} "
+            f"device={runtime.get('device')} "
+            f"compute={runtime.get('compute_type')} "
+            f"engine={runtime.get('engine')}"
+        )
+
+    model = payload.get("model")
+    if isinstance(model, dict):
+        print(
+            "Model lifecycle: "
+            f"state={model.get('state')} "
+            f"cache_hits={model.get('cache_hits', 0)} "
+            f"cache_misses={model.get('cache_misses', 0)}"
+        )
+
+    error = payload.get("error")
+    if isinstance(error, dict):
+        print(f"ERROR     {error.get('code')} {error.get('message')}", file=sys.stderr)
+
+
+def _emit_runtime_payload(payload: dict[str, object], *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        _print_runtime_payload(payload)
+
+
+def _run_doctor_command(args: argparse.Namespace) -> int:
+    config = _config_from_args(args)
+    logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
+    service = ASRRuntimeService(config, logger=logger)
+    report = service.refresh()
+    payload: dict[str, object] = service.snapshot()
+
+    if args.audio and not args.deep:
+        payload["error"] = {
+            "code": "deep_required_for_audio",
+            "message": "--audio requires --deep.",
+        }
+        _emit_runtime_payload(payload, as_json=args.json)
+        return 2
+
+    if args.deep:
+        try:
+            if args.audio:
+                if not report.ready:
+                    failed = next((check for check in report.checks if check.failed), None)
+                    raise RuntimePreparationError(
+                        "runtime_preflight_failed" if failed is None else failed.code,
+                        "ASR runtime preflight failed." if failed is None else failed.message,
+                        exit_code=report.exit_code or 3,
+                    )
+                input_file = validate_input_file(args.audio)
+                result, saved = LocalTranscriber(config, logger).transcribe_file(input_file)
+                payload = service.snapshot()
+                payload["deep_validation"] = {
+                    "status": "passed",
+                    "mode": "transcription_smoke",
+                    "model": result.model_size,
+                    "device": result.device,
+                    "detected_language": result.detected_language,
+                    "segment_count": len(result.segments),
+                    "artifact_kinds": sorted(saved),
+                }
+            else:
+                prepared = service.prepare()
+                payload = service.snapshot()
+                payload["deep_validation"] = {
+                    "status": "passed",
+                    "mode": "model_load",
+                    **prepared.to_dict(),
+                }
+        except RuntimePreparationError as exc:
+            payload = service.snapshot()
+            payload["error"] = {"code": exc.code, "message": str(exc)}
+            _emit_runtime_payload(payload, as_json=args.json)
+            return exc.exit_code
+        except (FileNotFoundError, ValueError) as exc:
+            payload["error"] = {
+                "code": "invalid_smoke_input",
+                "message": str(exc),
+            }
+            _emit_runtime_payload(payload, as_json=args.json)
+            return 2
+        except Exception as exc:
+            logger.error("Deep transcription smoke failed: %s", type(exc).__name__)
+            payload = service.snapshot()
+            payload["error"] = {
+                "code": "deep_validation_failed",
+                "message": "The real ASR transcription smoke failed.",
+            }
+            _emit_runtime_payload(payload, as_json=args.json)
+            return 3
+
+    _emit_runtime_payload(payload, as_json=args.json)
+    return int(payload.get("exit_code") or 0)
+
+
+def _run_prepare_model_command(args: argparse.Namespace) -> int:
+    config = _config_from_args(args)
+    logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
+    service = ASRRuntimeService(config, logger=logger)
+    try:
+        prepared = service.prepare()
+    except RuntimePreparationError as exc:
+        payload: dict[str, object] = service.snapshot()
+        payload["error"] = {"code": exc.code, "message": str(exc)}
+        _emit_runtime_payload(payload, as_json=args.json)
+        return exc.exit_code
+
+    payload = service.snapshot()
+    payload["preparation"] = prepared.to_dict()
+    _emit_runtime_payload(payload, as_json=args.json)
+    return 0
+
+
 def _run_benchmark_command(args: argparse.Namespace) -> int:
     config = _config_from_args(args)
     logger = setup_logger(config.log_dir, privacy_mode=config.privacy_mode)
@@ -337,8 +519,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "inspect":
         path = validate_input_file(args.input_file)
 
-        import json
-
         print(json.dumps(inspect_media(path), ensure_ascii=False, indent=2))
 
         return 0
@@ -354,6 +534,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Очищено: {temp}")
 
         return 0
+
+    if args.command == "doctor":
+        try:
+            return _run_doctor_command(args)
+        except (TypeError, ValueError) as exc:
+            print(f"Runtime configuration error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "prepare-model":
+        try:
+            return _run_prepare_model_command(args)
+        except (TypeError, ValueError) as exc:
+            print(f"Runtime configuration error: {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "server":
         config = _config_from_args(args)

@@ -59,6 +59,7 @@ ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 WORKER_RUNTIME_STATES = {"stopped", "starting", "ready", "busy", "draining", "failed"}
 WORKER_RUNTIME_MODES = {"embedded", "external"}
 WorkerStatusProvider = Callable[[], Mapping[str, Any]]
+RuntimeStatusProvider = Callable[[], Mapping[str, Any]]
 logger = logging.getLogger(__name__)
 
 
@@ -722,6 +723,69 @@ def _worker_hint(runtime: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _runtime_hint(runtime: Mapping[str, Any]) -> dict[str, str]:
+    """Summarize the filesystem-safe ASR capability payload for the UI."""
+
+    status = str(runtime.get("status") or "unknown")
+    model = runtime.get("model")
+    model_state = str(model.get("state") or "empty") if isinstance(model, Mapping) else "empty"
+
+    if status == "preparing" or model_state == "loading":
+        return {
+            "state": "preparing",
+            "title": "Preparing transcription model",
+            "message": "The server remains responsive while model preparation runs.",
+        }
+    if status == "unavailable":
+        if bool(runtime.get("strict")) and model_state == "empty":
+            return {
+                "state": "unavailable",
+                "title": "Strict runtime is waiting for a model",
+                "message": (
+                    "Restart the server with --preload-model and a deterministic profile or model."
+                ),
+            }
+        checks = runtime.get("checks")
+        if isinstance(checks, list):
+            for check in checks:
+                if isinstance(check, Mapping) and check.get("status") == "failed":
+                    message = str(check.get("message") or "ASR runtime is unavailable.")
+                    return {
+                        "state": "unavailable",
+                        "title": "Transcription runtime unavailable",
+                        "message": message,
+                    }
+        error = model.get("last_error_message") if isinstance(model, Mapping) else None
+        return {
+            "state": "unavailable",
+            "title": "Transcription runtime unavailable",
+            "message": str(error or "Run python main.py doctor for diagnostics."),
+        }
+    if model_state == "ready":
+        return {
+            "state": "ready",
+            "title": "Transcription runtime ready",
+            "message": "The ASR model is loaded in the process cache.",
+        }
+    if status == "disabled":
+        return {
+            "state": "disabled",
+            "title": "Runtime preflight disabled",
+            "message": "Model capability will be verified only when a job starts.",
+        }
+    if status in {"available", "degraded"}:
+        return {
+            "state": status,
+            "title": "Transcription dependencies ready",
+            "message": "The model will be loaded when the first matching job starts.",
+        }
+    return {
+        "state": "unknown",
+        "title": "Checking transcription runtime",
+        "message": "Runtime capability information is not available yet.",
+    }
+
+
 def _accepted_payload(job: WebJob) -> JSONResponse:
     payload = TranscriptionAcceptedResponse(
         job_id=job.id,
@@ -766,6 +830,7 @@ def register_web_routes(
     store: JobRepository,
     artifact_store: ArtifactStore,
     worker_status_provider: WorkerStatusProvider | None = None,
+    runtime_status_provider: RuntimeStatusProvider | None = None,
 ) -> None:
     upload_dir = base_config.temp_dir / "web_uploads"
     submission_service = SubmissionService(
@@ -790,6 +855,23 @@ def register_web_routes(
     def current_worker_runtime() -> dict[str, Any]:
         return _worker_runtime_payload(worker_status_provider)
 
+    def current_runtime_health() -> dict[str, Any]:
+        if runtime_status_provider is None:
+            return {
+                "status": "unknown",
+                "ready": False,
+                "model": {"state": "empty"},
+            }
+        try:
+            return dict(runtime_status_provider())
+        except Exception:
+            logger.exception("Runtime status provider failed")
+            return {
+                "status": "unavailable",
+                "ready": False,
+                "model": {"state": "failed"},
+            }
+
     def render(
         request: Request,
         template: str,
@@ -798,6 +880,7 @@ def register_web_routes(
         status_code: int = 200,
     ):
         worker_runtime = current_worker_runtime()
+        runtime_health = current_runtime_health()
         data: dict[str, Any] = {
             "request": request,
             "app_name": "Numen Script",
@@ -806,6 +889,8 @@ def register_web_routes(
             "default_config": base_config,
             "worker_runtime": worker_runtime,
             "worker_hint": _worker_hint(worker_runtime),
+            "runtime_health": runtime_health,
+            "runtime_hint": _runtime_hint(runtime_health),
         }
 
         if context:

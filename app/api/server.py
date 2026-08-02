@@ -9,6 +9,8 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app import __version__
+from app.api.schemas.runtime import RuntimeHealthResponse
+from app.asr.model_lifecycle import ASRRuntimeService
 from app.core.config import AppConfig
 from app.storage.artifact_store import ArtifactStore
 from app.storage.database import database_maintenance_lock
@@ -18,6 +20,7 @@ from app.web.routes import register_web_routes
 from app.worker.supervisor import WorkerRuntimeSnapshot, WorkerSupervisor, external_worker_snapshot
 
 WorkerSupervisorFactory = Callable[[AppConfig], WorkerSupervisor]
+ASRRuntimeServiceFactory = Callable[[AppConfig], ASRRuntimeService]
 
 
 def create_app(
@@ -25,6 +28,7 @@ def create_app(
     *,
     embedded_worker: bool = False,
     worker_supervisor_factory: WorkerSupervisorFactory | None = None,
+    asr_runtime_service_factory: ASRRuntimeServiceFactory | None = None,
 ) -> FastAPI:
     """Build the FastAPI application and its process-scoped resources."""
 
@@ -33,6 +37,11 @@ def create_app(
     artifact_store = ArtifactStore.from_database_path(resolved_config.job_db_path)
     logger = logging.getLogger(__name__)
     runtime: dict[str, WorkerSupervisor | None] = {"supervisor": None}
+    asr_runtime = (
+        asr_runtime_service_factory(resolved_config)
+        if asr_runtime_service_factory is not None
+        else ASRRuntimeService(resolved_config, logger=logger)
+    )
 
     def worker_snapshot() -> WorkerRuntimeSnapshot:
         supervisor = runtime["supervisor"]
@@ -53,13 +62,24 @@ def create_app(
     def readiness_response() -> JSONResponse:
         database_ready = database_is_ready()
         worker = worker_snapshot()
-        ready = database_ready and worker.ready
+        asr = asr_runtime.snapshot()
+        ready = database_ready and worker.ready and bool(asr.get("ready"))
+        checks = {
+            str(check.get("name")): str(check.get("status"))
+            for check in asr.get("checks", [])
+            if isinstance(check, dict)
+        }
         return JSONResponse(
             {
                 "status": "ready" if ready else "unavailable",
                 "app": "Numen Script",
                 "database": "ready" if database_ready else "unavailable",
                 "worker": worker.to_dict(),
+                "media": {
+                    "ffmpeg": checks.get("ffmpeg", "unknown"),
+                    "ffprobe": checks.get("ffprobe", "unknown"),
+                },
+                "asr": asr,
             },
             status_code=200 if ready else 503,
         )
@@ -73,6 +93,7 @@ def create_app(
         app.state.artifact_store = artifact_store
         app.state.worker_mode = "embedded" if embedded_worker else "external"
         app.state.worker_supervisor = None
+        app.state.asr_runtime_service = asr_runtime
 
         try:
             try:
@@ -87,6 +108,11 @@ def create_app(
             except Exception:
                 logger.exception("Legacy inline result migration failed; compatibility reads remain enabled")
 
+            try:
+                await asyncio.to_thread(asr_runtime.refresh)
+            except Exception:
+                logger.exception("ASR runtime preflight failed unexpectedly")
+
             if embedded_worker:
                 factory = worker_supervisor_factory or WorkerSupervisor
                 supervisor = factory(resolved_config)
@@ -98,6 +124,9 @@ def create_app(
                         "Embedded worker did not become ready: "
                         f"state={started.state.value} error={started.last_error or 'unknown'}"
                     )
+
+            if resolved_config.asr_model_preload:
+                asr_runtime.start_preload()
 
             if resolved_config.job_gc_enabled:
                 gc_task = asyncio.create_task(
@@ -114,6 +143,7 @@ def create_app(
         finally:
             if supervisor is not None:
                 await asyncio.to_thread(supervisor.stop)
+            await asyncio.to_thread(asr_runtime.stop)
             await cancel_task(gc_task)
             repository.close()
 
@@ -139,12 +169,17 @@ def create_app(
     def health():
         return readiness_response()
 
+    @app.get("/api/runtime", response_model=RuntimeHealthResponse)
+    def runtime_capabilities() -> RuntimeHealthResponse:
+        return RuntimeHealthResponse.model_validate(asr_runtime.snapshot())
+
     register_web_routes(
         app,
         resolved_config,
         store=repository,
         artifact_store=artifact_store,
         worker_status_provider=worker_status_payload,
+        runtime_status_provider=asr_runtime.snapshot,
     )
     return app
 
