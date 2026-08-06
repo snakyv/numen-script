@@ -5,7 +5,7 @@
 
 {% block content %}
 {% if error %}
-  <div class="alert alert-error">{{ error }}</div>
+  <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
 {% if runtime_health.status == "unavailable" %}
@@ -29,16 +29,37 @@
   data-max-upload-bytes="{{ default_config.max_upload_bytes|default(0) }}"
   data-max-upload-label="{{ ((default_config.max_upload_bytes|default(0)) / 1024 / 1024 / 1024)|round(2) }} GB">
   <section class="panel upload-panel">
-    <label class="dropzone" id="dropzone">
-      <input id="fileInput" type="file" name="file" accept="audio/*,video/*" required>
+    <label class="dropzone" id="dropzone" for="fileInput">
+      <input
+        id="fileInput"
+        type="file"
+        name="file"
+        accept="audio/*,video/*"
+        aria-describedby="fileName fileState"
+        required>
 
-      <span class="drop-icon">↑</span>
+      <span class="dropzone-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28" focusable="false">
+          <path
+            d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round">
+          </path>
+        </svg>
+      </span>
 
-      <strong>Place your voice into the light</strong>
+      <span class="dropzone-copy">
+        <strong>Drop audio or video here</strong>
+        <span>or <span class="dropzone-action">choose a file</span></span>
+        <small id="fileName">
+          MP3, WAV, M4A, MP4, MKV, MOV and other FFmpeg-supported formats.
+        </small>
+      </span>
 
-      <small id="fileName">
-        Drop audio or video here. MP3, WAV, M4A, MP4, MKV, MOV and other FFmpeg-supported formats.
-      </small>
+      <span class="dropzone-state" id="fileState" role="status" aria-live="polite">Waiting for file</span>
     </label>
   </section>
 
@@ -46,11 +67,11 @@
     <div class="panel-header compact">
       <div>
         <h2>Recognition settings</h2>
-        <p>Use Auto for adaptive profile selection, or override settings manually when needed.</p>
+        <p>Start with the essentials. Open advanced sections only when you need explicit overrides.</p>
       </div>
     </div>
 
-    <div class="form-grid">
+    <div class="form-grid form-grid-essential">
       <label>
         Profile
         <select name="profile">
@@ -60,7 +81,7 @@
             </option>
           {% endfor %}
         </select>
-        <small class="muted">Auto chooses the best profile from duration, audio quality, and hardware.</small>
+        <small class="muted">Auto chooses a profile from duration, audio quality and available hardware.</small>
       </label>
 
       <label>
@@ -71,68 +92,88 @@
           <option value="uk">uk</option>
           <option value="en">en</option>
         </select>
-      </label>
-
-      <label>
-        Device
-        <select name="device">
-          <option value="auto">auto</option>
-          <option value="cpu">cpu</option>
-          <option value="cuda">cuda</option>
-        </select>
-      </label>
-
-      <label>
-        Engine
-        <select name="engine">
-          <option value="profile">profile default</option>
-          <option value="standard">standard</option>
-          <option value="batched">batched</option>
-        </select>
-      </label>
-
-      <label>
-        Model override
-        <input name="model_size" placeholder="small, medium, large-v3">
-      </label>
-
-      <label>
-        Compute type
-        <input name="compute_type" placeholder="auto, int8, float16">
-      </label>
-
-      <label>
-        Beam size
-        <input name="beam_size" type="number" min="1" placeholder="profile default">
-      </label>
-
-      <label>
-        Batch size
-        <input name="batch_size" type="number" min="1" placeholder="profile default">
+        <small class="muted">Use auto unless the recording language is already known.</small>
       </label>
     </div>
 
-    <div class="switch-grid">
-      <label><input type="checkbox" name="audio_enhance"> Audio enhance</label>
-      <label><input type="checkbox" name="normalize_audio"> Normalize audio</label>
-      <label><input type="checkbox" name="remove_silence"> Remove silence</label>
-      <label><input type="checkbox" name="word_timestamps"> Word timestamps</label>
-      <label><input type="checkbox" name="summary"> Summary</label>
-      <label><input type="checkbox" name="chapters"> Chapters</label>
-      <label><input type="checkbox" name="action_items"> Action items</label>
-      <label><input type="checkbox" name="keywords"> Keywords</label>
-      <label><input type="checkbox" name="export_docx"> DOCX export</label>
-    </div>
+    <details class="advanced-box recognition-advanced">
+      <summary>
+        <span>Advanced recognition</span>
+        <small>Device, engine, model and decoding overrides</small>
+      </summary>
 
-    <details class="advanced-box">
-      <summary>Speaker diarization options</summary>
+      <div class="form-grid">
+        <label>
+          Device
+          <select name="device">
+            <option value="auto">auto</option>
+            <option value="cpu">cpu</option>
+            <option value="cuda">cuda</option>
+          </select>
+        </label>
+
+        <label>
+          Engine
+          <select name="engine">
+            <option value="profile">profile default</option>
+            <option value="standard">standard</option>
+            <option value="batched">batched</option>
+          </select>
+        </label>
+
+        <label>
+          Model override
+          <input name="model_size" placeholder="small, medium, large-v3">
+        </label>
+
+        <label>
+          Compute type
+          <input name="compute_type" placeholder="auto, int8, float16">
+        </label>
+
+        <label>
+          Beam size
+          <input name="beam_size" type="number" min="1" placeholder="profile default">
+        </label>
+
+        <label>
+          Batch size
+          <input name="batch_size" type="number" min="1" placeholder="profile default">
+        </label>
+      </div>
+    </details>
+
+    <details class="advanced-box feature-advanced">
+      <summary>
+        <span>Enhancements and outputs</span>
+        <small>Optional cleanup, analysis and DOCX generation</small>
+      </summary>
+
+      <div class="switch-grid">
+        <label><input type="checkbox" name="audio_enhance"> Audio enhance</label>
+        <label><input type="checkbox" name="normalize_audio"> Normalize audio</label>
+        <label><input type="checkbox" name="remove_silence"> Remove silence</label>
+        <label><input type="checkbox" name="word_timestamps"> Word timestamps</label>
+        <label><input type="checkbox" name="summary"> Summary</label>
+        <label><input type="checkbox" name="chapters"> Chapters</label>
+        <label><input type="checkbox" name="action_items"> Action items</label>
+        <label><input type="checkbox" name="keywords"> Keywords</label>
+        <label><input type="checkbox" name="export_docx"> DOCX export</label>
+      </div>
+    </details>
+
+    <details class="advanced-box diarization-advanced">
+      <summary>
+        <span>Speaker diarization</span>
+        <small>Optional speaker detection and speaker-count limits</small>
+      </summary>
 
       <p class="muted">
         Requires pyannote.audio and HF_TOKEN. Keep disabled until optional dependencies are installed.
       </p>
 
       <div class="form-grid">
-        <label><input type="checkbox" name="diarize"> Enable diarization</label>
+        <label class="checkbox-field"><input type="checkbox" name="diarize"> Enable diarization</label>
 
         <label>
           Min speakers
@@ -146,7 +187,7 @@
       </div>
     </details>
 
-    <div id="uploadFeedback" class="upload-feedback" aria-live="polite"></div>
+    <div id="uploadFeedback" class="upload-feedback" role="status" aria-live="polite"></div>
 
     <button id="uploadSubmit" class="button button-primary wide" type="submit">
       Start transcription
@@ -156,5 +197,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/upload.js"></script>
+<script src="/static/js/upload.js?v=ux-refinement-v1"></script>
 {% endblock %}

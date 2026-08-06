@@ -196,6 +196,9 @@ class AudioPlayer {
     this.audio = document.getElementById("transcriptAudio");
     this.playButton = document.getElementById("editorPlayButton");
     this.playIcon = document.getElementById("editorPlayIcon");
+    this.skipBackButton = document.getElementById("editorSkipBack");
+    this.skipForwardButton = document.getElementById("editorSkipForward");
+    this.playbackRateSelect = document.getElementById("editorPlaybackRate");
     this.currentTimeLabel = document.getElementById("editorCurrentTime");
     this.durationLabel = document.getElementById("editorDuration");
     this.progressTrack = document.getElementById("editorProgressTrack");
@@ -217,6 +220,22 @@ class AudioPlayer {
 
     this.playButton?.addEventListener("click", () => {
       this.toggle();
+    });
+
+    this.skipBackButton?.addEventListener("click", () => {
+      this.seekRelative(-5);
+    });
+
+    this.skipForwardButton?.addEventListener("click", () => {
+      this.seekRelative(5);
+    });
+
+    this.playbackRateSelect?.addEventListener("change", () => {
+      const nextRate = Number(this.playbackRateSelect.value);
+      const safeRate = Number.isFinite(nextRate) && nextRate > 0 ? nextRate : 1;
+
+      this.audio.defaultPlaybackRate = safeRate;
+      this.audio.playbackRate = safeRate;
     });
 
     this.audio.addEventListener("loadedmetadata", () => {
@@ -397,7 +416,8 @@ class AudioPlayer {
     }
 
     if (this.progressFill) {
-      this.progressFill.style.width = `${progress}%`;
+      const progressRatio = Math.max(0, Math.min(1, progress / 100));
+      this.progressFill.style.transform = `scaleX(${progressRatio})`;
     }
 
     if (this.progressHandle) {
@@ -406,15 +426,23 @@ class AudioPlayer {
 
     if (this.progressTrack) {
       this.progressTrack.setAttribute("aria-valuenow", String(Math.round(progress)));
+      this.progressTrack.setAttribute(
+        "aria-valuetext",
+        `${TimeFormatter.format(current)} of ${TimeFormatter.format(duration)}`
+      );
     }
   }
 
   updatePlayState(isPlaying) {
     if (this.playIcon) {
-      this.playIcon.textContent = isPlaying ? "Ⅱ" : "▶";
+      this.playIcon.textContent = isPlaying ? "Pause" : "Play";
     }
 
-    this.playButton?.classList.toggle("is-playing", isPlaying);
+    if (this.playButton) {
+      this.playButton.classList.toggle("is-playing", isPlaying);
+      this.playButton.setAttribute("aria-pressed", isPlaying ? "true" : "false");
+      this.playButton.setAttribute("aria-label", isPlaying ? "Pause audio" : "Play audio");
+    }
   }
 
   disablePlayer(message) {
@@ -423,6 +451,9 @@ class AudioPlayer {
     }
 
     this.playButton?.setAttribute("disabled", "disabled");
+    this.skipBackButton?.setAttribute("disabled", "disabled");
+    this.skipForwardButton?.setAttribute("disabled", "disabled");
+    this.playbackRateSelect?.setAttribute("disabled", "disabled");
     this.progressTrack?.setAttribute("aria-disabled", "true");
   }
 }
@@ -1431,6 +1462,9 @@ class TranscriptEditor {
           class="segment-text"
           data-role="segment-text"
           contenteditable="true"
+          role="textbox"
+          aria-multiline="true"
+          aria-label="Transcript segment ${index + 1}"
           spellcheck="true">${TextUtils.escapeHtml(text)}</div>
       </article>
     `;
@@ -1637,12 +1671,18 @@ class TranscriptEditor {
   }
 
   focusSegment(segmentCard, { seek = false, scroll = true } = {}) {
+    if (!segmentCard) {
+      return;
+    }
+
     if (this.activeSegment) {
       this.activeSegment.classList.remove("active-segment");
+      this.activeSegment.removeAttribute("aria-current");
     }
 
     this.activeSegment = segmentCard;
     this.activeSegment.classList.add("active-segment");
+    this.activeSegment.setAttribute("aria-current", "true");
 
     if (seek) {
       this.audioPlayer.jumpTo(Number(segmentCard.dataset.start || "0"));
@@ -1650,12 +1690,23 @@ class TranscriptEditor {
 
     this.waveform.updateActiveSegment(segmentCard);
 
-    if (scroll) {
-      this.activeSegment.scrollIntoView({
-        behavior: "smooth",
-        block: "center",
-      });
+    const activeElement = document.activeElement;
+    const userIsEditing =
+      activeElement instanceof HTMLElement &&
+      activeElement.matches('[contenteditable="true"]');
+
+    if (!scroll || userIsEditing) {
+      return;
     }
+
+    const reduceMotion =
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    this.activeSegment.scrollIntoView({
+      behavior: reduceMotion ? "auto" : "smooth",
+      block: "center",
+    });
   }
 
   applySearch(query) {

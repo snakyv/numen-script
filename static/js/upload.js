@@ -13,6 +13,7 @@ class UploadManager {
     this.dropzone = document.getElementById("dropzone");
     this.fileInput = document.getElementById("fileInput");
     this.fileName = document.getElementById("fileName");
+    this.fileState = document.getElementById("fileState");
     this.feedback = document.getElementById("uploadFeedback");
     this.submitButton = document.getElementById("uploadSubmit") || this.form?.querySelector('button[type="submit"]');
 
@@ -141,6 +142,11 @@ class UploadManager {
     }
 
     this.fileName.textContent = `${file.name} · ${this.formatBytes(file.size)}`;
+    this.dropzone?.classList.add("is-selected");
+
+    if (this.fileState) {
+      this.fileState.textContent = "Ready to transcribe";
+    }
   }
 
   formatBytes(bytes) {
@@ -165,6 +171,8 @@ class UploadManager {
     this.submitButton.disabled = isSubmitting;
     this.submitButton.setAttribute("aria-busy", isSubmitting ? "true" : "false");
     this.submitButton.textContent = isSubmitting ? "Creating queued job..." : "Start transcription";
+    this.form?.setAttribute("aria-busy", isSubmitting ? "true" : "false");
+    this.dropzone?.classList.toggle("is-uploading", isSubmitting);
   }
 
   setFeedback(message, kind = "info") {

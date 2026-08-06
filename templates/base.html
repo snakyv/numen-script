@@ -3,14 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
   <title>{% block title %}Numen Script{% endblock %}</title>
   <link rel="stylesheet" href="/static/css/app.css?v=runtime-readiness-v1">
+  <link rel="stylesheet" href="/static/css/ux-refinement.css?v=1">
 </head>
 <body>
+  {% set current_path = request.url.path %}
+  {% set dashboard_active = current_path == '/' or current_path.startswith('/jobs/') or current_path.startswith('/editor/') %}
+  {% set upload_active = current_path == '/upload' %}
+  {% set docs_active = current_path.startswith('/docs') %}
+
+  <a class="skip-link" href="#mainContent">Skip to content</a>
+
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="/" aria-label="Numen Script home">
-        <span class="brand-mark">NS</span>
+        <span class="brand-mark" aria-hidden="true">NS</span>
         <span>
           <strong>Numen Script</strong>
           <small>Local speech intelligence</small>
@@ -18,9 +27,56 @@
       </a>
 
       <nav class="nav" aria-label="Primary navigation">
-        <a href="/" class="nav-link">Dashboard</a>
-        <a href="/upload" class="nav-link primary">New transcription</a>
-        <a href="/docs" class="nav-link">API docs</a>
+        {% if dashboard_active %}
+          <a
+            href="/"
+            class="nav-link is-active"
+            data-nav-link
+            aria-current="page">
+            Dashboard
+          </a>
+        {% else %}
+          <a
+            href="/"
+            class="nav-link"
+            data-nav-link>
+            Dashboard
+          </a>
+        {% endif %}
+
+        {% if upload_active %}
+          <a
+            href="/upload"
+            class="nav-link is-active"
+            data-nav-link
+            aria-current="page">
+            New transcription
+          </a>
+        {% else %}
+          <a
+            href="/upload"
+            class="nav-link"
+            data-nav-link>
+            New transcription
+          </a>
+        {% endif %}
+
+        {% if docs_active %}
+          <a
+            href="/docs"
+            class="nav-link is-active"
+            data-nav-link
+            aria-current="page">
+            API docs
+          </a>
+        {% else %}
+          <a
+            href="/docs"
+            class="nav-link"
+            data-nav-link>
+            API docs
+          </a>
+        {% endif %}
       </nav>
 
       <div class="sidebar-card">
@@ -40,21 +96,28 @@
       </div>
     </aside>
 
-    <main class="main">
+    <main class="main" id="mainContent" tabindex="-1">
       <header class="topbar">
         <div>
           <p class="eyebrow">Private local workspace</p>
           <h1>{% block page_title %}Dashboard{% endblock %}</h1>
         </div>
 
-        <a href="/upload" class="button button-primary">Upload file</a>
+        {% if not upload_active %}
+          <a
+            href="/upload"
+            class="button button-primary"
+            data-global-upload>
+            Upload file
+          </a>
+        {% endif %}
       </header>
 
       {% block content %}{% endblock %}
     </main>
   </div>
 
-  <script src="/static/js/app.js?v=runtime-readiness-v1" defer></script>
+  <script src="/static/js/app.js?v=ux-refinement-v1" defer></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

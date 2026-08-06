@@ -235,8 +235,13 @@ class EventTimeline {
     this.setText(this.progressValue, this.progressValueText(status, progress, percent));
 
     if (this.progressFill) {
-      this.progressFill.style.width = `${Math.max(0, Math.min(100, percent)).toFixed(1)}%`;
-      this.progressFill.parentElement?.setAttribute("aria-valuenow", String(Math.round(percent)));
+      const normalizedPercent = Math.max(0, Math.min(100, percent));
+
+      this.progressFill.style.transform = `scaleX(${normalizedPercent / 100})`;
+      this.progressFill.parentElement?.setAttribute(
+        "aria-valuenow",
+        String(Math.round(normalizedPercent))
+      );
     }
   }
 

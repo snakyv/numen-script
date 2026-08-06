@@ -735,6 +735,7 @@ class AppController {
 
     this.bindCopyButtons();
     this.bindReducedMotion();
+    this.bindNavigationState();
   }
 
   bindCopyButtons() {
@@ -763,6 +764,44 @@ class AppController {
   bindReducedMotion() {
     if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       document.documentElement.classList.add("reduced-motion");
+    }
+  }
+
+  bindNavigationState() {
+    const currentPath = window.location.pathname.replace(/\/+$/, "") || "/";
+
+    document.querySelectorAll("[data-nav-link]").forEach((link) => {
+      const linkPath =
+        new URL(link.href, window.location.origin).pathname.replace(/\/+$/, "") || "/";
+
+      const dashboardSection =
+        linkPath === "/" &&
+        (
+          currentPath === "/" ||
+          currentPath.startsWith("/jobs/") ||
+          currentPath.startsWith("/editor/")
+        );
+
+      const isActive =
+        dashboardSection ||
+        (
+          linkPath !== "/" &&
+          (currentPath === linkPath || currentPath.startsWith(`${linkPath}/`))
+        );
+
+      link.classList.toggle("is-active", isActive);
+
+      if (isActive) {
+        link.setAttribute("aria-current", "page");
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    });
+
+    const uploadButton = document.querySelector("[data-global-upload]");
+
+    if (uploadButton) {
+      uploadButton.hidden = currentPath === "/upload";
     }
   }
 }
