@@ -88,10 +88,7 @@ class WorkerSupervisor:
         logger: logging.Logger | None = None,
     ) -> None:
         self.config = config
-        self.worker_config = worker_config or WorkerConfig(
-            auto_recovery_enabled=config.worker_auto_recovery,
-            max_recovery_attempts=config.worker_max_recovery_attempts,
-        )
+        self.worker_config = worker_config or WorkerConfig.from_app_config(config)
         self.logger = logger or logging.getLogger(__name__)
         self._repository_factory = repository_factory or SQLiteJobRepository
         self._worker_factory = worker_factory or LocalTranscriptionWorker
@@ -170,11 +167,18 @@ class WorkerSupervisor:
     def stop(self, *, timeout_seconds: float | None = None) -> WorkerRuntimeSnapshot:
         """Drain the active job, stop polling, and close worker resources.
 
-        ``None`` waits for the current job to finish, which is the safe FastAPI
-        shutdown policy. A finite timeout is intended for diagnostics and tests;
-        if it expires, the worker remains alive in ``draining`` state.
+        ``None`` uses the configured bounded shutdown budget. In process-isolated
+        mode the supervisor hard-stops a child that exceeds that budget. An
+        explicit finite timeout remains diagnostic: on expiry the worker stays
+        alive in ``draining`` state so callers can inspect or wait again.
         """
 
+        enforce_bound = timeout_seconds is None
+        join_timeout = (
+            self.worker_config.shutdown_timeout_seconds
+            if timeout_seconds is None
+            else max(0.0, float(timeout_seconds))
+        )
         with self._lock:
             thread = self._thread
             worker = self._worker
@@ -187,7 +191,21 @@ class WorkerSupervisor:
             if worker is not None:
                 worker.request_stop()
 
-        thread.join(timeout=timeout_seconds)
+        thread.join(timeout=join_timeout)
+        if thread.is_alive() and enforce_bound and self.worker_config.process_isolation:
+            force_stop = getattr(worker, "force_stop_active_execution", None)
+            if callable(force_stop):
+                self.logger.warning(
+                    "Embedded worker exceeded graceful shutdown budget; stopping ML process."
+                )
+                force_stop()
+                thread.join(
+                    timeout=(
+                        2 * self.worker_config.terminate_timeout_seconds
+                        + self.worker_config.process_poll_interval_seconds
+                        + 1.0
+                    )
+                )
         return self.snapshot()
 
     def wait_until_stopped(self, timeout_seconds: float | None = None) -> bool:

@@ -462,6 +462,11 @@ class AppConfig:
     job_gc_pending_min_age_seconds: float
     worker_auto_recovery: bool
     worker_max_recovery_attempts: int
+    worker_process_isolation: bool
+    worker_process_poll_interval_seconds: float
+    worker_cancel_grace_seconds: float
+    worker_terminate_timeout_seconds: float
+    worker_shutdown_timeout_seconds: float
     adaptive_strategy: TranscriptionStrategy | None
     explicit_overrides: tuple[str, ...]
     benchmark_enabled: bool
@@ -610,6 +615,20 @@ class AppConfig:
             job_gc_pending_min_age_seconds=_env_float("JOB_GC_PENDING_MIN_AGE_SECONDS", 300.0),
             worker_auto_recovery=_env_bool("WORKER_AUTO_RECOVERY", True),
             worker_max_recovery_attempts=_env_int("WORKER_MAX_RECOVERY_ATTEMPTS", 2),
+            worker_process_isolation=_env_bool("WORKER_PROCESS_ISOLATION", True),
+            worker_process_poll_interval_seconds=_env_float(
+                "WORKER_PROCESS_POLL_INTERVAL_SECONDS",
+                0.25,
+            ),
+            worker_cancel_grace_seconds=_env_float("WORKER_CANCEL_GRACE_SECONDS", 5.0),
+            worker_terminate_timeout_seconds=_env_float(
+                "WORKER_TERMINATE_TIMEOUT_SECONDS",
+                5.0,
+            ),
+            worker_shutdown_timeout_seconds=_env_float(
+                "WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+                20.0,
+            ),
             adaptive_strategy=None,
             explicit_overrides=(),
             benchmark_enabled=_env_bool("BENCHMARK_ENABLED", False),
@@ -871,6 +890,30 @@ class AppConfig:
             raise ValueError("JOB_GC_PENDING_MIN_AGE_SECONDS must be >= 0.")
         if not 0 <= self.worker_max_recovery_attempts <= 10:
             raise ValueError("WORKER_MAX_RECOVERY_ATTEMPTS must be in range [0, 10].")
+        if not 0.05 <= self.worker_process_poll_interval_seconds <= 5.0:
+            raise ValueError(
+                "WORKER_PROCESS_POLL_INTERVAL_SECONDS must be in range [0.05, 5]."
+            )
+        if not 0.0 <= self.worker_cancel_grace_seconds <= 300.0:
+            raise ValueError("WORKER_CANCEL_GRACE_SECONDS must be in range [0, 300].")
+        if not 0.1 <= self.worker_terminate_timeout_seconds <= 60.0:
+            raise ValueError(
+                "WORKER_TERMINATE_TIMEOUT_SECONDS must be in range [0.1, 60]."
+            )
+        minimum_shutdown_timeout = (
+            self.worker_process_poll_interval_seconds
+            + self.worker_cancel_grace_seconds
+            + 2 * self.worker_terminate_timeout_seconds
+        )
+        if not 1.0 <= self.worker_shutdown_timeout_seconds <= 600.0:
+            raise ValueError("WORKER_SHUTDOWN_TIMEOUT_SECONDS must be in range [1, 600].")
+        if self.worker_process_isolation and (
+            self.worker_shutdown_timeout_seconds < minimum_shutdown_timeout
+        ):
+            raise ValueError(
+                "WORKER_SHUTDOWN_TIMEOUT_SECONDS must cover cancellation grace and both "
+                "terminate/kill waits, including the process poll interval."
+            )
         if self.benchmark_runs_per_case < 1:
             raise ValueError("BENCHMARK_RUNS_PER_CASE must be >= 1.")
         if self.max_upload_bytes < 1024 * 1024:

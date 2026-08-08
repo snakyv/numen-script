@@ -15,6 +15,7 @@ from app.storage.checkpoints import checkpoint_path, load_checkpoint
 from app.storage.manifest import ManifestStore, read_json
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_RECOVERABLE_INTERRUPTION_CODES = frozenset({"worker_lease_expired", "worker_shutdown"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +108,13 @@ def import_recovery_prefix(
 
     if source.job_id != expectations.job_id:
         raise RecoveryRejectedError("source_job_mismatch", "Recovery source belongs to another job.")
-    if source.interrupted_status != "failed" or source.interruption_error_code != "worker_lease_expired":
+    if (
+        source.interrupted_status != "failed"
+        or source.interruption_error_code not in _RECOVERABLE_INTERRUPTION_CODES
+    ):
         raise RecoveryRejectedError(
             "source_interruption_not_recoverable",
-            "Recovery source was not terminated by an expired worker lease.",
+            "Recovery source was not fenced by lease expiry or controlled worker shutdown.",
         )
     if not source.manifest_path.is_file():
         raise RecoveryRejectedError("source_manifest_missing", "Recovery manifest does not exist.")

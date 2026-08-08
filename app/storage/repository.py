@@ -346,6 +346,16 @@ class JobRepository(ABC):
     ) -> ResourceFallbackResult | None: ...
 
     @abstractmethod
+    def interrupt_run_for_shutdown(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        max_recovery_attempts: int,
+    ) -> WebJob | None: ...
+
+    @abstractmethod
     def finalize_cancellation(
         self,
         job_id: str,
@@ -1257,6 +1267,145 @@ class SQLiteJobRepository(JobRepository):
                 fallback_run_id=fallback_run_id,
                 fallback_step=next_step,
             )
+
+    def interrupt_run_for_shutdown(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        max_recovery_attempts: int,
+    ) -> WebJob | None:
+        """Fence a stopped child and atomically queue checkpoint recovery.
+
+        The caller may invoke this only after the isolated ML process has
+        exited, making ``finished_at`` the trusted last-write fence for recovery.
+        """
+
+        with self.session_factory.begin() as session:
+            try:
+                row, run = self._owned_active_run(session, job_id, run_id, worker_id)
+            except RuntimeError:
+                return None
+
+            now = utc_datetime()
+            if normalize_job_status(row.status) == JobStatus.CANCELLING:
+                require_transition(run.status, JobStatus.CANCELLED)
+                require_transition(row.status, JobStatus.CANCELLED)
+                run.status = JobStatus.CANCELLED.value
+                run.progress_stage = JobStatus.CANCELLED.value
+                run.progress_message = "Cancelled by user during worker shutdown"
+                run.finished_at = now
+                run.heartbeat_at = now
+                run.lease_expires_at = None
+                row.status = JobStatus.CANCELLED.value
+                row.progress_message = run.progress_message
+                row.error = None
+                row.updated_at = now
+                self._add_event_row(
+                    session,
+                    row,
+                    "cancelled",
+                    run.progress_message,
+                    run_id=run_id,
+                )
+                session.flush()
+                return self._job_from_row(session, row)
+
+            message = "Interrupted by controlled worker shutdown"
+            require_transition(run.status, JobStatus.FAILED)
+            require_transition(row.status, JobStatus.FAILED)
+            run.status = JobStatus.FAILED.value
+            run.progress_stage = JobStatus.FAILED.value
+            run.progress_message = message
+            run.error_code = "worker_shutdown"
+            run.error_message = message
+            run.finished_at = now
+            run.heartbeat_at = now
+            run.lease_expires_at = None
+            row.status = JobStatus.FAILED.value
+            row.progress_message = message
+            row.error = message
+            row.updated_at = now
+            self._add_event_row(session, row, "worker_shutdown", message, run_id=run_id)
+
+            prior_recoveries = int(
+                session.scalar(
+                    select(func.count(JobRunRow.id)).where(
+                        JobRunRow.job_id == job_id,
+                        JobRunRow.recovery_reason.is_not(None),
+                    )
+                )
+                or 0
+            )
+            if prior_recoveries >= max(0, int(max_recovery_attempts)):
+                session.flush()
+                return self._job_from_row(session, row)
+
+            attempt = (
+                int(
+                    session.scalar(
+                        select(func.coalesce(func.max(JobRunRow.attempt_number), 0)).where(
+                            JobRunRow.job_id == job_id
+                        )
+                    )
+                    or 0
+                )
+                + 1
+            )
+            recovery_run_id = _new_identifier()
+            recovery_message = f"Queued recovery attempt {attempt} after worker shutdown"
+            recovery_run = JobRunRow(
+                id=recovery_run_id,
+                job_id=job_id,
+                attempt_number=attempt,
+                status=JobStatus.QUEUED.value,
+                worker_id=None,
+                created_at=now,
+                claimed_at=None,
+                started_at=None,
+                finished_at=None,
+                heartbeat_at=None,
+                lease_expires_at=None,
+                progress_stage="recovering",
+                progress_percent=None,
+                progress_message=recovery_message,
+                error_code=None,
+                error_message=None,
+                resume_from_run_id=run_id,
+                recovery_reason="worker_shutdown",
+                reused_chunks=0,
+                reused_audio_seconds=0.0,
+                resumed_from_chunk=None,
+                fresh_start_reason=None,
+                fallback_from_run_id=run.fallback_from_run_id,
+                fallback_reason=run.fallback_reason,
+                fallback_step=run.fallback_step,
+                runtime_overrides=dict(run.runtime_overrides or {}),
+                resource_evidence=dict(run.resource_evidence or {}),
+            )
+            session.add(recovery_run)
+            session.flush()
+
+            require_transition(row.status, JobStatus.QUEUED)
+            row.status = JobStatus.QUEUED.value
+            row.active_run_id = recovery_run_id
+            row.final_result_artifact_id = None
+            row.segment_count = 0
+            row.progress_message = recovery_message
+            row.error = None
+            row.legacy_result = None
+            row.legacy_files = {}
+            row.updated_at = now
+            self._add_event_row(
+                session,
+                row,
+                "recovery_queued",
+                recovery_message,
+                run_id=recovery_run_id,
+            )
+            session.flush()
+            return self._job_from_row(session, row)
 
     def finalize_cancellation(
         self,
@@ -2564,6 +2713,118 @@ class InMemoryJobRepository(JobRepository):
             fallback_run_id=fallback_run_id,
             fallback_step=next_step,
         )
+
+    def interrupt_run_for_shutdown(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        worker_id: str,
+        max_recovery_attempts: int,
+    ) -> WebJob | None:
+        """Mirror the SQLite controlled-shutdown transition for tests."""
+
+        try:
+            job, run = self._owned_run(job_id, run_id, worker_id)
+        except RuntimeError:
+            return None
+
+        now = utc_now()
+        if normalize_job_status(job.status) == JobStatus.CANCELLING:
+            require_transition(run.status, JobStatus.CANCELLED)
+            require_transition(job.status, JobStatus.CANCELLED)
+            message = "Cancelled by user during worker shutdown"
+            self._replace_run(
+                job_id,
+                run_id,
+                status=JobStatus.CANCELLED.value,
+                progress_stage=JobStatus.CANCELLED.value,
+                progress_message=message,
+                finished_at=now,
+                heartbeat_at=now,
+                lease_expires_at=None,
+            )
+            job.status = JobStatus.CANCELLED.value
+            job.progress_message = message
+            job.error = None
+            job.updated_at = now
+            self.add_event(job_id, "cancelled", message)
+            return job
+
+        message = "Interrupted by controlled worker shutdown"
+        require_transition(run.status, JobStatus.FAILED)
+        require_transition(job.status, JobStatus.FAILED)
+        self._replace_run(
+            job_id,
+            run_id,
+            status=JobStatus.FAILED.value,
+            progress_stage=JobStatus.FAILED.value,
+            progress_message=message,
+            error_code="worker_shutdown",
+            error_message=message,
+            finished_at=now,
+            heartbeat_at=now,
+            lease_expires_at=None,
+        )
+        job.status = JobStatus.FAILED.value
+        job.progress_message = message
+        job.error = message
+        job.updated_at = now
+        self.add_event(job_id, "worker_shutdown", message)
+
+        prior_recoveries = sum(
+            1 for item in self._runs[job_id] if item.recovery_reason is not None
+        )
+        if prior_recoveries >= max(0, int(max_recovery_attempts)):
+            return job
+
+        attempt = max(item.attempt_number for item in self._runs[job_id]) + 1
+        recovery_run_id = _new_identifier()
+        recovery_message = f"Queued recovery attempt {attempt} after worker shutdown"
+        recovery_run = JobRun(
+            id=recovery_run_id,
+            job_id=job_id,
+            attempt_number=attempt,
+            status=JobStatus.QUEUED.value,
+            worker_id=None,
+            created_at=now,
+            claimed_at=None,
+            started_at=None,
+            finished_at=None,
+            heartbeat_at=None,
+            lease_expires_at=None,
+            progress_stage="recovering",
+            progress_percent=None,
+            progress_message=recovery_message,
+            error_code=None,
+            error_message=None,
+            resume_from_run_id=run_id,
+            recovery_reason="worker_shutdown",
+            fallback_from_run_id=run.fallback_from_run_id,
+            fallback_reason=run.fallback_reason,
+            fallback_step=run.fallback_step,
+            runtime_overrides=dict(run.runtime_overrides),
+            resource_evidence=dict(run.resource_evidence),
+        )
+        self._runs[job_id].append(recovery_run)
+        self._artifacts[(job_id, recovery_run_id)] = []
+
+        require_transition(job.status, JobStatus.QUEUED)
+        job.status = JobStatus.QUEUED.value
+        job.active_run_id = recovery_run_id
+        job.attempt_number = attempt
+        job.worker_id = None
+        job.heartbeat_at = None
+        job.lease_expires_at = None
+        job.active_run = recovery_run
+        job.artifacts = []
+        job.result = None
+        job.files = {}
+        job.error = None
+        job.progress_message = recovery_message
+        job.updated_at = now
+        self.add_event(job_id, "recovery_queued", recovery_message)
+        return job
 
     def finalize_cancellation(
         self,

@@ -827,8 +827,21 @@ def test_checkpoint_identity_and_cross_chunk_timeline_are_verified(tmp_path: Pat
     }
 
 
-def test_only_lease_expiry_is_accepted_as_recovery_source(tmp_path: Path) -> None:
+def test_only_fenced_worker_interruptions_are_accepted_as_recovery_sources(
+    tmp_path: Path,
+) -> None:
     source, expectations, _checkpoints, _manifest = _recovery_fixture(tmp_path)
+    controlled_shutdown = replace(
+        source,
+        interruption_error_code="worker_shutdown",
+    )
+    imported = import_recovery_prefix(
+        controlled_shutdown,
+        target_checkpoints_dir=tmp_path / "shutdown-target",
+        expectations=expectations,
+    )
+    assert imported.reused_chunks == 2
+
     source = replace(
         source,
         interruption_error_code="ASRError",

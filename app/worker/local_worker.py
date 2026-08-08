@@ -23,10 +23,20 @@ from app.core.runtime import detect_runtime_resources
 from app.media.file_utils import output_directory_name, validate_input_file
 from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 from app.pipeline.recovery import RecoveryReport, RecoverySource
-from app.planning import ResolvedExecutionPlan, execution_plan_to_dict
+from app.planning import ResolvedExecutionPlan, execution_plan_from_dict, execution_plan_to_dict
 from app.storage.artifact_store import ArtifactStore
 from app.storage.repository import JobRepository, SQLiteJobRepository, WebJob
 from app.ui.logger import setup_logger
+from app.worker.process_executor import (
+    ExecutionAbortReason,
+    ProcessExecutionAborted,
+    ProcessExecutionRequest,
+    ProcessTerminationError,
+    ProcessTranscriptionExecutor,
+    RemotePipelineError,
+    TranscriptionExecutionOutput,
+    process_result_path,
+)
 
 
 def _default_worker_id() -> str:
@@ -47,7 +57,28 @@ class WorkerConfig:
     stale_scan_interval_seconds: float = 60.0
     auto_recovery_enabled: bool = True
     max_recovery_attempts: int = 2
+    process_isolation: bool = False
+    process_poll_interval_seconds: float = 0.25
+    cancellation_grace_seconds: float = 5.0
+    terminate_timeout_seconds: float = 5.0
+    shutdown_timeout_seconds: float = 20.0
     once: bool = False
+
+    @classmethod
+    def from_app_config(cls, config: AppConfig, **overrides: Any) -> WorkerConfig:
+        """Build production worker settings from validated application config."""
+
+        values: dict[str, Any] = {
+            "auto_recovery_enabled": config.worker_auto_recovery,
+            "max_recovery_attempts": config.worker_max_recovery_attempts,
+            "process_isolation": config.worker_process_isolation,
+            "process_poll_interval_seconds": config.worker_process_poll_interval_seconds,
+            "cancellation_grace_seconds": config.worker_cancel_grace_seconds,
+            "terminate_timeout_seconds": config.worker_terminate_timeout_seconds,
+            "shutdown_timeout_seconds": config.worker_shutdown_timeout_seconds,
+        }
+        values.update(overrides)
+        return cls(**values)
 
 
 class _RunHeartbeat:
@@ -141,10 +172,13 @@ class LocalTranscriptionWorker:
         artifact_store: ArtifactStore | None = None,
         worker_config: WorkerConfig | None = None,
         logger: logging.Logger | None = None,
+        process_executor: ProcessTranscriptionExecutor | None = None,
     ) -> None:
         self.base_config = base_config
         self.repository = repository
         self.artifact_store = artifact_store or ArtifactStore.from_database_path(base_config.job_db_path)
+        # Direct construction remains an inline-compatible low-level API for
+        # tests and embedders. Production entry points use ``from_app_config``.
         self.worker_config = worker_config or WorkerConfig()
         self.logger = logger or setup_logger(
             base_config.log_dir,
@@ -154,6 +188,7 @@ class LocalTranscriptionWorker:
         self._lifecycle_lock = threading.RLock()
         self._current_job_id: str | None = None
         self._last_stale_scan_monotonic = 0.0
+        self._process_executor = process_executor
 
     @classmethod
     def from_config(
@@ -168,14 +203,22 @@ class LocalTranscriptionWorker:
             base_config=config,
             repository=repository,
             artifact_store=artifact_store,
-            worker_config=worker_config,
+            worker_config=worker_config or WorkerConfig.from_app_config(config),
         )
 
     def request_stop(self) -> None:
-        """Ask the polling loop to stop after the current job or sleep cycle."""
+        """Ask the polling loop and an active isolated pipeline to stop."""
 
         with self._lifecycle_lock:
             self._stop_event.set()
+
+    def force_stop_active_execution(self) -> None:
+        """Hard-stop the isolated ML process after supervisor timeout."""
+
+        with self._lifecycle_lock:
+            executor = self._process_executor
+        if executor is not None:
+            executor.force_stop(ExecutionAbortReason.WORKER_SHUTDOWN)
 
     @property
     def stop_requested(self) -> bool:
@@ -212,16 +255,18 @@ class LocalTranscriptionWorker:
             self.worker_config.poll_interval_seconds,
         )
 
-        while not self._stop_event.is_set():
-            processed = self.run_once()
+        try:
+            while not self._stop_event.is_set():
+                processed = self.run_once()
 
-            if self.worker_config.once:
-                break
+                if self.worker_config.once:
+                    break
 
-            if not processed:
-                self._stop_event.wait(max(0.1, self.worker_config.poll_interval_seconds))
-
-        self.logger.info("Worker stopped: id=%s", self.worker_config.worker_id)
+                if not processed:
+                    self._stop_event.wait(max(0.1, self.worker_config.poll_interval_seconds))
+        finally:
+            self._close_process_executor()
+            self.logger.info("Worker stopped: id=%s", self.worker_config.worker_id)
 
     def run_once(self) -> bool:
         """Claim and process a single queued job.
@@ -283,6 +328,7 @@ class LocalTranscriptionWorker:
         )
         job_config: AppConfig | None = None
         transcriber: LocalTranscriber | None = None
+        execution_runtime: RuntimeSettings | None = None
 
         try:
             with heartbeat:
@@ -305,49 +351,7 @@ class LocalTranscriptionWorker:
                 self._ensure_run_owned(job.id, run_id, heartbeat, boundary="input_validated")
 
                 job_config = self._build_job_config(job, run_id)
-                job_logger = setup_logger(job_config.log_dir, privacy_mode=job_config.privacy_mode)
                 recovery_source = self._build_recovery_source(job, input_path)
-                transcriber_kwargs = {
-                    "event_callback": lambda stage, message: self._record_pipeline_event(
-                        job.id,
-                        run_id,
-                        stage,
-                        message,
-                        heartbeat,
-                    ),
-                    "plan_callback": lambda plan: self._persist_execution_plan(
-                        job.id,
-                        run_id,
-                        plan,
-                        heartbeat,
-                    ),
-                    "execution_id": run_id,
-                }
-                if self._transcriber_accepts("job_id"):
-                    transcriber_kwargs["job_id"] = job.id
-                if self._transcriber_accepts("cancellation_check"):
-                    transcriber_kwargs["cancellation_check"] = lambda: self._job_was_cancelled(job.id)
-                if self._transcriber_accepts("ownership_check"):
-                    transcriber_kwargs["ownership_check"] = lambda: self._run_is_owned(
-                        job.id,
-                        run_id,
-                        heartbeat,
-                    )
-                if recovery_source is not None and self._transcriber_accepts("recovery_source"):
-                    transcriber_kwargs["recovery_source"] = recovery_source
-                if recovery_source is not None and self._transcriber_accepts("recovery_callback"):
-                    transcriber_kwargs["recovery_callback"] = lambda report: self._record_recovery_outcome(
-                        job.id,
-                        run_id,
-                        report,
-                        heartbeat,
-                    )
-                transcriber = LocalTranscriber(
-                    job_config,
-                    job_logger,
-                    **transcriber_kwargs,
-                )
-
                 if self._job_was_cancelled(job.id):
                     self._finalize_cancellation(job.id, run_id)
                     return
@@ -358,7 +362,90 @@ class LocalTranscriptionWorker:
                     "processing",
                     "Running transcription pipeline...",
                 )
-                result, saved = transcriber.transcribe_file(input_path)
+                if self.worker_config.process_isolation:
+                    execution = self._execute_isolated_pipeline(
+                        job=job,
+                        run_id=run_id,
+                        input_path=input_path,
+                        job_config=job_config,
+                        recovery_source=recovery_source,
+                        heartbeat=heartbeat,
+                    )
+                    execution_runtime = execution.runtime
+                else:
+                    job_logger = setup_logger(
+                        job_config.log_dir,
+                        privacy_mode=job_config.privacy_mode,
+                    )
+                    transcriber_kwargs = {
+                        "event_callback": lambda stage, message: self._record_pipeline_event(
+                            job.id,
+                            run_id,
+                            stage,
+                            message,
+                            heartbeat,
+                        ),
+                        "plan_callback": lambda plan: self._persist_execution_plan(
+                            job.id,
+                            run_id,
+                            plan,
+                            heartbeat,
+                        ),
+                        "execution_id": run_id,
+                    }
+                    if self._transcriber_accepts("job_id"):
+                        transcriber_kwargs["job_id"] = job.id
+                    if self._transcriber_accepts("cancellation_check"):
+                        transcriber_kwargs["cancellation_check"] = (
+                            lambda: self._job_was_cancelled(job.id)
+                        )
+                    if self._transcriber_accepts("ownership_check"):
+                        transcriber_kwargs["ownership_check"] = lambda: self._run_is_owned(
+                            job.id,
+                            run_id,
+                            heartbeat,
+                        )
+                    if recovery_source is not None and self._transcriber_accepts(
+                        "recovery_source"
+                    ):
+                        transcriber_kwargs["recovery_source"] = recovery_source
+                    if recovery_source is not None and self._transcriber_accepts(
+                        "recovery_callback"
+                    ):
+                        transcriber_kwargs["recovery_callback"] = (
+                            lambda report: self._record_recovery_outcome(
+                                job.id,
+                                run_id,
+                                report,
+                                heartbeat,
+                            )
+                        )
+                    transcriber = LocalTranscriber(
+                        job_config,
+                        job_logger,
+                        **transcriber_kwargs,
+                    )
+                    result, saved = transcriber.transcribe_file(input_path)
+                    transcriber_runtime = getattr(transcriber, "runtime", None)
+                    telemetry = result.pipeline_telemetry
+                    execution = TranscriptionExecutionOutput(
+                        result_payload=result.to_dict(),
+                        exported_files={kind: Path(path) for kind, path in saved.items()},
+                        profile_name=result.profile_name,
+                        detected_language=result.detected_language,
+                        device=result.device,
+                        settings=result.settings,
+                        execution_time=(
+                            telemetry.processing_seconds
+                            if telemetry is not None
+                            else round(time.perf_counter() - started, 4)
+                        ),
+                        chunks_processed=(
+                            telemetry.chunk_count if telemetry is not None else None
+                        ),
+                        runtime=transcriber_runtime,
+                    )
+                    execution_runtime = transcriber_runtime
                 self._ensure_run_owned(job.id, run_id, heartbeat, boundary="pipeline_returned")
 
                 if self._job_was_cancelled(job.id):
@@ -376,13 +463,6 @@ class LocalTranscriptionWorker:
                     "exporting",
                     "Saving transcript results and export metadata.",
                 )
-                telemetry = result.pipeline_telemetry
-                execution_time = (
-                    telemetry.processing_seconds
-                    if telemetry is not None
-                    else round(time.perf_counter() - started, 4)
-                )
-                chunks_processed = telemetry.chunk_count if telemetry is not None else None
                 self._ensure_run_owned(
                     job.id,
                     run_id,
@@ -391,8 +471,8 @@ class LocalTranscriptionWorker:
                 )
                 published = self.artifact_store.publish_transcription_records(
                     job.id,
-                    result_payload=result.to_dict(),
-                    exported_files=saved,
+                    result_payload=execution.result_payload,
+                    exported_files=execution.exported_files,
                     run_id=run_id,
                 )
                 self._ensure_run_owned(
@@ -402,8 +482,8 @@ class LocalTranscriptionWorker:
                     boundary="after_result_publication",
                 )
                 export_records = dict(published.exports)
-                segmentation_payload = result.settings.get("segmentation_report")
-                repair_payload = result.settings.get("repair_report")
+                segmentation_payload = execution.settings.get("segmentation_report")
+                repair_payload = execution.settings.get("repair_report")
                 if "segmentation_report" not in export_records and isinstance(segmentation_payload, dict):
                     self._ensure_run_owned(
                         job.id,
@@ -442,13 +522,13 @@ class LocalTranscriptionWorker:
                     result_record=published.result,
                     export_records=export_records,
                     segment_count=published.segment_count,
-                    profile=result.profile_name,
-                    language=result.detected_language,
-                    device=result.device,
-                    engine=result.settings.get("engine", job_config.engine or "profile"),
-                    settings=result.settings,
-                    execution_time=execution_time,
-                    chunks_processed=chunks_processed,
+                    profile=execution.profile_name,
+                    language=execution.detected_language,
+                    device=execution.device,
+                    engine=execution.settings.get("engine", job_config.engine or "profile"),
+                    settings=execution.settings,
+                    execution_time=execution.execution_time,
+                    chunks_processed=execution.chunks_processed,
                 )
                 if completed.active_run_id != run_id or completed.status != "completed":
                     raise PipelineOwnershipLostError(
@@ -458,9 +538,20 @@ class LocalTranscriptionWorker:
                     "Job completed: id=%s run_id=%s execution_time=%.2fs",
                     job.id,
                     run_id,
-                    execution_time or 0.0,
+                    execution.execution_time or 0.0,
                 )
 
+        except ProcessTerminationError as exc:
+            self.logger.critical(
+                "ML process termination was not confirmed; leaving run leased for safe "
+                "expiry: id=%s run_id=%s pid=%s",
+                job.id,
+                run_id,
+                exc.process_id,
+            )
+            raise
+        except ProcessExecutionAborted as exc:
+            self._handle_isolated_abort(job, run_id, heartbeat, exc.reason)
         except PipelineOwnershipLostError as exc:
             self.logger.warning(
                 "Fenced worker abandoned revoked run: id=%s run_id=%s reason=%s",
@@ -498,12 +589,25 @@ class LocalTranscriptionWorker:
             tb = traceback.format_exc()
             self.logger.error("Job failed: id=%s run_id=%s error=%s", job.id, run_id, exc)
             self.logger.debug("Job traceback: id=%s run_id=%s\n%s", job.id, run_id, tb)
+            if isinstance(exc, RemotePipelineError) and exc.remote_traceback:
+                self.logger.debug(
+                    "Isolated pipeline traceback: id=%s run_id=%s\n%s",
+                    job.id,
+                    run_id,
+                    exc.remote_traceback,
+                )
             if self._handle_resource_failure(
                 job,
                 run_id,
                 exc,
                 job_config=job_config,
-                runtime=None if transcriber is None else transcriber.runtime,
+                runtime=(
+                    execution_runtime
+                    if execution_runtime is not None
+                    else None
+                    if transcriber is None
+                    else getattr(transcriber, "runtime", None)
+                ),
             ):
                 return
             failed = self.repository.fail_run(
@@ -521,6 +625,189 @@ class LocalTranscriptionWorker:
                 )
         finally:
             release_torch_memory(self.logger, reason="worker_job_finished")
+
+    def _execute_isolated_pipeline(
+        self,
+        *,
+        job: WebJob,
+        run_id: str,
+        input_path: Path,
+        job_config: AppConfig,
+        recovery_source: RecoverySource | None,
+        heartbeat: _RunHeartbeat,
+    ) -> TranscriptionExecutionOutput:
+        executor = self._get_process_executor()
+        request = ProcessExecutionRequest(
+            config=job_config,
+            input_path=input_path,
+            job_id=job.id,
+            run_id=run_id,
+            recovery_source=recovery_source,
+            result_path=process_result_path(job_config),
+        )
+        return executor.execute(
+            request,
+            event_callback=lambda stage, message: self._record_pipeline_event(
+                job.id,
+                run_id,
+                stage,
+                message,
+                heartbeat,
+            ),
+            plan_callback=lambda payload: self._persist_execution_plan_payload(
+                job.id,
+                run_id,
+                payload,
+                heartbeat,
+            ),
+            recovery_callback=lambda payload: self._record_recovery_payload(
+                job.id,
+                run_id,
+                payload,
+                heartbeat,
+            ),
+            abort_check=lambda: self._isolated_abort_reason(job.id, run_id, heartbeat),
+        )
+
+    def _get_process_executor(self) -> ProcessTranscriptionExecutor:
+        with self._lifecycle_lock:
+            if self._process_executor is None:
+                self._process_executor = ProcessTranscriptionExecutor(
+                    poll_interval_seconds=self.worker_config.process_poll_interval_seconds,
+                    cancellation_grace_seconds=self.worker_config.cancellation_grace_seconds,
+                    terminate_timeout_seconds=self.worker_config.terminate_timeout_seconds,
+                    logger=self.logger,
+                )
+            return self._process_executor
+
+    def _close_process_executor(self) -> None:
+        with self._lifecycle_lock:
+            executor = self._process_executor
+        if executor is not None:
+            executor.close()
+
+    def _isolated_abort_reason(
+        self,
+        job_id: str,
+        run_id: str,
+        heartbeat: _RunHeartbeat,
+    ) -> ExecutionAbortReason | None:
+        if heartbeat.ownership_lost:
+            return ExecutionAbortReason.OWNERSHIP_LOST
+        try:
+            current = self.repository.get(job_id)
+        except Exception:
+            self.logger.exception("Failed to inspect active run state: job_id=%s", job_id)
+            return (
+                ExecutionAbortReason.WORKER_SHUTDOWN
+                if self._stop_event.is_set()
+                else None
+            )
+
+        if (
+            current is None
+            or current.active_run_id != run_id
+            or current.worker_id != self.worker_config.worker_id
+        ):
+            return ExecutionAbortReason.OWNERSHIP_LOST
+        if current.status in {"cancelling", "cancelled", "pending_deletion"}:
+            return ExecutionAbortReason.USER_CANCELLED
+        if self._stop_event.is_set():
+            return ExecutionAbortReason.WORKER_SHUTDOWN
+        if current.status != "running":
+            return ExecutionAbortReason.OWNERSHIP_LOST
+        return None
+
+    def _handle_isolated_abort(
+        self,
+        job: WebJob,
+        run_id: str,
+        heartbeat: _RunHeartbeat,
+        reason: ExecutionAbortReason,
+    ) -> None:
+        if reason == ExecutionAbortReason.USER_CANCELLED:
+            if self._run_is_owned(job.id, run_id, heartbeat):
+                self._finalize_cancellation(job.id, run_id)
+            else:
+                self.logger.warning(
+                    "Cancellation was fenced out: id=%s run_id=%s",
+                    job.id,
+                    run_id,
+                )
+            return
+        if reason == ExecutionAbortReason.OWNERSHIP_LOST:
+            self.logger.warning(
+                "Stopped isolated pipeline after ownership loss: id=%s run_id=%s",
+                job.id,
+                run_id,
+            )
+            return
+
+        interrupted = self.repository.interrupt_run_for_shutdown(
+            job.id,
+            run_id,
+            worker_id=self.worker_config.worker_id,
+            max_recovery_attempts=(
+                self.worker_config.max_recovery_attempts
+                if self.worker_config.auto_recovery_enabled
+                else 0
+            ),
+        )
+        if interrupted is None:
+            self.logger.warning(
+                "Worker shutdown transition was fenced out: id=%s run_id=%s",
+                job.id,
+                run_id,
+            )
+        elif interrupted.status == "queued":
+            self.logger.info(
+                "Queued checkpoint recovery after worker shutdown: id=%s source_run=%s "
+                "recovery_run=%s",
+                job.id,
+                run_id,
+                interrupted.active_run_id,
+            )
+        else:
+            self.logger.info(
+                "Stopped run during worker shutdown: id=%s run_id=%s status=%s",
+                job.id,
+                run_id,
+                interrupted.status,
+            )
+
+    def _persist_execution_plan_payload(
+        self,
+        job_id: str,
+        run_id: str,
+        payload: dict[str, Any],
+        heartbeat: _RunHeartbeat,
+    ) -> None:
+        plan = execution_plan_from_dict(payload, verify_hash=True)
+        self._persist_execution_plan(job_id, run_id, plan, heartbeat)
+
+    def _record_recovery_payload(
+        self,
+        job_id: str,
+        run_id: str,
+        payload: dict[str, Any],
+        heartbeat: _RunHeartbeat,
+    ) -> None:
+        report = RecoveryReport(
+            source_run_id=str(payload["source_run_id"]),
+            reused_chunks=int(payload["reused_chunks"]),
+            reused_audio_seconds=float(payload["reused_audio_seconds"]),
+            resumed_from_chunk=(
+                None
+                if payload.get("resumed_from_chunk") is None
+                else int(payload["resumed_from_chunk"])
+            ),
+            fresh_start_reason=(
+                None
+                if payload.get("fresh_start_reason") is None
+                else str(payload["fresh_start_reason"])
+            ),
+        )
+        self._record_recovery_outcome(job_id, run_id, report, heartbeat)
 
     def _handle_resource_failure(
         self,
@@ -934,12 +1221,11 @@ def run_local_worker(
 
     worker = LocalTranscriptionWorker.from_config(
         config,
-        worker_config=WorkerConfig(
+        worker_config=WorkerConfig.from_app_config(
+            config,
             worker_id=worker_id or _default_worker_id(),
             poll_interval_seconds=poll_interval_seconds,
             stale_job_timeout_seconds=stale_job_timeout_seconds,
-            auto_recovery_enabled=config.worker_auto_recovery,
-            max_recovery_attempts=config.worker_max_recovery_attempts,
             once=once,
         ),
     )
