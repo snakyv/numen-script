@@ -20,6 +20,7 @@ from app.asr.model_manager import FasterWhisperModelKey, FasterWhisperModelManag
 from app.asr.resource_policy import ResourceAdmissionPolicy
 from app.core.config import AppConfig
 from app.core.models import AudioQualityReport, HardwareResources, RuntimeSettings
+from app.ml.residency import GpuSlotUnavailableError, ModelAdmissionError
 from app.planning import ExecutionPlanner, execution_plan_from_dict, execution_plan_to_dict
 
 
@@ -115,6 +116,25 @@ def test_low_free_vram_changes_batched_runtime_decision() -> None:
     assert available.effective_runtime.batch_size == 8
 
 
+def test_admission_accounts_for_enabled_enrichment_peak() -> None:
+    runtime = _runtime(model="small", engine="standard", batch=1)
+    hardware = _hardware(total=8192, free=7168)
+    policy = ResourceAdmissionPolicy()
+
+    asr_only = policy.estimate(runtime, hardware=hardware, config=_config())
+    enriched = policy.estimate(
+        runtime,
+        hardware=hardware,
+        config=_config(diarize=True, align_words=True),
+    )
+
+    assert asr_only.asr_peak_mb == enriched.asr_peak_mb
+    assert enriched.enrichment_peak_mb is not None
+    assert enriched.enrichment_peak_mb > enriched.asr_peak_mb
+    assert enriched.pipeline_peak_mb == enriched.enrichment_peak_mb
+    assert enriched.required_vram_mb > asr_only.required_vram_mb
+
+
 def test_unknown_vram_uses_conservative_cuda_runtime() -> None:
     decision = ResourceAdmissionPolicy().admit(
         _runtime(),
@@ -162,6 +182,8 @@ def test_resource_configuration_rejects_unbounded_fallback_policy() -> None:
         _config(resource_fallback_max_attempts=6).validate()
     with pytest.raises(ValueError, match="RESOURCE_VRAM_HEADROOM_RATIO"):
         _config(resource_vram_headroom_ratio=0.75).validate()
+    with pytest.raises(ValueError, match="GPU_SLOT_LOCK_TIMEOUT_SECONDS"):
+        _config(gpu_slot_lock_timeout_seconds=0.0).validate()
 
 
 def test_confirmed_oom_chooses_strictly_lower_memory_candidate() -> None:
@@ -223,6 +245,16 @@ def test_ctranslate_cuda_oom_wording_is_resource_retryable() -> None:
     )
 
     assert isinstance(classified, CudaOutOfMemoryError)
+
+
+def test_residency_failures_have_stable_non_retryable_classification() -> None:
+    busy = classify_asr_failure(GpuSlotUnavailableError("GPU is owned"))
+    budget = classify_asr_failure(ModelAdmissionError("lease is active"))
+
+    assert busy is not None
+    assert busy.error_code == "cuda_runtime_unavailable"
+    assert busy.resource_fallback_eligible is False
+    assert isinstance(budget, ResourceConfigurationError)
 
 
 def test_host_memory_failure_is_typed_but_not_gpu_retryable() -> None:

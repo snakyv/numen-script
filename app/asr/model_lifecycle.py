@@ -231,11 +231,8 @@ class ASRRuntimeService:
                     config=self.config,
                 )
                 effective = decision.effective_runtime
-                self.model_manager.configure(
-                    max_items=self.config.model_cache_max_items,
-                    logger=self.logger,
-                )
-                self.model_manager.get_model(
+                self.model_manager.configure_from_app(self.config, self.logger)
+                self.model_manager.preload_model(
                     settings=effective,
                     cpu_threads=self.config.cpu_threads,
                     num_workers=self.config.num_workers,

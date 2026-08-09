@@ -83,6 +83,7 @@ class DiarizationExecutor:
         transcriber = self.transcriber
         transcriber._ensure_plan_ready()
         assert transcriber.execution_plan is not None
+        assert transcriber.runtime is not None
         source_segments = clone_segments(segments)
         if not transcriber.execution_plan.enrichment.diarization:
             return DiarizationArtifact(
@@ -94,7 +95,11 @@ class DiarizationExecutor:
         transcriber._emit_event("diarization", "Starting speaker diarization with pyannote.")
         try:
             with heavy_allocation_guard(transcriber.logger, reason="diarization stage"):
-                diarizer = PyannoteDiarizer(transcriber.config.hf_token, logger=transcriber.logger)
+                diarizer = PyannoteDiarizer(
+                    transcriber.config.hf_token,
+                    logger=transcriber.logger,
+                    device=transcriber.runtime.device,
+                )
                 turns = diarizer.diarize(
                     source_audio,
                     min_speakers=transcriber.execution_plan.enrichment.min_speakers,

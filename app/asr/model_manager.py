@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -20,10 +19,20 @@ from app.asr.model_source import (
     public_model_revision,
     resolve_faster_whisper_model_source,
 )
+from app.asr.resource_policy import ResourceAdmissionPolicy
 from app.core.config import AppConfig
 from app.core.exceptions import ASRError
 from app.core.models import RuntimeSettings
 from app.core.resource_manager import heavy_allocation_guard, release_torch_memory
+from app.ml.residency import (
+    ModelLease,
+    ModelResidencyManager,
+    ModelSpec,
+    configure_global_model_residency,
+    get_global_model_residency,
+)
+
+_BACKEND = "faster-whisper"
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +81,11 @@ class ModelManagerSnapshot:
     last_ready_at: str | None
     last_error_code: str | None
     last_error_message: str | None
+    owner_pid: int | None
+    resident_estimated_mb: int
+    free_vram_mb: int | None
+    evictions: int
+    admission_failures: int
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,23 +101,37 @@ class ModelManagerSnapshot:
             "last_ready_at": self.last_ready_at,
             "last_error_code": self.last_error_code,
             "last_error_message": self.last_error_message,
+            "owner_pid": self.owner_pid,
+            "resident_estimated_mb": self.resident_estimated_mb,
+            "free_vram_mb": self.free_vram_mb,
+            "evictions": self.evictions,
+            "admission_failures": self.admission_failures,
         }
 
 
 class FasterWhisperModelManager:
-    """Process-local LRU cache for heavy Faster-Whisper model objects.
+    """ASR lifecycle adapter over the process-wide model residency manager.
 
     The worker creates a new LocalTranscriber for each job, but the underlying
     WhisperModel is immutable for a fixed model/device/compute configuration and
     can safely be reused. Decode-time options such as language, beam_size and VAD
     remain on the lightweight FasterWhisperEngine wrapper, so sharing the model
-    does not leak per-job decoding policy across tasks.
+    does not leak per-job decoding policy across tasks. CUDA capacity and
+    eviction are shared with WhisperX and PyAnnote rather than owned here.
     """
 
-    def __init__(self, *, max_items: int = 2) -> None:
+    def __init__(
+        self,
+        *,
+        max_items: int = 2,
+        residency_manager: ModelResidencyManager | None = None,
+    ) -> None:
         self.max_items = max(1, int(max_items))
-        self._lock = threading.RLock()
-        self._cache: OrderedDict[FasterWhisperModelKey, Any] = OrderedDict()
+        self._residency = residency_manager or ModelResidencyManager(
+            max_cpu_items=self.max_items,
+            max_cuda_items=1,
+            reserve_mb=0,
+        )
         # Readiness probes must never wait behind a multi-minute model download.
         # Operational state therefore uses a lock independent from the cache.
         self._status_lock = threading.Lock()
@@ -128,6 +156,31 @@ class FasterWhisperModelManager:
         num_workers: int,
         logger: logging.Logger,
     ) -> Any:
+        """Compatibility API for callers that do not retain a runtime engine.
+
+        Production inference uses :meth:`acquire_model` and keeps its lease for
+        the complete ASR stage. Returning an unleased object here is retained for
+        doctor/tests and must not be used by new inference code.
+        """
+
+        lease = self.acquire_model(
+            settings=settings,
+            cpu_threads=cpu_threads,
+            num_workers=num_workers,
+            logger=logger,
+        )
+        model = lease.value
+        lease.release()
+        return model
+
+    def acquire_model(
+        self,
+        *,
+        settings: RuntimeSettings,
+        cpu_threads: int,
+        num_workers: int,
+        logger: logging.Logger,
+    ) -> ModelLease[Any]:
         source_started = time.perf_counter()
         try:
             source = resolve_faster_whisper_model_source(settings.model_size)
@@ -145,89 +198,142 @@ class FasterWhisperModelManager:
             cpu_threads=max(0, int(cpu_threads)),
             num_workers=max(0, int(num_workers)),
         )
+        spec = ModelSpec(
+            backend=_BACKEND,
+            identity=key,
+            device=key.device,
+            estimated_mb=ResourceAdmissionPolicy.model_residency_mb(settings),
+            public_identity=key.public_identity(),
+        )
+        load_started = time.perf_counter()
 
-        # Serialize cache misses and native model construction. The current
-        # local worker is single-job, but this prevents duplicate heavyweight
-        # loads if API/CLI callers use the manager concurrently in the future.
-        with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                self._cache.move_to_end(key)
-                self._record_cache_hit(
-                    key,
-                    source_resolution_seconds=source_resolution_seconds,
-                )
-                logger.info(
-                    "Reusing cached Faster-Whisper model: model=%s device=%s compute=%s",
-                    key.model_size,
-                    key.device,
-                    key.compute_type,
-                )
-                return cached
-
-            # GPU allocators cannot honor an LRU limit if eviction happens only
-            # after the new allocation. Keep at most one distinct CUDA model
-            # resident and make room before construction, including max_items=1.
-            if key.device == "cuda":
-                self._evict_keys_locked(
-                    [cached_key for cached_key in self._cache if cached_key.device == "cuda"],
-                    logger,
-                    reason="cuda_model_switch",
-                )
-            while len(self._cache) >= self.max_items:
-                self._evict_oldest_locked(logger, reason="model_cache_capacity")
-
+        def record_loading() -> None:
+            nonlocal load_started
+            load_started = time.perf_counter()
             self._record_loading(
                 key,
                 source_resolution_seconds=source_resolution_seconds,
             )
-            started = time.perf_counter()
-            try:
-                model = self._load_model(key, logger)
-            except Exception as exc:
-                self._record_load_failure(
-                    key,
-                    exc,
-                    elapsed_seconds=time.perf_counter() - started,
-                )
-                raise
-            self._cache[key] = model
-            self._cache.move_to_end(key)
+
+        try:
+            lease = self._residency.acquire(
+                spec,
+                loader=lambda: self._load_model(key, logger),
+                on_load_start=record_loading,
+            )
+        except Exception as exc:
+            self._record_load_failure(
+                key,
+                exc,
+                elapsed_seconds=time.perf_counter() - load_started,
+            )
+            raise
+
+        if lease.cache_hit:
+            self._record_cache_hit(
+                key,
+                source_resolution_seconds=source_resolution_seconds,
+            )
+            logger.info(
+                "Reusing cached Faster-Whisper model: model=%s device=%s compute=%s",
+                key.model_size,
+                key.device,
+                key.compute_type,
+            )
+        else:
             self._record_load_success(
                 key,
-                elapsed_seconds=time.perf_counter() - started,
+                elapsed_seconds=lease.load_seconds or 0.0,
             )
-            return model
+        return lease
 
-    def configure(self, *, max_items: int, logger: logging.Logger | None = None) -> None:
+    def preload_model(
+        self,
+        *,
+        settings: RuntimeSettings,
+        cpu_threads: int,
+        num_workers: int,
+        logger: logging.Logger,
+    ) -> None:
+        lease = self.acquire_model(
+            settings=settings,
+            cpu_threads=cpu_threads,
+            num_workers=num_workers,
+            logger=logger,
+        )
+        lease.release()
+
+    def configure(
+        self,
+        *,
+        max_items: int,
+        reserve_mb: int | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
         """Apply a new capacity immediately instead of waiting for another miss."""
 
-        with self._lock:
-            self.max_items = max(1, int(max_items))
-            while len(self._cache) > self.max_items:
-                self._evict_oldest_locked(logger, reason="model_cache_reconfigured")
+        self.max_items = max(1, int(max_items))
+        self._residency.configure(
+            max_cpu_items=self.max_items,
+            max_cuda_items=1,
+            reserve_mb=(
+                self._residency.reserve_mb if reserve_mb is None else max(0, int(reserve_mb))
+            ),
+            logger=logger,
+        )
+        self._record_cache_inventory()
+
+    def configure_from_app(self, config: AppConfig, logger: logging.Logger) -> None:
+        if self._residency is get_global_model_residency():
+            configure_global_model_residency(
+                max_cpu_items=config.model_cache_max_items,
+                reserve_mb=config.resource_vram_headroom_mb,
+                gpu_lock_enabled=config.gpu_slot_lock_enabled,
+                gpu_lock_timeout_seconds=config.gpu_slot_lock_timeout_seconds,
+                logger=logger,
+            )
+            self.max_items = max(1, int(config.model_cache_max_items))
             self._record_cache_inventory()
+            return
+        self.configure(
+            max_items=config.model_cache_max_items,
+            reserve_mb=config.resource_vram_headroom_mb,
+            logger=logger,
+        )
 
     def clear(self, logger: logging.Logger | None = None) -> None:
-        with self._lock:
-            self._cache.clear()
-            self._record_cleared()
+        self._residency.clear(backend=_BACKEND)
+        self._record_cleared()
         release_torch_memory(logger, reason="faster_whisper_cache_clear")
 
     def cache_keys(self) -> tuple[FasterWhisperModelKey, ...]:
-        with self._lock:
-            return tuple(self._cache)
+        return tuple(
+            spec.identity
+            for spec in self._residency.specs(backend=_BACKEND)
+            if isinstance(spec.identity, FasterWhisperModelKey)
+        )
 
     def snapshot(self) -> ModelManagerSnapshot:
         """Return a non-blocking, filesystem-safe model lifecycle snapshot."""
 
+        residency = self._residency.snapshot()
+        resident_models = tuple(
+            item for item in residency.resident_models if item.backend == _BACKEND
+        )
+        cached_models = tuple(dict(item.public_identity) for item in resident_models)
+        resident_estimated_mb = sum(item.estimated_mb for item in resident_models)
         with self._status_lock:
+            state = self._state
+            active_model = self._active_model
+            if not cached_models and state == ModelManagerState.READY:
+                state = ModelManagerState.EMPTY
+                active_model = None
             return ModelManagerSnapshot(
-                state=self._state,
+                state=state,
                 active_model=(
-                    None if self._active_model is None else dict(self._active_model)
+                    None if active_model is None else dict(active_model)
                 ),
-                cached_models=tuple(dict(item) for item in self._cached_models),
+                cached_models=cached_models,
                 cache_hits=self._cache_hits,
                 cache_misses=self._cache_misses,
                 successful_loads=self._successful_loads,
@@ -237,12 +343,22 @@ class FasterWhisperModelManager:
                 last_ready_at=self._last_ready_at,
                 last_error_code=self._last_error_code,
                 last_error_message=self._last_error_message,
+                owner_pid=residency.owner_pid if resident_models else None,
+                resident_estimated_mb=resident_estimated_mb,
+                free_vram_mb=residency.free_vram_mb,
+                evictions=residency.evictions,
+                admission_failures=residency.admission_failures,
             )
 
     def _public_cache_identities(
         self,
     ) -> tuple[dict[str, str | int | bool | None], ...]:
-        return tuple(key.public_identity() for key in self._cache)
+        snapshot = self._residency.snapshot()
+        return tuple(
+            dict(item.public_identity)
+            for item in snapshot.resident_models
+            if item.backend == _BACKEND
+        )
 
     def _record_cache_hit(
         self,
@@ -332,41 +448,6 @@ class FasterWhisperModelManager:
                 self._state = ModelManagerState.EMPTY
                 self._active_model = None
 
-    def _evict_keys_locked(
-        self,
-        keys: list[FasterWhisperModelKey],
-        logger: logging.Logger | None,
-        *,
-        reason: str,
-    ) -> None:
-        for key in keys:
-            model = self._cache.pop(key, None)
-            if model is None:
-                continue
-            if logger is not None:
-                logger.info(
-                    "Evicting cached Faster-Whisper model before allocation: "
-                    "model=%s device=%s compute=%s reason=%s",
-                    key.model_size,
-                    key.device,
-                    key.compute_type,
-                    reason,
-                )
-            del model
-        if keys:
-            release_torch_memory(logger, reason=f"faster_whisper_{reason}")
-
-    def _evict_oldest_locked(
-        self,
-        logger: logging.Logger | None,
-        *,
-        reason: str,
-    ) -> None:
-        if not self._cache:
-            return
-        key = next(iter(self._cache))
-        self._evict_keys_locked([key], logger, reason=reason)
-
     @staticmethod
     def _load_model(key: FasterWhisperModelKey, logger: logging.Logger) -> Any:
         try:
@@ -407,7 +488,9 @@ class FasterWhisperModelManager:
             ) from exc
 
 
-_GLOBAL_MANAGER = FasterWhisperModelManager()
+_GLOBAL_MANAGER = FasterWhisperModelManager(
+    residency_manager=get_global_model_residency(),
+)
 
 
 def _public_model_error(exc: BaseException) -> tuple[str, str]:
@@ -424,27 +507,35 @@ def _public_model_error(exc: BaseException) -> tuple[str, str]:
 def build_asr_engine(settings: RuntimeSettings, config: AppConfig, logger: logging.Logger) -> FasterWhisperEngine:
     """Build a per-job ASR engine wrapper around a process-cached model."""
 
-    max_items = max(1, int(getattr(config, "model_cache_max_items", 2) or 2))
-    if _GLOBAL_MANAGER.max_items != max_items:
-        _GLOBAL_MANAGER.configure(max_items=max_items, logger=logger)
-
-    model = _GLOBAL_MANAGER.get_model(
+    _GLOBAL_MANAGER.configure_from_app(config, logger)
+    lease = _GLOBAL_MANAGER.acquire_model(
         settings=settings,
         cpu_threads=config.cpu_threads,
         num_workers=config.num_workers,
         logger=logger,
     )
-    return FasterWhisperEngine(
-        settings,
-        cpu_threads=config.cpu_threads,
-        num_workers=config.num_workers,
-        logger=logger,
-        model=model,
-    )
+    try:
+        return FasterWhisperEngine(
+            settings,
+            cpu_threads=config.cpu_threads,
+            num_workers=config.num_workers,
+            logger=logger,
+            model=lease.value,
+            model_lease=lease,
+        )
+    except BaseException:
+        lease.release()
+        raise
 
 
 def clear_model_cache(logger: logging.Logger | None = None) -> None:
     _GLOBAL_MANAGER.clear(logger)
+
+
+def clear_all_model_residency(logger: logging.Logger | None = None) -> None:
+    get_global_model_residency().clear()
+    _GLOBAL_MANAGER._record_cache_inventory()
+    release_torch_memory(logger, reason="all_model_residency_clear")
 
 
 def get_global_model_manager() -> FasterWhisperModelManager:
@@ -461,6 +552,7 @@ __all__ = [
     "ModelManagerSnapshot",
     "ModelManagerState",
     "build_asr_engine",
+    "clear_all_model_residency",
     "clear_model_cache",
     "get_global_model_manager",
     "model_manager_snapshot",

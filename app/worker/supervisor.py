@@ -132,8 +132,23 @@ class WorkerSupervisor:
                 last_error=self._last_error,
             )
 
-    def start(self, *, timeout_seconds: float = 5.0) -> WorkerRuntimeSnapshot:
-        """Start exactly one worker thread and wait until its loop is entered."""
+    def model_runtime_snapshot(self) -> dict[str, Any] | None:
+        """Expose only the worker/child model telemetry used by API readiness."""
+
+        with self._lock:
+            worker = self._worker
+        if worker is None:
+            return None
+        provider = getattr(worker, "model_runtime_snapshot", None)
+        return provider() if callable(provider) else None
+
+    def start(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        wait_until_ready: bool = True,
+    ) -> WorkerRuntimeSnapshot:
+        """Start one worker, optionally returning while child preload is running."""
 
         wait_for_existing_start = False
         with self._lock:
@@ -149,6 +164,9 @@ class WorkerSupervisor:
                 )
             else:
                 self._prepare_start_locked()
+
+        if not wait_until_ready:
+            return self.snapshot()
 
         if not self._started_event.wait(max(0.01, float(timeout_seconds))):
             self.stop(timeout_seconds=1.0)
@@ -253,18 +271,24 @@ class WorkerSupervisor:
         with self._lock:
             worker = self._worker
             repository = self._repository
-            self._state = WorkerRuntimeState.READY
-            self._started_event.set()
 
         try:
             if worker is None or repository is None:
                 raise RuntimeError("Embedded worker resources were not initialized.")
+            prepare_runtime = getattr(worker, "prepare_runtime", None)
+            if callable(prepare_runtime):
+                prepare_runtime()
+            with self._lock:
+                if self._state != WorkerRuntimeState.DRAINING:
+                    self._state = WorkerRuntimeState.READY
+                self._started_event.set()
             worker.run_forever()
         except Exception as exc:
             self.logger.exception("Embedded worker terminated unexpectedly")
             with self._lock:
                 self._state = WorkerRuntimeState.FAILED
                 self._last_error = f"{type(exc).__name__}: {exc}"
+                self._started_event.set()
         finally:
             if repository is not None:
                 try:

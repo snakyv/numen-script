@@ -362,7 +362,7 @@ def test_background_preload_is_idempotent_and_has_bounded_shutdown(
     assert service.start_preload() is False
 
 
-def test_strict_server_preload_does_not_delay_http_liveness(
+def test_isolated_server_never_preloads_model_in_api_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -381,6 +381,7 @@ def test_strict_server_preload_does_not_delay_http_liveness(
         manager,
         asr_model_preload=True,
         asr_preflight_strict=True,
+        worker_process_isolation=True,
     )
     app = create_app(
         service.config,
@@ -392,15 +393,12 @@ def test_strict_server_preload_does_not_delay_http_liveness(
     with TestClient(app) as client:
         startup_seconds = time.perf_counter() - started
         assert startup_seconds < 1.5
-        assert load_started.wait(timeout=1.0)
+        assert load_started.wait(timeout=0.1) is False
         assert client.get("/health/live").status_code == 200
         runtime = client.get("/api/runtime").json()
         assert runtime["status"] == "unavailable"
         assert runtime["ready"] is False
-        assert runtime["model"]["state"] == "loading"
-        upload = client.get("/upload")
-        assert "Preparing transcription model" in upload.text
-        assert "prepare-model with a deterministic profile" not in upload.text
+        assert runtime["model"]["state"] == "empty"
+        assert runtime["preload"]["active"] is False
 
-        release.set()
-        assert service.wait_for_preload(timeout_seconds=2.0) is True
+    release.set()

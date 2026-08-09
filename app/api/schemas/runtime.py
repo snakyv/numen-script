@@ -33,6 +33,11 @@ class ModelManagerResponse(StrictResponseModel):
     last_ready_at: str | None = None
     last_error_code: str | None = None
     last_error_message: str | None = None
+    owner_pid: int | None = Field(default=None, ge=1)
+    resident_estimated_mb: int = Field(default=0, ge=0)
+    free_vram_mb: int | None = Field(default=None, ge=0)
+    evictions: int = Field(default=0, ge=0)
+    admission_failures: int = Field(default=0, ge=0)
 
 
 class ModelPreloadResponse(StrictResponseModel):

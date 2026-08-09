@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +9,12 @@ from typing import Any
 from app.core.exceptions import OptionalFeatureError
 from app.core.models import TranscriptSegment, TranscriptWord
 from app.core.resource_manager import heavy_allocation_guard
+from app.ml.residency import (
+    WHISPERX_ALIGNMENT_ESTIMATED_MB,
+    ModelResidencyManager,
+    ModelSpec,
+    get_global_model_residency,
+)
 
 
 @dataclass(slots=True)
@@ -85,9 +90,6 @@ class WhisperXAligner:
     nearest-segment tolerance.
     """
 
-    _model_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
-    _lock = threading.RLock()
-
     # WhisperX word timings can sit a few milliseconds outside the source
     # segment because of frame rounding. Keep this small so words are not moved
     # into unrelated neighboring segments.
@@ -98,9 +100,18 @@ class WhisperXAligner:
     # timing shifts.
     _NEAREST_SEGMENT_TOLERANCE_SECONDS = 0.35
 
-    def __init__(self, device: str = "cpu", logger: logging.Logger | None = None) -> None:
-        self.device = "cuda" if device == "cuda" else "cpu"
+    def __init__(
+        self,
+        device: str = "cpu",
+        logger: logging.Logger | None = None,
+        *,
+        residency_manager: ModelResidencyManager | None = None,
+        estimated_vram_mb: int = WHISPERX_ALIGNMENT_ESTIMATED_MB,
+    ) -> None:
+        self.device = "cuda" if str(device).startswith("cuda") else "cpu"
         self.logger = logger or logging.getLogger(__name__)
+        self._residency = residency_manager or get_global_model_residency()
+        self._estimated_vram_mb = max(0, int(estimated_vram_mb))
         try:
             import whisperx  # type: ignore
         except Exception as exc:
@@ -130,7 +141,6 @@ class WhisperXAligner:
             return segments, report
 
         try:
-            model, metadata = self._get_alignment_model(normalized_language)
             whisperx_segments = [
                 {
                     "start": float(segment.start),
@@ -146,15 +156,35 @@ class WhisperXAligner:
                 report.processing_seconds = time.perf_counter() - started
                 return segments, report
 
-            with heavy_allocation_guard(self.logger, reason="run whisperx alignment"):
-                aligned_payload = self._whisperx.align(
-                    whisperx_segments,
-                    model,
-                    metadata,
-                    str(audio_path),
-                    self.device,
-                    return_char_alignments=False,
-                )
+            spec = ModelSpec(
+                backend="whisperx-alignment",
+                identity=(normalized_language, self.device),
+                device=self.device,
+                estimated_mb=(
+                    self._estimated_vram_mb if self.device == "cuda" else 0
+                ),
+                public_identity={
+                    "language": normalized_language,
+                    "device": self.device,
+                },
+            )
+            lease = self._residency.acquire(
+                spec,
+                loader=lambda: self._load_alignment_model(normalized_language),
+            )
+            try:
+                model, metadata = lease.value
+                with heavy_allocation_guard(self.logger, reason="run whisperx alignment"):
+                    aligned_payload = self._whisperx.align(
+                        whisperx_segments,
+                        model,
+                        metadata,
+                        str(audio_path),
+                        self.device,
+                        return_char_alignments=False,
+                    )
+            finally:
+                lease.release()
 
             updated, assignment_stats = self._merge_words(segments, aligned_payload)
             aligned_words = sum(len(segment.words) for segment in updated)
@@ -176,22 +206,12 @@ class WhisperXAligner:
             report.processing_seconds = time.perf_counter() - started
             return segments, report
 
-    def _get_alignment_model(self, language: str) -> tuple[Any, Any]:
-        key = (language, self.device)
-        with self._lock:
-            cached = self._model_cache.get(key)
-            if cached is not None:
-                return cached
-
+    def _load_alignment_model(self, language: str) -> tuple[Any, Any]:
         with heavy_allocation_guard(self.logger, reason="load whisperx alignment model"):
-            model, metadata = self._whisperx.load_align_model(
+            return self._whisperx.load_align_model(
                 language_code=language,
                 device=self.device,
             )
-
-        with self._lock:
-            self._model_cache[key] = (model, metadata)
-        return model, metadata
 
     @classmethod
     def _merge_words(

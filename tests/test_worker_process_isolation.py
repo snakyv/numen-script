@@ -27,6 +27,7 @@ from app.worker.process_executor import (
     ExecutionAbortReason,
     ProcessExecutionAborted,
     ProcessExecutionRequest,
+    ProcessPreloadError,
     ProcessTerminationError,
     ProcessTranscriptionExecutor,
     RemotePipelineError,
@@ -70,6 +71,45 @@ def _test_process_main(connection: Any, _cancel_event: Any) -> None:
         if command.get("type") == "shutdown":
             connection.close()
             return
+        if command.get("type") == "preload":
+            owner_pid = os.getpid()
+            connection.send(
+                {
+                    "type": "preload_result",
+                    "request_id": command["request_id"],
+                    "owner_pid": owner_pid,
+                    "runtime": {
+                        "profile": "balanced",
+                        "model": "medium",
+                        "device": "cpu",
+                        "compute_type": "int8",
+                        "engine": "standard",
+                        "batch_size": 1,
+                    },
+                    "resource_admission": {"status": "admitted"},
+                    "model_manager": {
+                        "state": "ready",
+                        "active_model": None,
+                        "cached_models": [],
+                        "cache_hits": 0,
+                        "cache_misses": 1,
+                        "successful_loads": 1,
+                        "failed_loads": 0,
+                        "last_source_resolution_seconds": 0.0,
+                        "last_load_seconds": 0.01,
+                        "last_ready_at": "2026-01-01T00:00:00+00:00",
+                        "last_error_code": None,
+                        "last_error_message": None,
+                        "owner_pid": owner_pid,
+                        "resident_estimated_mb": 1_000,
+                        "free_vram_mb": None,
+                        "evictions": 0,
+                        "admission_failures": 0,
+                    },
+                    "elapsed_seconds": 0.01,
+                }
+            )
+            continue
         request = command["request"]
         if request.input_path.stem == "hang":
             while True:
@@ -226,6 +266,101 @@ def test_successive_jobs_reuse_warm_spawned_process(tmp_path: Path) -> None:
         assert not process_result_path(_config(tmp_path, "run-2")).exists()
     finally:
         executor.close()
+
+
+def test_preload_and_job_use_the_same_warm_child_pid(tmp_path: Path) -> None:
+    input_path = tmp_path / "preloaded.wav"
+    input_path.write_bytes(b"audio")
+    config = _config(tmp_path, "preloaded-run")
+    executor = _executor()
+
+    try:
+        preload = executor.preload(config)
+        result = executor.execute(
+            _request(config, input_path, run_id="preloaded-run"),
+            event_callback=lambda _stage, _message: None,
+            plan_callback=lambda _payload: None,
+            recovery_callback=lambda _payload: None,
+            abort_check=lambda: None,
+        )
+
+        assert preload.owner_pid == executor.process_id
+        assert preload.model_manager["owner_pid"] == preload.owner_pid
+        assert result.settings["child_pid"] == preload.owner_pid
+    finally:
+        executor.close()
+
+
+def test_worker_preload_is_owned_by_isolated_executor(tmp_path: Path) -> None:
+    config = replace(
+        _config(tmp_path, "worker-preload"),
+        asr_model_preload=True,
+        profile="balanced",
+        model_size="medium",
+        device="cpu",
+        compute_type="int8",
+    )
+    executor = _executor()
+    worker = LocalTranscriptionWorker(
+        base_config=config,
+        repository=InMemoryJobRepository(),
+        worker_config=WorkerConfig(
+            worker_id="preload-owner-test",
+            process_isolation=True,
+        ),
+        process_executor=executor,
+    )
+
+    try:
+        runtime = worker.prepare_runtime()
+        assert runtime is not None
+        assert runtime["preload"]["completed"] is True
+        assert runtime["model"]["state"] == "ready"
+        assert runtime["model"]["owner_pid"] == executor.process_id
+        assert runtime["model"]["owner_pid"] != os.getpid()
+        executor.close()
+        stale = worker.model_runtime_snapshot()
+        assert stale is not None
+        assert stale["model"]["state"] == "empty"
+        assert stale["model"]["owner_pid"] is None
+    finally:
+        executor.close()
+
+
+def test_strict_worker_does_not_poll_after_preload_failure(tmp_path: Path) -> None:
+    config = replace(
+        _config(tmp_path, "strict-preload-failure"),
+        asr_model_preload=True,
+        asr_preflight_strict=True,
+    )
+
+    class FailingExecutor:
+        process_id = None
+        process_alive = False
+
+        def preload(self, _config: AppConfig):
+            raise ProcessPreloadError(
+                "synthetic preload failure",
+                error_code="model_preparation_failed",
+            )
+
+    worker = LocalTranscriptionWorker(
+        base_config=config,
+        repository=InMemoryJobRepository(),
+        worker_config=WorkerConfig(
+            worker_id="strict-preload-test",
+            process_isolation=True,
+        ),
+        process_executor=FailingExecutor(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(RuntimeError, match="Strict worker model preload"):
+        worker.prepare_runtime()
+
+    runtime = worker.model_runtime_snapshot()
+    assert runtime is not None
+    assert runtime["model"]["state"] == "failed"
+    assert runtime["preload"]["last_error_code"] == "model_preparation_failed"
 
 
 def test_uncooperative_native_call_is_killed_within_bound_and_process_is_replaced(

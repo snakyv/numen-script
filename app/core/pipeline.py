@@ -5,7 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from app.asr.model_manager import build_asr_engine
+from app.asr.model_manager import build_asr_engine, get_global_model_manager
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.experiments import EvaluationControls
 from app.core.models import (
@@ -24,6 +24,7 @@ from app.media.decoder import (
 )
 from app.media.file_utils import ensure_directory
 from app.media.preprocessor import prepare_audio_for_transcription
+from app.ml.residency import get_global_model_residency
 from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 from app.pipeline.recovery import RecoveryReport, RecoverySource
 from app.planning import ExecutionDeviation, ExecutionPlanner, ResolvedExecutionPlan
@@ -133,6 +134,23 @@ class LocalTranscriber:
             )
         self._emit_event("model", "ASR engine is ready.")
 
+    def _release_asr_engine(self, *, reason: str) -> None:
+        """End the ASR lease before another heavyweight stage is admitted."""
+
+        engine = self.engine
+        self.engine = None
+        if engine is None:
+            return
+        close = getattr(engine, "close", None)
+        if callable(close):
+            close()
+        self.logger.info("Released ASR model lease: reason=%s", reason)
+
+    def close(self) -> None:
+        """Idempotently release native runtime references owned by this job."""
+
+        self._release_asr_engine(reason="transcriber_close")
+
     def _ensure_plan_ready(self) -> None:
         if self.runtime is None or self.execution_plan is None:
             raise RuntimeError("Execution plan was not resolved before pipeline execution.")
@@ -162,6 +180,7 @@ class LocalTranscriber:
         self.execution_plan = planning.plan
         self.config = planning.effective_config
         self.runtime = planning.runtime
+        get_global_model_manager().configure_from_app(self.config, self.logger)
         self.repair_coordinator = RepairCoordinator(
             execution_plan=self.execution_plan,
             cancellation_check=lambda: bool(
@@ -341,6 +360,7 @@ class LocalTranscriber:
             "language_window_size": self.config.language_window_size,
             "language_window_min_probability": self.config.language_window_min_probability,
             "model_cache_max_items": self.config.model_cache_max_items,
+            "model_residency": get_global_model_residency().snapshot().to_dict(),
             "confidence_retry": self.config.confidence_retry,
             "speech_windows_total": speech_windows_total,
             "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),

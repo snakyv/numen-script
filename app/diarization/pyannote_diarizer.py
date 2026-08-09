@@ -4,7 +4,6 @@ import logging
 import os
 import subprocess
 import tempfile
-import threading
 import warnings
 import wave
 from dataclasses import dataclass
@@ -15,6 +14,12 @@ import numpy as np
 
 from app.core.exceptions import OptionalFeatureError
 from app.core.resource_manager import heavy_allocation_guard
+from app.ml.residency import (
+    PYANNOTE_DIARIZATION_ESTIMATED_MB,
+    ModelResidencyManager,
+    ModelSpec,
+    get_global_model_residency,
+)
 
 
 @dataclass(slots=True)
@@ -51,11 +56,19 @@ class PyannoteDiarizer:
         "pyannote/speaker-diarization-3.1",
     )
     TARGET_SAMPLE_RATE = 16000
-    _pipeline_cache: dict[str, Any] = {}
-    _pipeline_lock = threading.RLock()
-
-    def __init__(self, hf_token: str | None = None, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        hf_token: str | None = None,
+        logger: logging.Logger | None = None,
+        *,
+        device: str = "cpu",
+        residency_manager: ModelResidencyManager | None = None,
+        estimated_vram_mb: int = PYANNOTE_DIARIZATION_ESTIMATED_MB,
+    ) -> None:
         self.logger = logger or logging.getLogger(__name__)
+        self.device = "cuda" if str(device).startswith("cuda") else "cpu"
+        self._residency = residency_manager or get_global_model_residency()
+        self._estimated_vram_mb = max(0, int(estimated_vram_mb))
         self._prepare_quiet_runtime()
 
         if not hf_token:
@@ -79,29 +92,26 @@ class PyannoteDiarizer:
                 "Не установлен pyannote.audio. Выполните: pip install pyannote.audio"
             ) from exc
 
-        self.pipeline = self._get_or_load_pipeline(Pipeline)
-
-
-    def _get_or_load_pipeline(self, pipeline_class: Any) -> Any:
-        """Return a cached pyannote pipeline for the current worker process."""
-
-        # Do not use the raw token as a cache key in logs/telemetry. A short hash
-        # is sufficient to avoid mixing pipelines when operators rotate tokens.
         import hashlib
 
-        token_key = hashlib.sha1(self.hf_token.encode("utf-8", errors="ignore")).hexdigest()[:12]
-        with self._pipeline_lock:
-            cached = self._pipeline_cache.get(token_key)
-            if cached is not None:
-                self.logger.info("Reusing cached diarization pipeline.")
-                return cached
+        self._token_key = hashlib.sha256(
+            self.hf_token.encode("utf-8", errors="ignore")
+        ).hexdigest()[:16]
+        self._pipeline_class = Pipeline
 
+    def _load_resident_pipeline(self) -> Any:
         with heavy_allocation_guard(self.logger, reason="load pyannote pipeline"):
-            pipeline = self._load_pipeline(pipeline_class)
+            pipeline = self._load_pipeline(self._pipeline_class)
+            if self.device == "cuda":
+                try:
+                    import torch  # type: ignore
 
-        with self._pipeline_lock:
-            self._pipeline_cache[token_key] = pipeline
-        return pipeline
+                    pipeline.to(torch.device("cuda"))
+                except Exception as exc:
+                    raise OptionalFeatureError(
+                        "Не удалось переместить pyannote pipeline на CUDA."
+                    ) from exc
+            return pipeline
 
     @classmethod
     def _prepare_quiet_runtime(cls) -> None:
@@ -189,12 +199,34 @@ class PyannoteDiarizer:
         if max_speakers is not None:
             kwargs["max_speakers"] = max_speakers
 
-        diarization_output = self._run_pipeline(audio_path, kwargs)
+        spec = ModelSpec(
+            backend="pyannote-diarization",
+            identity=(self._token_key, self.device, self.MODEL_IDS),
+            device=self.device,
+            estimated_mb=(self._estimated_vram_mb if self.device == "cuda" else 0),
+            public_identity={
+                "model": self.MODEL_IDS[0],
+                "device": self.device,
+            },
+        )
+        lease = self._residency.acquire(
+            spec,
+            loader=self._load_resident_pipeline,
+        )
+        try:
+            diarization_output = self._run_pipeline(audio_path, kwargs, lease.value)
+        finally:
+            lease.release()
         turns = self._extract_turns(diarization_output)
 
         return self._merge_adjacent_turns(turns)
 
-    def _run_pipeline(self, audio_path: Path, kwargs: dict[str, Any]) -> Any:
+    def _run_pipeline(
+        self,
+        audio_path: Path,
+        kwargs: dict[str, Any],
+        pipeline: Any,
+    ) -> Any:
         """Run pyannote pipeline using a preloaded waveform dictionary.
 
         This avoids torchaudio.load, torchcodec and pyannote's file decoder.
@@ -206,7 +238,7 @@ class PyannoteDiarizer:
             with warnings.catch_warnings():
                 self._suppress_noisy_optional_warnings()
                 with heavy_allocation_guard(self.logger, reason="run pyannote diarization"):
-                    return self.pipeline(
+                    return pipeline(
                         {
                             "waveform": waveform,
                             "sample_rate": sample_rate,

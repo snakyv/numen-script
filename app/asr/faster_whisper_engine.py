@@ -17,6 +17,7 @@ from app.asr.failures import (
 from app.asr.model_source import resolve_faster_whisper_model_source
 from app.core.exceptions import ASRError
 from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment, TranscriptWord
+from app.ml.residency import ModelLease
 
 AudioInput = Path | np.ndarray
 
@@ -30,13 +31,35 @@ class FasterWhisperEngine(ASREngine):
         num_workers: int = 1,
         logger: logging.Logger | None = None,
         model: Any | None = None,
+        model_lease: ModelLease[Any] | None = None,
     ) -> None:
         self.settings = settings
         self.cpu_threads = cpu_threads
         self.num_workers = num_workers
         self.logger = logger or logging.getLogger(__name__)
+        self._model_lease = model_lease
         self.model = model if model is not None else self._load_model()
-        self.pipeline = self._build_pipeline_if_needed()
+        try:
+            self.pipeline = self._build_pipeline_if_needed()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Release every native reference before returning the residency lease."""
+
+        self.pipeline = None
+        self.model = None
+        lease = self._model_lease
+        self._model_lease = None
+        if lease is not None:
+            lease.release()
+
+    def __enter__(self) -> FasterWhisperEngine:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
 
     def _load_model(self):
         try:

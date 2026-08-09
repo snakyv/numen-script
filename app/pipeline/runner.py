@@ -801,6 +801,11 @@ class TypedPipelineRunner:
                 reused=repair_execution.reused,
             )
 
+            # No later stage decodes audio with Faster-Whisper. Returning this
+            # lease is the hard boundary that lets the shared residency manager
+            # evict ASR before WhisperX or PyAnnote allocates on the same GPU.
+            transcriber._release_asr_engine(reason="asr_and_repair_completed")
+
             diarization_executor = DiarizationExecutor(transcriber)
             diarization_identity = hash_value(
                 {
@@ -1134,5 +1139,6 @@ class TypedPipelineRunner:
             pipeline_executor.fail_run(exc)
             raise
         finally:
+            transcriber.close()
             remove_directory_silent(temp_root)
             release_torch_memory(transcriber.logger, reason="pipeline_finished")

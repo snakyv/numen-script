@@ -390,6 +390,8 @@ class AppConfig:
     resource_vram_headroom_ratio: float
     resource_vram_headroom_mb: int
     resource_unknown_vram_conservative: bool
+    gpu_slot_lock_enabled: bool
+    gpu_slot_lock_timeout_seconds: float
     sample_rate: int
     export_txt: bool
     export_txt_timestamps: bool
@@ -528,6 +530,11 @@ class AppConfig:
             resource_unknown_vram_conservative=_env_bool(
                 "RESOURCE_UNKNOWN_VRAM_CONSERVATIVE",
                 True,
+            ),
+            gpu_slot_lock_enabled=_env_bool("GPU_SLOT_LOCK_ENABLED", True),
+            gpu_slot_lock_timeout_seconds=_env_float(
+                "GPU_SLOT_LOCK_TIMEOUT_SECONDS",
+                600.0,
             ),
             sample_rate=_env_int("SAMPLE_RATE", 16000),
             export_txt=_env_bool("EXPORT_TXT", True),
@@ -728,6 +735,8 @@ class AppConfig:
             "resource_vram_headroom_ratio",
             "resource_vram_headroom_mb",
             "resource_unknown_vram_conservative",
+            "gpu_slot_lock_enabled",
+            "gpu_slot_lock_timeout_seconds",
             "job_gc_enabled",
             "job_gc_interval_seconds",
             "job_gc_pending_min_age_seconds",
@@ -880,6 +889,10 @@ class AppConfig:
             raise ValueError("RESOURCE_VRAM_HEADROOM_RATIO must be in range [0, 0.5].")
         if self.resource_vram_headroom_mb < 0:
             raise ValueError("RESOURCE_VRAM_HEADROOM_MB must be >= 0.")
+        if not 0.1 <= self.gpu_slot_lock_timeout_seconds <= 7_200.0:
+            raise ValueError(
+                "GPU_SLOT_LOCK_TIMEOUT_SECONDS must be in range [0.1, 7200]."
+            )
         if self.language_window_size < 1:
             raise ValueError("LANGUAGE_WINDOW_SIZE must be >= 1.")
         if not (0.0 <= self.language_window_min_probability <= 1.0):

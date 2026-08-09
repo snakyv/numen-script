@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import os
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from app.asr.failures import classify_asr_failure, failure_code, public_failure_message
-from app.asr.model_manager import clear_model_cache
+from app.asr.model_lifecycle import ASRRuntimeService, RuntimePreparationError
+from app.asr.model_manager import clear_model_cache, model_manager_snapshot
 from app.asr.resource_policy import ResourceAdmissionPolicy
 from app.core.config import AppConfig
 from app.core.models import RuntimeSettings
@@ -31,6 +33,7 @@ from app.worker.process_executor import (
     ExecutionAbortReason,
     ProcessExecutionAborted,
     ProcessExecutionRequest,
+    ProcessPreloadError,
     ProcessTerminationError,
     ProcessTranscriptionExecutor,
     RemotePipelineError,
@@ -43,6 +46,64 @@ def _default_worker_id() -> str:
     """Return a process-scoped worker identity without exposing host metadata."""
 
     return f"local-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _empty_model_manager_payload(
+    *,
+    state: str,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "state": state,
+        "active_model": None,
+        "cached_models": [],
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "successful_loads": 0,
+        "failed_loads": 1 if state == "failed" else 0,
+        "last_source_resolution_seconds": None,
+        "last_load_seconds": None,
+        "last_ready_at": None,
+        "last_error_code": error_code,
+        "last_error_message": error_message,
+        "owner_pid": None,
+        "resident_estimated_mb": 0,
+        "free_vram_mb": None,
+        "evictions": 0,
+        "admission_failures": 0,
+    }
+
+
+def _preload_payload(
+    config: AppConfig,
+    *,
+    active: bool,
+    completed: bool,
+    elapsed_seconds: float | None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any]:
+    timed_out = bool(
+        error_code == "model_preload_timeout"
+        or (
+            active
+            and elapsed_seconds is not None
+            and elapsed_seconds > config.asr_model_preload_timeout_seconds
+        )
+    )
+    return {
+        "configured": config.asr_model_preload,
+        "active": active,
+        "completed": completed,
+        "timeout_seconds": config.asr_model_preload_timeout_seconds,
+        "elapsed_seconds": (
+            None if elapsed_seconds is None else round(max(0.0, elapsed_seconds), 3)
+        ),
+        "timed_out": timed_out,
+        "last_error_code": error_code,
+        "last_error_message": error_message,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +250,8 @@ class LocalTranscriptionWorker:
         self._current_job_id: str | None = None
         self._last_stale_scan_monotonic = 0.0
         self._process_executor = process_executor
+        self._runtime_prepare_lock = threading.Lock()
+        self._model_runtime: dict[str, Any] | None = None
 
     @classmethod
     def from_config(
@@ -233,6 +296,158 @@ class LocalTranscriptionWorker:
         with self._lifecycle_lock:
             return self._current_job_id
 
+    def model_runtime_snapshot(self) -> dict[str, Any] | None:
+        """Return the last child-owned model status without blocking startup."""
+
+        with self._lifecycle_lock:
+            snapshot = (
+                None if self._model_runtime is None else copy.deepcopy(self._model_runtime)
+            )
+            executor = self._process_executor
+        if (
+            snapshot is not None
+            and self.worker_config.process_isolation
+            and executor is not None
+        ):
+            owner_pid = snapshot["model"].get("owner_pid")
+            if owner_pid is not None and (
+                not executor.process_alive or executor.process_id != owner_pid
+            ):
+                snapshot["model"] = _empty_model_manager_payload(state="empty")
+        return snapshot
+
+    def prepare_runtime(self) -> dict[str, Any] | None:
+        """Preload in the process that will execute jobs, never in the API process."""
+
+        if not self.base_config.asr_model_preload:
+            return None
+        with self._runtime_prepare_lock:
+            existing = self.model_runtime_snapshot()
+            if existing is not None and existing["preload"].get("completed"):
+                if (
+                    self.base_config.asr_preflight_strict
+                    and existing["preload"].get("last_error_code")
+                ):
+                    raise RuntimeError("Strict worker model preload did not complete successfully.")
+                return existing
+
+            started = time.monotonic()
+            self._set_model_runtime(
+                model=_empty_model_manager_payload(state="loading"),
+                preload=_preload_payload(
+                    self.base_config,
+                    active=True,
+                    completed=False,
+                    elapsed_seconds=0.0,
+                ),
+            )
+            try:
+                if self.worker_config.process_isolation:
+                    result = self._get_process_executor().preload(self.base_config)
+                    model_payload = result.model_manager
+                    elapsed_seconds = result.elapsed_seconds
+                else:
+                    prepared = ASRRuntimeService(
+                        self.base_config,
+                        logger=self.logger,
+                    ).prepare()
+                    model_payload = prepared.manager.to_dict()
+                    elapsed_seconds = prepared.elapsed_seconds
+                self._set_model_runtime(
+                    model=model_payload,
+                    preload=_preload_payload(
+                        self.base_config,
+                        active=False,
+                        completed=True,
+                        elapsed_seconds=elapsed_seconds,
+                    ),
+                )
+                self.logger.info(
+                    "Worker-owned ASR preload completed: owner_pid=%s seconds=%.3f",
+                    model_payload.get("owner_pid"),
+                    elapsed_seconds,
+                )
+            except (ProcessPreloadError, RuntimePreparationError) as exc:
+                error_code = getattr(exc, "error_code", getattr(exc, "code", "model_preparation_failed"))
+                elapsed_seconds = max(0.0, time.monotonic() - started)
+                self._set_model_runtime(
+                    model=_empty_model_manager_payload(
+                        state="failed",
+                        error_code=str(error_code),
+                        error_message=str(exc),
+                    ),
+                    preload=_preload_payload(
+                        self.base_config,
+                        active=False,
+                        completed=True,
+                        elapsed_seconds=elapsed_seconds,
+                        error_code=str(error_code),
+                        error_message=str(exc),
+                    ),
+                )
+                self.logger.error(
+                    "Worker-owned ASR preload failed: code=%s message=%s",
+                    error_code,
+                    exc,
+                )
+            except Exception:
+                elapsed_seconds = max(0.0, time.monotonic() - started)
+                self._set_model_runtime(
+                    model=_empty_model_manager_payload(
+                        state="failed",
+                        error_code="model_preparation_failed",
+                        error_message="The configured ASR model could not be prepared.",
+                    ),
+                    preload=_preload_payload(
+                        self.base_config,
+                        active=False,
+                        completed=True,
+                        elapsed_seconds=elapsed_seconds,
+                        error_code="model_preparation_failed",
+                        error_message="The configured ASR model could not be prepared.",
+                    ),
+                )
+                self.logger.exception("Worker-owned ASR preload failed unexpectedly")
+            prepared_snapshot = self.model_runtime_snapshot()
+            if (
+                prepared_snapshot is not None
+                and self.base_config.asr_preflight_strict
+                and prepared_snapshot["preload"].get("last_error_code")
+            ):
+                raise RuntimeError("Strict worker model preload did not complete successfully.")
+            return prepared_snapshot
+
+    def _set_model_runtime(
+        self,
+        *,
+        model: dict[str, Any],
+        preload: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lifecycle_lock:
+            previous_preload = (
+                None if self._model_runtime is None else self._model_runtime.get("preload")
+            )
+            self._model_runtime = {
+                "model": copy.deepcopy(model),
+                "preload": copy.deepcopy(preload or previous_preload),
+            }
+
+    def _update_model_manager_snapshot(self, model: dict[str, Any] | None) -> None:
+        if model is None:
+            return
+        with self._lifecycle_lock:
+            preload = (
+                _preload_payload(
+                    self.base_config,
+                    active=False,
+                    completed=False,
+                    elapsed_seconds=None,
+                )
+                if self._model_runtime is None
+                else copy.deepcopy(self._model_runtime["preload"])
+            )
+            self._model_runtime = {"model": copy.deepcopy(model), "preload": preload}
+
     def install_signal_handlers(self) -> None:
         """Install SIGINT/SIGTERM handlers for graceful CLI shutdown."""
 
@@ -247,6 +462,7 @@ class LocalTranscriptionWorker:
     def run_forever(self) -> None:
         """Poll the repository forever until interrupted."""
 
+        self.prepare_runtime()
         self._maybe_mark_stale_jobs(force=True)
         self.logger.info(
             "Worker started: id=%s db=%s poll_interval=%.2fs",
@@ -372,6 +588,7 @@ class LocalTranscriptionWorker:
                         heartbeat=heartbeat,
                     )
                     execution_runtime = execution.runtime
+                    self._update_model_manager_snapshot(execution.model_manager)
                 else:
                     job_logger = setup_logger(
                         job_config.log_dir,
@@ -444,8 +661,10 @@ class LocalTranscriptionWorker:
                             telemetry.chunk_count if telemetry is not None else None
                         ),
                         runtime=transcriber_runtime,
+                        model_manager=model_manager_snapshot().to_dict(),
                     )
                     execution_runtime = transcriber_runtime
+                    self._update_model_manager_snapshot(execution.model_manager)
                 self._ensure_run_owned(job.id, run_id, heartbeat, boundary="pipeline_returned")
 
                 if self._job_was_cancelled(job.id):
@@ -624,6 +843,10 @@ class LocalTranscriptionWorker:
                     run_id,
                 )
         finally:
+            if transcriber is not None:
+                close_transcriber = getattr(transcriber, "close", None)
+                if callable(close_transcriber):
+                    close_transcriber()
             release_torch_memory(self.logger, reason="worker_job_finished")
 
     def _execute_isolated_pipeline(
@@ -645,29 +868,36 @@ class LocalTranscriptionWorker:
             recovery_source=recovery_source,
             result_path=process_result_path(job_config),
         )
-        return executor.execute(
-            request,
-            event_callback=lambda stage, message: self._record_pipeline_event(
-                job.id,
-                run_id,
-                stage,
-                message,
-                heartbeat,
-            ),
-            plan_callback=lambda payload: self._persist_execution_plan_payload(
-                job.id,
-                run_id,
-                payload,
-                heartbeat,
-            ),
-            recovery_callback=lambda payload: self._record_recovery_payload(
-                job.id,
-                run_id,
-                payload,
-                heartbeat,
-            ),
-            abort_check=lambda: self._isolated_abort_reason(job.id, run_id, heartbeat),
-        )
+        try:
+            return executor.execute(
+                request,
+                event_callback=lambda stage, message: self._record_pipeline_event(
+                    job.id,
+                    run_id,
+                    stage,
+                    message,
+                    heartbeat,
+                ),
+                plan_callback=lambda payload: self._persist_execution_plan_payload(
+                    job.id,
+                    run_id,
+                    payload,
+                    heartbeat,
+                ),
+                recovery_callback=lambda payload: self._record_recovery_payload(
+                    job.id,
+                    run_id,
+                    payload,
+                    heartbeat,
+                ),
+                abort_check=lambda: self._isolated_abort_reason(job.id, run_id, heartbeat),
+            )
+        except BaseException:
+            if not executor.process_alive:
+                self._update_model_manager_snapshot(
+                    _empty_model_manager_payload(state="empty")
+                )
+            raise
 
     def _get_process_executor(self) -> ProcessTranscriptionExecutor:
         with self._lifecycle_lock:

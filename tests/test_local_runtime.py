@@ -262,6 +262,56 @@ def test_supervisor_start_is_idempotent_and_idle_stop_interrupts_long_poll(tmp_p
     assert supervisor.wait_until_stopped(0.1) is True
 
 
+def test_supervisor_can_expose_liveness_while_worker_preloads(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path), asr_model_preload=True)
+    preload_started = threading.Event()
+    release_preload = threading.Event()
+
+    class PreloadingWorker:
+        def __init__(self, **_kwargs: object) -> None:
+            self._stop = threading.Event()
+
+        @property
+        def current_job_id(self) -> None:
+            return None
+
+        @property
+        def stop_requested(self) -> bool:
+            return self._stop.is_set()
+
+        def request_stop(self) -> None:
+            self._stop.set()
+
+        def prepare_runtime(self) -> None:
+            preload_started.set()
+            assert release_preload.wait(timeout=3.0)
+
+        def model_runtime_snapshot(self) -> dict[str, object]:
+            return {"model": {"state": "loading"}, "preload": {"active": True}}
+
+        def run_forever(self) -> None:
+            self._stop.wait(timeout=3.0)
+
+    supervisor = WorkerSupervisor(
+        config,
+        worker_config=WorkerConfig(worker_id="preloading-worker"),
+        worker_factory=PreloadingWorker,
+    )
+
+    started = time.perf_counter()
+    snapshot = supervisor.start(wait_until_ready=False)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 0.5
+    assert snapshot.state == WorkerRuntimeState.STARTING
+    assert preload_started.wait(timeout=1.0)
+    assert supervisor.snapshot().ready is False
+
+    release_preload.set()
+    assert _wait_until(lambda: supervisor.snapshot().ready)
+    assert supervisor.stop(timeout_seconds=1.0).state == WorkerRuntimeState.STOPPED
+
+
 def test_supervisor_drains_active_job_before_closing_repository(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

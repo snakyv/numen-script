@@ -66,6 +66,8 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cpu-threads", type=int)
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--model-cache-max-items", type=int)
+    parser.add_argument("--gpu-slot-lock", dest="gpu_slot_lock_enabled", type=str_to_bool, nargs="?", const=True)
+    parser.add_argument("--gpu-slot-lock-timeout-seconds", type=float)
     parser.add_argument("--sample-rate", type=int)
     parser.add_argument("--audio-enhance", action="store_true", default=None)
     parser.add_argument("--normalize-audio", action="store_true", default=None)

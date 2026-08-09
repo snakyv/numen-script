@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -50,6 +51,51 @@ def create_app(
     def worker_status_payload() -> dict[str, object]:
         return worker_snapshot().to_dict()
 
+    def runtime_status_payload() -> dict[str, Any]:
+        """Merge API preflight with model state owned by the managed worker."""
+
+        payload = dict(asr_runtime.snapshot())
+        supervisor = runtime["supervisor"]
+        model_provider = (
+            None if supervisor is None else getattr(supervisor, "model_runtime_snapshot", None)
+        )
+        worker_model = model_provider() if callable(model_provider) else None
+        if not isinstance(worker_model, dict):
+            return payload
+        model = worker_model.get("model")
+        preload = worker_model.get("preload")
+        if not isinstance(model, dict) or not isinstance(preload, dict):
+            return payload
+
+        payload["model"] = model
+        payload["preload"] = preload
+        report = asr_runtime.report
+        state = str(model.get("state", "empty"))
+        stopping = payload.get("status") == "stopping"
+        manager_failed = state in {"degraded", "failed"}
+        strict_model_missing = bool(report is not None and report.strict and state != "ready")
+        ready = bool(
+            report is not None
+            and report.ready
+            and not manager_failed
+            and not strict_model_missing
+            and not stopping
+        )
+        if stopping:
+            status = "stopping"
+        elif state == "loading" and ready:
+            status = "preparing"
+        elif ready:
+            status = "available" if bool(payload.get("enabled")) else "disabled"
+        else:
+            status = "unavailable"
+        payload["ready"] = ready
+        payload["status"] = status
+        payload["exit_code"] = (
+            report.exit_code if report is not None and report.exit_code else (0 if ready else 3)
+        )
+        return payload
+
     def database_is_ready() -> bool:
         try:
             with repository.engine.connect() as connection:
@@ -62,7 +108,7 @@ def create_app(
     def readiness_response() -> JSONResponse:
         database_ready = database_is_ready()
         worker = worker_snapshot()
-        asr = asr_runtime.snapshot()
+        asr = runtime_status_payload()
         ready = database_ready and worker.ready and bool(asr.get("ready"))
         checks = {
             str(check.get("name")): str(check.get("status"))
@@ -118,15 +164,15 @@ def create_app(
                 supervisor = factory(resolved_config)
                 runtime["supervisor"] = supervisor
                 app.state.worker_supervisor = supervisor
-                started = await asyncio.to_thread(supervisor.start)
-                if not started.ready:
+                started = await asyncio.to_thread(
+                    supervisor.start,
+                    wait_until_ready=not resolved_config.asr_model_preload,
+                )
+                if not resolved_config.asr_model_preload and not started.ready:
                     raise RuntimeError(
                         "Embedded worker did not become ready: "
                         f"state={started.state.value} error={started.last_error or 'unknown'}"
                     )
-
-            if resolved_config.asr_model_preload:
-                asr_runtime.start_preload()
 
             if resolved_config.job_gc_enabled:
                 gc_task = asyncio.create_task(
@@ -171,7 +217,7 @@ def create_app(
 
     @app.get("/api/runtime", response_model=RuntimeHealthResponse)
     def runtime_capabilities() -> RuntimeHealthResponse:
-        return RuntimeHealthResponse.model_validate(asr_runtime.snapshot())
+        return RuntimeHealthResponse.model_validate(runtime_status_payload())
 
     register_web_routes(
         app,
@@ -179,7 +225,7 @@ def create_app(
         store=repository,
         artifact_store=artifact_store,
         worker_status_provider=worker_status_payload,
-        runtime_status_provider=asr_runtime.snapshot,
+        runtime_status_provider=runtime_status_payload,
     )
     return app
 

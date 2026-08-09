@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from app.asr.model_manager import clear_model_cache
+from app.asr.model_manager import clear_all_model_residency
 from app.core.config import AppConfig
 from app.core.models import PipelineTelemetry, TranscriptResult, TranscriptSegment, TranscriptWord
 from app.core.pipeline import LocalTranscriber
@@ -510,7 +510,7 @@ class QualityLabRunner:
             except Exception:
                 pass
         if options.performance_mode == "cold":
-            clear_model_cache()
+            clear_all_model_residency()
 
     def _identities(
         self,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import os
 import signal
 import threading
 import time
@@ -17,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from app.asr.failures import ASRRuntimeFailure, classify_asr_failure, failure_code, public_failure_message
-from app.asr.model_manager import clear_model_cache
+from app.asr.model_lifecycle import ASRRuntimeService, RuntimePreparationError
+from app.asr.model_manager import clear_all_model_residency, model_manager_snapshot
 from app.core.config import AppConfig
 from app.core.models import RuntimeSettings
 from app.core.pipeline import LocalTranscriber
@@ -71,6 +73,26 @@ class TranscriptionExecutionOutput:
     execution_time: float | None
     chunks_processed: int | None
     runtime: RuntimeSettings | None
+    model_manager: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessPreloadResult:
+    """Validated model warmup result produced by the warm ML child."""
+
+    owner_pid: int
+    runtime: dict[str, Any]
+    resource_admission: dict[str, Any]
+    model_manager: dict[str, Any]
+    elapsed_seconds: float
+
+
+class ProcessPreloadError(RuntimeError):
+    """Sanitized warmup failure returned by the isolated ML process."""
+
+    def __init__(self, message: str, *, error_code: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 class ProcessExecutionAborted(RuntimeError):
@@ -157,6 +179,91 @@ class ProcessTranscriptionExecutor:
         with self._lock:
             return None if self._process is None else self._process.pid
 
+    @property
+    def process_alive(self) -> bool:
+        with self._lock:
+            process = self._process
+            if process is None:
+                return False
+            try:
+                return process.is_alive()
+            except ValueError:
+                return False
+
+    def preload(self, config: AppConfig) -> ProcessPreloadResult:
+        """Warm the exact child that will execute subsequent transcription jobs."""
+
+        request_id = uuid.uuid4().hex
+        with self._lock:
+            if self._active:
+                raise RuntimeError("The isolated ML process is already executing a command.")
+            self._ensure_process_locked()
+            process = self._process
+            connection = self._connection
+            if process is None or connection is None:
+                raise RuntimeError("The isolated ML process did not initialize.")
+            self._active = True
+            try:
+                connection.send(
+                    {
+                        "type": "preload",
+                        "request_id": request_id,
+                        "config": config,
+                    }
+                )
+            except Exception:
+                self._active = False
+                self._retire_process_locked(force=True)
+                raise
+
+        deadline = time.monotonic() + config.asr_model_preload_timeout_seconds
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProcessPreloadError(
+                        "Model preload exceeded the configured timeout.",
+                        error_code="model_preload_timeout",
+                    )
+                message = self._receive_message(
+                    connection,
+                    timeout_seconds=min(self.poll_interval_seconds, remaining),
+                )
+                if message is not None:
+                    if message.get("request_id") != request_id:
+                        raise RuntimeError(
+                            "The isolated ML process returned a preload response for another request."
+                        )
+                    message_type = message.get("type")
+                    if message_type == "preload_result":
+                        return _preload_result_from_message(message, process_id=process.pid)
+                    if message_type == "preload_error":
+                        raise ProcessPreloadError(
+                            str(message.get("message") or "Model preload failed."),
+                            error_code=str(
+                                message.get("error_code") or "model_preparation_failed"
+                            ),
+                        )
+                    raise RuntimeError(
+                        f"Unknown isolated-process preload message: {message_type!r}"
+                    )
+
+                try:
+                    process_alive = process.is_alive()
+                except ValueError:
+                    process_alive = False
+                if not process_alive:
+                    raise ProcessPreloadError(
+                        "The isolated ML process exited during model preload.",
+                        error_code="worker_process_crashed",
+                    )
+        except BaseException:
+            self._retire_process(force=True)
+            raise
+        finally:
+            with self._lock:
+                self._active = False
+
     def execute(
         self,
         request: ProcessExecutionRequest,
@@ -225,6 +332,7 @@ class ProcessTranscriptionExecutor:
                         output = _load_execution_output(
                             request,
                             runtime_payload=terminal.get("runtime"),
+                            model_manager_payload=terminal.get("model_manager"),
                             fallback_execution_time=round(time.perf_counter() - started, 4),
                         )
                         request.result_path.unlink(missing_ok=True)
@@ -266,6 +374,7 @@ class ProcessTranscriptionExecutor:
                             output = _load_execution_output(
                                 request,
                                 runtime_payload=terminal.get("runtime"),
+                                model_manager_payload=terminal.get("model_manager"),
                                 fallback_execution_time=round(time.perf_counter() - started, 4),
                             )
                             request.result_path.unlink(missing_ok=True)
@@ -488,6 +597,17 @@ def _pipeline_process_main(connection: Connection, cancel_event: Any) -> None:
             command_type = command.get("type")
             if command_type == "shutdown":
                 break
+            if command_type == "preload":
+                config = command.get("config")
+                request_id = command.get("request_id")
+                if not isinstance(config, AppConfig) or not isinstance(request_id, str):
+                    break
+                logger = _setup_isolated_logger(
+                    config.log_dir,
+                    privacy_mode=config.privacy_mode,
+                )
+                _run_preload_request(connection, config, request_id, logger)
+                continue
             if command_type != "run" or not isinstance(
                 command.get("request"), ProcessExecutionRequest
             ):
@@ -501,12 +621,52 @@ def _pipeline_process_main(connection: Connection, cancel_event: Any) -> None:
                 break
     finally:
         try:
-            clear_model_cache(logger)
+            clear_all_model_residency(logger)
             release_torch_memory(logger, reason="isolated_worker_exit")
         except Exception:
             logger.debug("Could not release isolated ML runtime cleanly", exc_info=True)
         with suppress(OSError):
             connection.close()
+
+
+def _run_preload_request(
+    connection: Connection,
+    config: AppConfig,
+    request_id: str,
+    logger: logging.Logger,
+) -> None:
+    try:
+        result = ASRRuntimeService(config, logger=logger).prepare()
+        payload = result.to_dict()
+        connection.send(
+            {
+                "type": "preload_result",
+                "request_id": request_id,
+                "owner_pid": os.getpid(),
+                "runtime": payload["runtime"],
+                "resource_admission": payload["resource_admission"],
+                "model_manager": payload["model_manager"],
+                "elapsed_seconds": payload["elapsed_seconds"],
+            }
+        )
+    except RuntimePreparationError as exc:
+        connection.send(
+            {
+                "type": "preload_error",
+                "request_id": request_id,
+                "error_code": exc.code,
+                "message": str(exc),
+            }
+        )
+    except BaseException as exc:
+        connection.send(
+            {
+                "type": "preload_error",
+                "request_id": request_id,
+                "error_code": failure_code(exc),
+                "message": public_failure_message(exc),
+            }
+        )
 
 
 def _ignore_parent_console_interrupts() -> None:
@@ -595,6 +755,7 @@ def _run_pipeline_request(
             {
                 "type": "result",
                 "runtime": None if transcriber.runtime is None else transcriber.runtime.to_dict(),
+                "model_manager": model_manager_snapshot().to_dict(),
             },
         )
         return True
@@ -621,6 +782,9 @@ def _run_pipeline_request(
             },
         )
         return False
+    finally:
+        if transcriber is not None:
+            transcriber.close()
 
 
 def _send_run_message(
@@ -661,6 +825,7 @@ def _load_execution_output(
     request: ProcessExecutionRequest,
     *,
     runtime_payload: object,
+    model_manager_payload: object,
     fallback_execution_time: float,
 ) -> TranscriptionExecutionOutput:
     if not request.result_path.is_file():
@@ -714,6 +879,45 @@ def _load_execution_output(
         execution_time=execution_time,
         chunks_processed=chunks_processed,
         runtime=_runtime_from_payload(runtime_payload),
+        model_manager=(
+            dict(model_manager_payload)
+            if isinstance(model_manager_payload, Mapping)
+            else None
+        ),
+    )
+
+
+def _preload_result_from_message(
+    message: Mapping[str, Any],
+    *,
+    process_id: int | None,
+) -> ProcessPreloadResult:
+    owner_pid = message.get("owner_pid")
+    runtime = message.get("runtime")
+    resource_admission = message.get("resource_admission")
+    model_manager = message.get("model_manager")
+    elapsed_seconds = message.get("elapsed_seconds")
+    if (
+        not isinstance(owner_pid, int)
+        or isinstance(owner_pid, bool)
+        or process_id is None
+        or owner_pid != process_id
+        or not isinstance(runtime, Mapping)
+        or not isinstance(resource_admission, Mapping)
+        or not isinstance(model_manager, Mapping)
+        or not isinstance(elapsed_seconds, int | float)
+        or isinstance(elapsed_seconds, bool)
+    ):
+        raise RuntimeError("The isolated ML process returned an invalid preload payload.")
+    manager_owner_pid = model_manager.get("owner_pid")
+    if manager_owner_pid is not None and manager_owner_pid != owner_pid:
+        raise RuntimeError("The preloaded model is owned by an unexpected process.")
+    return ProcessPreloadResult(
+        owner_pid=owner_pid,
+        runtime=dict(runtime),
+        resource_admission=dict(resource_admission),
+        model_manager=dict(model_manager),
+        elapsed_seconds=max(0.0, float(elapsed_seconds)),
     )
 
 
@@ -732,6 +936,8 @@ __all__ = [
     "ExecutionAbortReason",
     "ProcessExecutionAborted",
     "ProcessExecutionRequest",
+    "ProcessPreloadError",
+    "ProcessPreloadResult",
     "ProcessTerminationError",
     "ProcessTranscriptionExecutor",
     "RemotePipelineError",

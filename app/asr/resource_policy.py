@@ -7,8 +7,12 @@ from typing import Any
 from app.asr.failures import ResourceConfigurationError
 from app.core.config import AppConfig, get_profile_definition
 from app.core.models import HardwareResources, RuntimeSettings
+from app.ml.residency import (
+    PYANNOTE_DIARIZATION_ESTIMATED_MB,
+    WHISPERX_ALIGNMENT_ESTIMATED_MB,
+)
 
-RESOURCE_POLICY_VERSION = "resource-admission-v1"
+RESOURCE_POLICY_VERSION = "resource-admission-v2"
 
 
 class ResourceAdmissionStatus(StrEnum):
@@ -24,6 +28,9 @@ class RuntimeMemoryEstimate:
     known: bool
     model_memory_mb: int | None
     runtime_overhead_mb: int | None
+    asr_peak_mb: int | None
+    enrichment_peak_mb: int | None
+    pipeline_peak_mb: int | None
     headroom_mb: int | None
     required_vram_mb: int | None
 
@@ -163,9 +170,10 @@ class ResourceAdmissionPolicy:
                     if not self.enabled
                     else "CPU execution does not require CUDA VRAM admission."
                 ,),
+                config=config,
             )
 
-        estimate = self.estimate(runtime, hardware=hardware)
+        estimate = self.estimate(runtime, hardware=hardware, config=config)
         free_mb = hardware.cuda_vram_free_mb
         if estimate.known and free_mb is not None and estimate.required_vram_mb is not None:
             if estimate.required_vram_mb <= free_mb:
@@ -178,6 +186,7 @@ class ResourceAdmissionPolicy:
                         f"Estimated VRAM requirement {estimate.required_vram_mb} MB fits "
                         f"within {free_mb} MB free VRAM.",
                     ),
+                    config=config,
                 )
             candidate = self._first_admissible_candidate(
                 runtime,
@@ -191,7 +200,7 @@ class ResourceAdmissionPolicy:
                 if candidate.device == "cpu"
                 else ResourceAdmissionStatus.ADAPTED
             )
-            effective_estimate = self.estimate(candidate, hardware=hardware)
+            effective_estimate = self.estimate(candidate, hardware=hardware, config=config)
             return ResourceAdmissionDecision(
                 policy_version=RESOURCE_POLICY_VERSION,
                 status=status,
@@ -214,6 +223,7 @@ class ResourceAdmissionPolicy:
                 hardware=hardware,
                 status=ResourceAdmissionStatus.ADMITTED,
                 reasons=("VRAM capacity is unknown; requested runtime was retained by policy.",),
+                config=config,
             )
 
         conservative = self._conservative_unknown_candidate(runtime, hardware, config)
@@ -230,6 +240,7 @@ class ResourceAdmissionPolicy:
                 "Free VRAM could not be measured; a conservative automatic runtime was selected.",
                 f"Selected runtime {_format_runtime(conservative)}.",
             ),
+            config=config,
         )
 
     def next_fallback(
@@ -243,11 +254,11 @@ class ResourceAdmissionPolicy:
 
         if not self.enabled or runtime.device != "cuda":
             return None
-        current_estimate = self.estimate(runtime, hardware=hardware)
+        current_estimate = self.estimate(runtime, hardware=hardware, config=config)
         for candidate in self._candidate_ladder(runtime, hardware=hardware, config=config):
             if _runtime_identity(candidate) == _runtime_identity(runtime):
                 continue
-            candidate_estimate = self.estimate(candidate, hardware=hardware)
+            candidate_estimate = self.estimate(candidate, hardware=hardware, config=config)
             if candidate.device == "cuda":
                 if not candidate_estimate.known:
                     continue
@@ -281,29 +292,70 @@ class ResourceAdmissionPolicy:
         runtime: RuntimeSettings,
         *,
         hardware: HardwareResources,
+        config: AppConfig | None = None,
     ) -> RuntimeMemoryEstimate:
         if runtime.device != "cuda":
-            return RuntimeMemoryEstimate(True, 0, 0, 0, 0)
+            return RuntimeMemoryEstimate(True, 0, 0, 0, 0, 0, 0, 0)
         model_key = str(runtime.model_size).strip().lower()
         base = self._MODEL_MEMORY_MB.get(model_key)
         multiplier = self._COMPUTE_MULTIPLIER.get(str(runtime.compute_type).lower())
         if base is None or multiplier is None:
-            return RuntimeMemoryEstimate(False, None, None, None, None)
+            return RuntimeMemoryEstimate(
+                False,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         model_mb = int(round(base * multiplier))
         overhead_mb = (
             512 + 220 * max(1, int(runtime.batch_size))
             if runtime.engine == "batched"
             else 512
         )
+        asr_peak_mb = model_mb + overhead_mb
+        enrichment_candidates = [0]
+        if config is not None and config.align_words:
+            enrichment_candidates.append(WHISPERX_ALIGNMENT_ESTIMATED_MB)
+        if config is not None and config.diarize:
+            enrichment_candidates.append(PYANNOTE_DIARIZATION_ESTIMATED_MB)
+        enrichment_peak_mb = max(enrichment_candidates)
+        # Enrichment stages run after the ASR lease is released. The full plan
+        # peak is therefore the maximum stage, not the unsafe sum of all models.
+        pipeline_peak_mb = max(asr_peak_mb, enrichment_peak_mb)
         ratio_headroom = int(round((hardware.cuda_vram_total_mb or 0) * self.headroom_ratio))
         headroom_mb = max(self.minimum_headroom_mb, ratio_headroom)
         return RuntimeMemoryEstimate(
             known=True,
             model_memory_mb=model_mb,
             runtime_overhead_mb=overhead_mb,
+            asr_peak_mb=asr_peak_mb,
+            enrichment_peak_mb=enrichment_peak_mb,
+            pipeline_peak_mb=pipeline_peak_mb,
             headroom_mb=headroom_mb,
-            required_vram_mb=model_mb + overhead_mb + headroom_mb,
+            required_vram_mb=pipeline_peak_mb + headroom_mb,
         )
+
+    @classmethod
+    def model_residency_mb(cls, runtime: RuntimeSettings) -> int:
+        """Return a conservative per-stage allocation used at load time."""
+
+        model_key = str(runtime.model_size).strip().lower()
+        base = cls._MODEL_MEMORY_MB.get(model_key, 3_400)
+        multiplier = cls._COMPUTE_MULTIPLIER.get(
+            str(runtime.compute_type).lower(),
+            1.0,
+        )
+        model_mb = int(round(base * multiplier))
+        overhead_mb = (
+            512 + 220 * max(1, int(runtime.batch_size))
+            if runtime.engine == "batched"
+            else 512
+        )
+        return model_mb + overhead_mb
 
     def _first_admissible_candidate(
         self,
@@ -314,7 +366,7 @@ class ResourceAdmissionPolicy:
     ) -> RuntimeSettings | None:
         free_mb = hardware.cuda_vram_free_mb
         for candidate in self._candidate_ladder(runtime, hardware=hardware, config=config):
-            estimate = self.estimate(candidate, hardware=hardware)
+            estimate = self.estimate(candidate, hardware=hardware, config=config)
             if candidate.device == "cpu":
                 return candidate
             if (
@@ -428,6 +480,7 @@ class ResourceAdmissionPolicy:
         hardware: HardwareResources,
         status: ResourceAdmissionStatus,
         reasons: tuple[str, ...],
+        config: AppConfig,
     ) -> ResourceAdmissionDecision:
         return ResourceAdmissionDecision(
             policy_version=RESOURCE_POLICY_VERSION,
@@ -436,7 +489,7 @@ class ResourceAdmissionPolicy:
             effective_runtime=effective,
             free_vram_mb=hardware.cuda_vram_free_mb,
             total_vram_mb=hardware.cuda_vram_total_mb,
-            estimate=self.estimate(effective, hardware=hardware),
+            estimate=self.estimate(effective, hardware=hardware, config=config),
             reasons=reasons,
         )
 

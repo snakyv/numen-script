@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from app.core.exceptions import ASRError
+from app.ml.residency import GpuSlotUnavailableError, ModelAdmissionError
 
 
 class ASRRuntimeFailure(ASRError):
@@ -89,6 +90,10 @@ def classify_asr_failure(exc: BaseException) -> ASRRuntimeFailure | None:
     chain = tuple(_exception_chain(exc))
     typed_failure: ASRRuntimeFailure | None = None
     for item in chain:
+        if isinstance(item, GpuSlotUnavailableError):
+            return CudaRuntimeUnavailableError(str(item))
+        if isinstance(item, ModelAdmissionError):
+            return ResourceConfigurationError(str(item))
         if isinstance(item, ASRRuntimeFailure):
             typed_failure = typed_failure or item
             if item.resource_fallback_eligible or isinstance(
