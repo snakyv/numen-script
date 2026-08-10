@@ -17,6 +17,25 @@ from app.pipeline.stages.artifacts import SegmentationArtifact
 from app.segmentation import SegmentationOwner
 
 
+def _fixed_chunk_parameters(segmentation: Any, cpu_fast: Any | None) -> tuple[int, int]:
+    """Bound fixed/internal-VAD fallback chunks for an admitted CPU plan."""
+
+    chunk_seconds = int(segmentation.target_chunk_seconds)
+    if cpu_fast is not None and cpu_fast.enabled:
+        chunk_seconds = max(
+            15,
+            min(
+                chunk_seconds,
+                int(round(cpu_fast.superchunk_target_seconds)),
+            ),
+        )
+    overlap_seconds = min(
+        int(segmentation.overlap_seconds),
+        max(0, chunk_seconds - 1),
+    )
+    return chunk_seconds, overlap_seconds
+
+
 @dataclass(frozen=True, slots=True)
 class SegmentationInput:
     prepared_audio_fingerprint: str
@@ -28,7 +47,7 @@ class SegmentationInput:
 
 class SegmentationStage(JsonPipelineStage[SegmentationInput, SegmentationArtifact]):
     stage_id = "segmentation"
-    stage_version = "3"
+    stage_version = "4"
     stage_label = "Detecting speech and building chunk plan"
     dependencies = ("preparation",)
 
@@ -180,14 +199,27 @@ class SegmentationExecutor:
 
         chunking_started = time.perf_counter()
         is_realtime_profile = transcriber.execution_plan.model.selected_profile == "realtime_quality"
+        cpu_fast = transcriber.execution_plan.cpu_fast_path
+        cpu_superchunks_enabled = bool(cpu_fast is not None and cpu_fast.enabled)
         chunking_mode = (
-            "vad_compact"
-            if effective_owner is SegmentationOwner.EXTERNAL_VAD
-            and is_realtime_profile
-            and segmentation.compact_chunking_enabled
+            "cpu_superchunk"
+            if effective_owner is SegmentationOwner.EXTERNAL_VAD and cpu_superchunks_enabled
+            else "vad_compact"
+            if (
+                effective_owner is SegmentationOwner.EXTERNAL_VAD
+                and is_realtime_profile
+                and segmentation.compact_chunking_enabled
+            )
             else "vad"
         )
         max_speech_window_seconds = (
+            min(
+                float(cpu_fast.superchunk_max_seconds),
+                float(cpu_fast.superchunk_target_seconds) * 1.2,
+                float(segmentation.target_chunk_seconds),
+            )
+            if chunking_mode == "cpu_superchunk" and cpu_fast is not None
+            else
             min(
                 float(segmentation.compact_max_chunk_seconds),
                 float(segmentation.target_chunk_seconds),
@@ -216,19 +248,34 @@ class SegmentationExecutor:
                     segmentation.min_silence_duration_ms / 1000.0,
                 ),
                 chunking_mode=chunking_mode,
-                compact_merge_gap_seconds=segmentation.compact_merge_gap_seconds,
-                compact_max_chunk_seconds=segmentation.compact_max_chunk_seconds,
+                compact_merge_gap_seconds=(
+                    cpu_fast.superchunk_max_gap_seconds
+                    if chunking_mode == "cpu_superchunk" and cpu_fast is not None
+                    else segmentation.compact_merge_gap_seconds
+                ),
+                compact_max_chunk_seconds=(
+                    max_speech_window_seconds
+                    if chunking_mode == "cpu_superchunk"
+                    else segmentation.compact_max_chunk_seconds
+                ),
                 owner=effective_owner,
             )
         else:
+            # External VAD failure must not turn a 75-second CPU plan into a
+            # single 15-minute decode. Internal ASR VAD still owns these bounded
+            # fallback chunks.
+            fixed_chunk_seconds, fixed_overlap_seconds = _fixed_chunk_parameters(
+                segmentation,
+                cpu_fast,
+            )
             transcriber._emit_event(
                 "chunking",
                 f"Building fixed chunks owned by {effective_owner.value}.",
             )
             chunk_plan = build_chunk_plan(
                 transcription_duration,
-                segmentation.target_chunk_seconds,
-                segmentation.overlap_seconds,
+                fixed_chunk_seconds,
+                fixed_overlap_seconds,
                 owner=effective_owner,
             )
         chunking_seconds = time.perf_counter() - chunking_started

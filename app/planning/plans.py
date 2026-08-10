@@ -7,8 +7,8 @@ from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.segmentation.contracts import SegmentationOwner
 
-PLAN_VERSION = "4"
-PLANNER_VERSION = "execution-planner-v4"
+PLAN_VERSION = "5"
+PLANNER_VERSION = "execution-planner-v5"
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +55,27 @@ class ResourceAdmissionPlan:
     free_vram_mb: int | None
     estimated_required_vram_mb: int | None
     reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CpuFastPathPlan:
+    """Immutable admission and tuning decisions for CPU Adaptive Fast Path v1."""
+
+    requested: bool
+    enabled: bool
+    disabled_reason: str | None
+    primary_beam_size: int
+    retry_beam_size: int
+    retry_best_of: int
+    superchunk_target_seconds: float
+    superchunk_max_seconds: float
+    superchunk_max_gap_seconds: float
+    language_probe_enabled: bool
+    language_probe_seconds: float
+    language_probe_min_probability: float
+    language_pinning_enabled: bool
+    max_in_memory_mb: int
+    min_free_ram_mb: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +212,7 @@ class ResolvedExecutionPlan:
     persistence: PersistencePlan
     decision_reasons: tuple[str, ...]
     warnings: tuple[str, ...]
+    cpu_fast_path: CpuFastPathPlan | None = None
     resource_admission: ResourceAdmissionPlan | None = None
     plan_hash: str = ""
 

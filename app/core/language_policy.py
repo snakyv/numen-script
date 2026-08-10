@@ -150,5 +150,10 @@ class SlidingLanguageWindow:
             "distribution": self._distribution(),
         }
 
+    def clear(self) -> None:
+        """Forget previous observations after an accepted language re-probe."""
+
+        self._items.clear()
+
     def _distribution(self) -> dict[str, int]:
         return dict(Counter(item.language for item in self._items))

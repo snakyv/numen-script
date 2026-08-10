@@ -7,6 +7,7 @@ from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.hashing import hash_mapping
 from app.planning.intent import TranscriptionIntent
 from app.planning.plans import (
+    CpuFastPathPlan,
     DecodingPlan,
     EnrichmentPlan,
     ModelPlan,
@@ -60,6 +61,13 @@ def execution_plan_from_dict(
     else:
         resource_admission = None
 
+    cpu_fast_payload = payload.get("cpu_fast_path")
+    cpu_fast_path = (
+        CpuFastPathPlan(**dict(cpu_fast_payload))
+        if isinstance(cpu_fast_payload, Mapping)
+        else None
+    )
+
     plan = ResolvedExecutionPlan(
         plan_version=str(payload["plan_version"]),
         planner_version=str(payload["planner_version"]),
@@ -76,11 +84,18 @@ def execution_plan_from_dict(
         persistence=PersistencePlan(**persistence_payload),
         decision_reasons=tuple(str(item) for item in payload.get("decision_reasons", ())),
         warnings=tuple(str(item) for item in payload.get("warnings", ())),
+        cpu_fast_path=cpu_fast_path,
         resource_admission=resource_admission,
         plan_hash=str(payload.get("plan_hash", "")),
     )
     if verify_hash:
         expected = hash_mapping(plan.with_hash("").without_hash())
+        if cpu_fast_payload is None and plan.plan_hash != expected:
+            # Read-only compatibility for v4 plans. New runs always write v5 and
+            # therefore never resume across a feature-plan schema boundary.
+            legacy_payload = dict(payload)
+            legacy_payload.pop("plan_hash", None)
+            expected = hash_mapping(legacy_payload)
         if not plan.plan_hash or plan.plan_hash != expected:
             raise ExecutionPlanIntegrityError(
                 f"Execution plan hash mismatch: stored={plan.plan_hash or '<missing>'}, expected={expected}"

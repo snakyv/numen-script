@@ -80,6 +80,7 @@ class TranscriptionRepairArtifact:
     micro_rescue_report: dict[str, Any] | None
     speed_state: dict[str, Any]
     segmentation_report: dict[str, Any]
+    cpu_fast_path_report: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

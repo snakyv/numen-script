@@ -5,10 +5,11 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from app.core.config import AppConfig
-from app.core.language_policy import SlidingLanguageWindow
+from app.core.language_policy import LanguagePolicySnapshot, SlidingLanguageWindow
 from app.core.models import (
     ASRAttemptResult,
     ASRChunkResult,
@@ -24,16 +25,23 @@ from app.core.models import (
     TranscriptSegment,
 )
 from app.planning import ResolvedExecutionPlan
-from app.postprocess.quality_checker import evaluate_chunk_quality, segment_risk_score
+from app.postprocess.quality_checker import (
+    evaluate_chunk_quality,
+    expected_scripts_for_language,
+    segment_risk_score,
+)
 from app.postprocess.text_normalizer import normalize_text
 from app.repair import (
     RepairAction,
     RepairCancelledError,
     RepairCandidate,
     RepairCoordinator,
+    RepairInstruction,
     RepairOutcome,
     RepairStatePersistenceError,
 )
+
+_WHISPER_LANGUAGE_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 
 
 class ASROrchestrator:
@@ -99,6 +107,23 @@ class ASROrchestrator:
                 else float(getattr(config, "language_window_min_probability", 0.72) or 0.72)
             ),
         )
+        cpu_fast = None if execution_plan is None else execution_plan.cpu_fast_path
+        self.cpu_fast_path_enabled = bool(cpu_fast is not None and cpu_fast.enabled)
+        self.language_pinning_enabled = bool(
+            self.cpu_fast_path_enabled
+            and cpu_fast is not None
+            and cpu_fast.language_pinning_enabled
+            and runtime.language == "auto"
+        )
+        self.language_probe_min_probability = (
+            float(cpu_fast.language_probe_min_probability)
+            if cpu_fast is not None
+            else 1.0
+        )
+        self._pinned_language: str | None = None
+        self._pinned_language_probability: float | None = None
+        self._language_pin_source: str | None = None
+        self._language_switch_count = 0
 
         self.cascade_enabled = self._is_realtime_cascade_enabled()
         self.throttle_after_chunks = max(
@@ -155,11 +180,61 @@ class ASROrchestrator:
     def current_language_policy(self) -> dict[str, Any]:
         """Return the current dynamic language-policy snapshot for downstream stages."""
 
+        payload = self._language_policy_snapshot().to_dict()
+        payload.update(
+            {
+                "pinning_enabled": self.language_pinning_enabled,
+                "pinned_language": self._pinned_language,
+                "pinned_language_probability": self._pinned_language_probability,
+                "pin_source": self._language_pin_source,
+                "accepted_language_switches": self._language_switch_count,
+            }
+        )
+        return payload
+
+    def seed_language(
+        self,
+        language: str | None,
+        probability: float | None,
+        *,
+        source: str,
+    ) -> bool:
+        """Seed one file-level CPU language pin from a probe or resumed chunk."""
+
+        if not self.language_pinning_enabled:
+            return False
+        normalized = (language or "").strip().lower()
+        if not _WHISPER_LANGUAGE_CODE_RE.fullmatch(normalized):
+            return False
+        if probability is not None and float(probability) < self.language_probe_min_probability:
+            return False
+        self._pinned_language = normalized
+        self._pinned_language_probability = None if probability is None else float(probability)
+        self._language_pin_source = source
+        self.previous_clean_language = normalized
+        self.language_window.observe(
+            language=normalized,
+            probability=probability,
+            chunk_index=-1,
+            accepted=True,
+        )
+        return True
+
+    def _language_policy_snapshot(self) -> LanguagePolicySnapshot:
         explicit_language = None if self.runtime.language == "auto" else self.runtime.language
-        return self.language_window.snapshot(
+        snapshot = self.language_window.snapshot(
             explicit_language=explicit_language,
             previous_language=self.previous_clean_language,
-        ).to_dict()
+        )
+        if explicit_language is None and self.language_pinning_enabled and self._pinned_language:
+            return LanguagePolicySnapshot(
+                expected_language=self._pinned_language,
+                expected_scripts=expected_scripts_for_language(self._pinned_language),
+                source=self._language_pin_source or "cpu_language_pin",
+                observations=snapshot.observations,
+                distribution=snapshot.distribution,
+            )
+        return snapshot
 
     @property
     def current_rtf(self) -> float:
@@ -189,11 +264,7 @@ class ASROrchestrator:
                 if self.execution_plan is not None
                 else self.runtime.vad_filter
             )
-        explicit_language = None if self.runtime.language == "auto" else self.runtime.language
-        language_policy = self.language_window.snapshot(
-            explicit_language=explicit_language,
-            previous_language=self.previous_clean_language,
-        )
+        language_policy = self._language_policy_snapshot()
         features = ChunkQualityAudioFeatures(
             chunk_index=chunk_index,
             total_chunks=total_chunks,
@@ -211,7 +282,10 @@ class ASROrchestrator:
         chunk_started = time.perf_counter()
         attempts: list[ASRAttemptResult] = []
 
-        primary_options = self._build_primary_strategy(internal_vad_allowed)
+        primary_options = self._build_primary_strategy(
+            internal_vad_allowed,
+            pinned_language=language_policy.expected_language,
+        )
         primary_attempt = self._run_attempt(
             chunk_input,
             options=primary_options,
@@ -239,10 +313,11 @@ class ASROrchestrator:
                 primary_candidate,
                 internal_vad_allowed=internal_vad_allowed,
                 retry_beam_size=self._quality_retry_beam(),
-                retry_best_of=max(1, self.execution_plan.repair.escalation_best_of),
+                retry_best_of=self._quality_retry_best_of(),
                 initial_prompt=self._build_prompt(include_context=False),
             )
             for instruction in instructions:
+                instruction = self._adapt_language_retry_instruction(instruction)
                 authorization = self.repair_coordinator.authorize(
                     instruction,
                     speed_governor_active=self.speed_governor_active,
@@ -371,6 +446,9 @@ class ASROrchestrator:
         final_segments = [] if dropped_as_silence else list(final_attempt.segments)
         self._apply_final_flags(final_segments, final_decision, len(attempts))
 
+        if final_decision.is_clean:
+            self._update_language_pin(final_attempt, chunk_index=chunk_index)
+
         if dropped_as_silence:
             self._emit(
                 "silence_drop",
@@ -415,6 +493,14 @@ class ASROrchestrator:
                 "speed_state": self.speed_state.to_dict(),
                 "language_policy": language_policy.to_dict(),
                 "language_window": self.language_window.to_dict(),
+                "cpu_fast_path_enabled": self.cpu_fast_path_enabled,
+                "language_pin": {
+                    "enabled": self.language_pinning_enabled,
+                    "language": self._pinned_language,
+                    "probability": self._pinned_language_probability,
+                    "source": self._language_pin_source,
+                    "accepted_switches": self._language_switch_count,
+                },
                 "target_rtf": self.speed_state.target_rtf,
                 "current_rtf": round(self.current_rtf, 6),
                 "speed_governor_active": self.speed_governor_active,
@@ -450,6 +536,62 @@ class ASROrchestrator:
             attempts=attempts,
             dropped_as_silence=dropped_as_silence,
         )
+
+    def _adapt_language_retry_instruction(
+        self,
+        instruction: RepairInstruction,
+    ) -> RepairInstruction:
+        if not self.language_pinning_enabled or instruction.action is not RepairAction.LANGUAGE_RETRY:
+            return instruction
+        # A language-instability signal under a forced language token must be
+        # re-evaluated with automatic detection. Repeating the same pinned token
+        # would make code-switch recovery impossible.
+        return replace(
+            instruction,
+            strategy_name="cpu_language_auto_retry_v1",
+            language="auto",
+        )
+
+    def _update_language_pin(
+        self,
+        attempt: ASRAttemptResult,
+        *,
+        chunk_index: int,
+    ) -> None:
+        if not self.language_pinning_enabled:
+            return
+        normalized = (attempt.detected_language or "").strip().lower()
+        probability = attempt.language_probability
+        if not _WHISPER_LANGUAGE_CODE_RE.fullmatch(normalized):
+            return
+        if probability is not None and float(probability) < self.language_probe_min_probability:
+            return
+        if self._pinned_language is None:
+            self.seed_language(normalized, probability, source="first_clean_chunk")
+            return
+        if (
+            attempt.strategy_name == "cpu_language_auto_retry_v1"
+            and normalized != self._pinned_language
+        ):
+            previous = self._pinned_language
+            self.language_window.clear()
+            self._pinned_language = normalized
+            self._pinned_language_probability = (
+                None if probability is None else float(probability)
+            )
+            self._language_pin_source = "accepted_code_switch_reprobe"
+            self._language_switch_count += 1
+            self.previous_clean_language = normalized
+            self.language_window.observe(
+                language=normalized,
+                probability=probability,
+                chunk_index=chunk_index,
+                accepted=True,
+            )
+            self._emit(
+                "language_switch",
+                f"Accepted language switch after automatic re-probe: {previous} -> {normalized}.",
+            )
 
     @staticmethod
     def _attempt_from_repair_candidate(candidate: RepairCandidate) -> ASRAttemptResult:
@@ -572,6 +714,7 @@ class ASROrchestrator:
             drop_overlap_before=drop_overlap_before,
             decode_options=options,
         )
+        language_reprobe = options.strategy_name == "cpu_language_auto_retry_v1"
         decision = evaluate_chunk_quality(
             segments,
             ChunkQualityAudioFeatures(
@@ -581,10 +724,14 @@ class ASROrchestrator:
                 chunk_duration=features.chunk_duration,
                 speech_window_count=features.speech_window_count,
                 speech_duration=features.speech_duration,
-                expected_language=features.expected_language,
-                previous_language=features.previous_language,
-                expected_scripts=features.expected_scripts,
-                language_policy_source=features.language_policy_source,
+                expected_language=None if language_reprobe else features.expected_language,
+                previous_language=None if language_reprobe else features.previous_language,
+                expected_scripts=() if language_reprobe else features.expected_scripts,
+                language_policy_source=(
+                    "cpu_language_auto_reprobe"
+                    if language_reprobe
+                    else features.language_policy_source
+                ),
                 detected_language=detected_language,
                 language_probability=language_probability,
                 source=features.source,
@@ -607,7 +754,29 @@ class ASROrchestrator:
             stats=stats,
         )
 
-    def _build_primary_strategy(self, internal_vad_allowed: bool) -> ASRDecodeOptions:
+    def _build_primary_strategy(
+        self,
+        internal_vad_allowed: bool,
+        *,
+        pinned_language: str | None = None,
+    ) -> ASRDecodeOptions:
+        if self.cpu_fast_path_enabled:
+            cpu_fast = self.execution_plan.cpu_fast_path if self.execution_plan is not None else None
+            return ASRDecodeOptions(
+                strategy_name="primary_cpu_adaptive_fast_v1",
+                temperature=0.0,
+                beam_size=max(1, cpu_fast.primary_beam_size if cpu_fast is not None else 1),
+                best_of=1,
+                patience=1.0,
+                condition_on_previous_text=False,
+                initial_prompt=self._build_prompt(include_context=False),
+                vad_filter=internal_vad_allowed,
+                language=(
+                    pinned_language
+                    if self.language_pinning_enabled and pinned_language
+                    else None
+                ),
+            )
         if self.cascade_enabled:
             return ASRDecodeOptions(
                 strategy_name="primary_realtime_fast",
@@ -647,13 +816,8 @@ class ASROrchestrator:
     ) -> list[ASRDecodeOptions]:
         retry_beam = self._quality_retry_beam()
         retry_best_of = (
-            max(
-                1,
-                self.execution_plan.repair.escalation_best_of
-                if self.execution_plan is not None
-                else int(getattr(self.config, "realtime_escalation_best_of", 1) or 1),
-            )
-            if self.cascade_enabled
+            self._quality_retry_best_of()
+            if self.cascade_enabled or self.cpu_fast_path_enabled
             else max(1, retry_beam)
         )
         strategies = [
@@ -706,6 +870,10 @@ class ASROrchestrator:
         return "not_retryable"
 
     def _quality_retry_beam(self) -> int:
+        if self.cpu_fast_path_enabled and self.execution_plan is not None:
+            cpu_fast = self.execution_plan.cpu_fast_path
+            if cpu_fast is not None:
+                return max(1, cpu_fast.retry_beam_size)
         if self.cascade_enabled:
             return max(
                 1,
@@ -721,6 +889,15 @@ class ASROrchestrator:
         if configured is not None:
             return max(1, int(configured))
         return max(1, int(self.runtime.beam_size) + 1)
+
+    def _quality_retry_best_of(self) -> int:
+        if self.cpu_fast_path_enabled and self.execution_plan is not None:
+            cpu_fast = self.execution_plan.cpu_fast_path
+            if cpu_fast is not None:
+                return max(1, cpu_fast.retry_best_of)
+        if self.execution_plan is not None:
+            return max(1, self.execution_plan.repair.escalation_best_of)
+        return max(1, int(getattr(self.config, "realtime_escalation_best_of", 1) or 1))
 
     def _is_realtime_cascade_enabled(self) -> bool:
         enabled = (
@@ -754,6 +931,17 @@ class ASROrchestrator:
         self._processed_chunks = processed_chunks
         self._processed_audio_seconds = processed_audio
         self._decode_wall_seconds = elapsed
+
+        if self.cpu_fast_path_enabled:
+            # CPU v1 already has a strict job-wide repair budget. The realtime
+            # target (0.85 by default) is unattainable on the supported low-end
+            # CPU and would otherwise suppress every quality retry after chunk 2.
+            self.speed_state.update(
+                processed_audio_seconds=processed_audio,
+                elapsed_seconds=elapsed,
+                multiplier=999999.0,
+            )
+            return
 
         if processed_chunks >= self.throttle_after_chunks:
             was_active = self.speed_state.governor_active
@@ -807,7 +995,11 @@ class ASROrchestrator:
         segments: list[TranscriptSegment], decision: QualityDecision, strategy_name: str
     ) -> None:
         gate_flags = set(decision.flags)
-        if strategy_name not in {"primary_contextual", "primary_realtime_fast"}:
+        if strategy_name not in {
+            "primary_contextual",
+            "primary_realtime_fast",
+            "primary_cpu_adaptive_fast_v1",
+        }:
             gate_flags.add("orchestrator_retry_used")
         if str(decision.status) == QualityDecisionStatus.REVIEW_ONLY.value:
             gate_flags.add("orchestrator_review")

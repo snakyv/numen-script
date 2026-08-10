@@ -18,6 +18,7 @@ class ChunkSource(StrEnum):
 
     EXTERNAL_VAD = "vad"
     EXTERNAL_VAD_COMPACT = "vad_compact"
+    EXTERNAL_VAD_CPU_SUPERCHUNK = "vad_cpu_superchunk"
     FIXED_TIME = "time"
     INTERNAL_ASR_VAD = "internal_asr_vad"
 

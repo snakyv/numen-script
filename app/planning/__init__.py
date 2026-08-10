@@ -1,7 +1,12 @@
 from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.planning.planner import ExecutionPlanner, PlanningResult
-from app.planning.plans import ExecutionDeviation, ResolvedExecutionPlan, ResourceAdmissionPlan
+from app.planning.plans import (
+    CpuFastPathPlan,
+    ExecutionDeviation,
+    ResolvedExecutionPlan,
+    ResourceAdmissionPlan,
+)
 from app.planning.serialization import (
     ExecutionPlanIntegrityError,
     execution_plan_from_dict,
@@ -12,6 +17,7 @@ from app.segmentation.contracts import SegmentationOwner
 
 __all__ = [
     "AudioFacts",
+    "CpuFastPathPlan",
     "ExecutionDeviation",
     "ExecutionPlanIntegrityError",
     "ExecutionPlanValidationError",

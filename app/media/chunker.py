@@ -114,8 +114,10 @@ def build_smart_chunk_plan(
         raise ValueError("External VAD ownership requires a non-empty speech window plan.")
 
     mode = (chunking_mode or "vad").strip().lower()
+    if mode not in {"vad", "vad_compact", "cpu_superchunk"}:
+        raise ValueError(f"Unsupported external-VAD chunking mode: {mode}")
     max_window = max(3.0, min(float(chunk_length_seconds), float(max_speech_window_seconds)))
-    if mode == "vad_compact":
+    if mode in {"vad_compact", "cpu_superchunk"}:
         max_window = max(
             max_window,
             min(float(chunk_length_seconds), float(compact_max_chunk_seconds or max_window)),
@@ -136,6 +138,7 @@ def build_smart_chunk_plan(
                     float(chunk_overlap_seconds),
                     max(0.0, max_window / 4.0),
                 ),
+                max_duration_slack=(0.0 if mode == "cpu_superchunk" else 0.15),
             )
         )
 
@@ -147,7 +150,13 @@ def build_smart_chunk_plan(
     if not safe_windows:
         raise ValueError("External VAD produced no chunks after boundary validation.")
 
-    source = ChunkSource.EXTERNAL_VAD_COMPACT if mode == "vad_compact" else ChunkSource.EXTERNAL_VAD
+    source = (
+        ChunkSource.EXTERNAL_VAD_COMPACT
+        if mode == "vad_compact"
+        else ChunkSource.EXTERNAL_VAD_CPU_SUPERCHUNK
+        if mode == "cpu_superchunk"
+        else ChunkSource.EXTERNAL_VAD
+    )
     chunks: list[AudioChunk] = []
     for source_index, window in enumerate(sorted(safe_windows, key=lambda item: (item.start, item.end))):
         timeline_start = max(0.0, min(float(window.start), total_duration_seconds))
@@ -247,6 +256,7 @@ def _split_long_window(
     max_duration: float,
     min_chunk_seconds: float,
     hard_split_overlap_seconds: float,
+    max_duration_slack: float = 0.15,
 ) -> list[SpeechWindow]:
     if window.duration <= max_duration:
         return [window]
@@ -256,19 +266,32 @@ def _split_long_window(
 
     while stack:
         current = stack.pop(0)
-        if current.duration <= max_duration * 1.15:
+        effective_limit = max_duration * (1.0 + max(0.0, max_duration_slack))
+        if current.duration <= effective_limit + 1e-6:
             pieces.append(current)
             continue
 
         gap = _best_split_gap(current, min_chunk_seconds=min_chunk_seconds)
         if gap is None:
             split_at = min(current.end, current.start + max_duration)
-            half_overlap = min(
-                max(0.0, hard_split_overlap_seconds) / 2.0,
-                max(0.0, (current.duration - 0.1) / 4.0),
-            )
-            left_end = min(current.end, split_at + half_overlap)
-            right_start = max(current.start, split_at - half_overlap)
+            if max_duration_slack <= 0.0:
+                # Symmetric overlap makes the left side exceed the hard maximum
+                # and can feed the same piece back into the queue forever (for
+                # example 91s with a 90s limit). Put the complete overlap on the
+                # right side so progress and the hard bound are both guaranteed.
+                overlap = min(
+                    max(0.0, hard_split_overlap_seconds),
+                    max(0.0, max_duration - 0.1),
+                )
+                left_end = split_at
+                right_start = max(current.start, split_at - overlap)
+            else:
+                half_overlap = min(
+                    max(0.0, hard_split_overlap_seconds) / 2.0,
+                    max(0.0, (current.duration - 0.1) / 4.0),
+                )
+                left_end = min(current.end, split_at + half_overlap)
+                right_start = max(current.start, split_at - half_overlap)
         else:
             left_end = max(current.start, gap.start)
             right_start = min(current.end, gap.end)

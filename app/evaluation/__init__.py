@@ -9,6 +9,11 @@ from app.evaluation.challenge_metrics import (
     calculate_subtitle_diagnostics,
 )
 from app.evaluation.comparison import ComparisonVerdict, compare_runs
+from app.evaluation.cpu_fast_path_gate import (
+    CpuFastPathGatePair,
+    CpuFastPathGateReport,
+    evaluate_cpu_fast_path_gate,
+)
 from app.evaluation.diarization_metrics import DiarizationMetrics, calculate_diarization_metrics
 from app.evaluation.manifest import (
     CORPUS_SCHEMA_VERSION,
@@ -84,6 +89,8 @@ __all__ = [
     "CorpusQualificationReport",
     "CorpusSplit",
     "CorpusState",
+    "CpuFastPathGatePair",
+    "CpuFastPathGateReport",
     "DiarizationMetrics",
     "ErrorRateMetrics",
     "IntervalDetectionMetrics",
@@ -124,6 +131,7 @@ __all__ = [
     "calculate_subtitle_diagnostics",
     "calculate_wer",
     "compare_runs",
+    "evaluate_cpu_fast_path_gate",
     "load_corpus_manifest",
     "load_qualification_policy",
     "qualify_corpus",

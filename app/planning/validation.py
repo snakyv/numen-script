@@ -151,6 +151,33 @@ def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult
     if not 0.0 <= plan.decoding.language_window_min_probability <= 1.0:
         errors.append("language_window_min_probability must be between 0 and 1.")
 
+    cpu_fast = plan.cpu_fast_path
+    if cpu_fast is not None:
+        if cpu_fast.enabled and not cpu_fast.requested:
+            errors.append("CPU fast path cannot be enabled unless it was requested.")
+        if cpu_fast.enabled and plan.model.device != "cpu":
+            errors.append("CPU fast path requires a CPU model plan.")
+        if cpu_fast.enabled and plan.model.engine != "standard":
+            errors.append("CPU fast path requires the standard ASR engine.")
+        if cpu_fast.enabled and plan.model.selected_profile == "realtime_quality":
+            errors.append("CPU fast path cannot replace the realtime_quality pipeline.")
+        if cpu_fast.primary_beam_size < 1 or cpu_fast.retry_beam_size < 1:
+            errors.append("CPU fast-path beam sizes must be at least 1.")
+        if cpu_fast.retry_best_of < 1:
+            errors.append("CPU fast-path retry_best_of must be at least 1.")
+        if not 15.0 <= cpu_fast.superchunk_target_seconds <= cpu_fast.superchunk_max_seconds:
+            errors.append("CPU superchunk target must be >= 15 and <= its maximum.")
+        if cpu_fast.superchunk_max_seconds > 300.0:
+            errors.append("CPU superchunk maximum must not exceed 300 seconds.")
+        if not 0.0 <= cpu_fast.superchunk_max_gap_seconds <= 30.0:
+            errors.append("CPU superchunk gap must be in range [0, 30].")
+        if not 5.0 <= cpu_fast.language_probe_seconds <= 30.0:
+            errors.append("CPU language probe duration must be in range [5, 30].")
+        if not 0.0 <= cpu_fast.language_probe_min_probability <= 1.0:
+            errors.append("CPU language probe probability must be in range [0, 1].")
+        if cpu_fast.max_in_memory_mb < 16 or cpu_fast.min_free_ram_mb < 256:
+            errors.append("CPU fast-path RAM limits are below their safe minimums.")
+
     supported = plan.hardware_facts.compute_types_for(plan.model.device)
     if supported and plan.model.compute_type not in {*supported, "auto", "default"}:
         errors.append(

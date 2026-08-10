@@ -182,6 +182,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Не сравнивать confidence_retry on/off, использовать текущую настройку конфигурации.",
     )
+    benchmark.add_argument(
+        "--compare-cpu-fast-path",
+        action="store_true",
+        help=(
+            "Запустить парные CPU_ADAPTIVE_FAST_PATH=off/on кейсы и сформировать "
+            "speed/WER/hallucination gate."
+        ),
+    )
+    benchmark.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        help="Модели для A/B-сравнения, например: medium large-v3-turbo.",
+    )
     add_common_options(benchmark)
 
     add_evaluate_parser(sub, add_common_options)
@@ -326,6 +340,29 @@ def _print_benchmark_summary(report, output_path: Path | None) -> None:
             f"quality={_format_metric(case.quality_score, digits=0)} | "
             f"retry_gain={_format_metric(case.retry_improvement, digits=2)}"
         )
+
+    gate = report.cpu_fast_path_gate
+    if gate:
+        print("\nCPU Adaptive Fast Path gate:")
+        print(
+            f"  ready={str(bool(gate.get('ready'))).lower()} | "
+            f"passed={str(bool(gate.get('passed'))).lower()}"
+        )
+        for pair in gate.get("pairs", []):
+            if not isinstance(pair, dict):
+                continue
+            print(
+                "  "
+                f"{pair.get('key')} | "
+                f"RTF {pair.get('baseline_rtf')} -> {pair.get('candidate_rtf')} | "
+                f"reduction={float(pair.get('rtf_reduction', 0.0)) * 100:.1f}% | "
+                f"WER delta={_format_metric(pair.get('wer_delta'))} | "
+                f"chunks={pair.get('baseline_chunk_count')} -> "
+                f"{pair.get('candidate_chunk_count')} | "
+                f"passed={str(bool(pair.get('passed'))).lower()}"
+            )
+        for issue in gate.get("issues", []):
+            print(f"  WARNING: {issue}")
 
 
 def _print_runtime_payload(payload: dict[str, object]) -> None:
@@ -476,6 +513,8 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
         profiles=profiles,
         compare_prepared_audio=not args.no_compare_prepared_audio,
         compare_retry=not args.no_compare_retry,
+        compare_cpu_fast_path=bool(args.compare_cpu_fast_path),
+        models=tuple(args.models or ()),
     )
 
     runner = BenchmarkRunner.from_reference_path(

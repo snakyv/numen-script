@@ -472,6 +472,7 @@ class PipelineStageTimings:
     vad_seconds: float = 0.0
     chunking_seconds: float = 0.0
     audio_decode_seconds: float = 0.0
+    language_probe_seconds: float = 0.0
     asr_primary_seconds: float = 0.0
     asr_retry_seconds: float = 0.0
     confidence_retry_seconds: float = 0.0
@@ -811,6 +812,7 @@ class PipelineTelemetry:
     micro_rescue: dict[str, Any] = field(default_factory=dict)
     repair: dict[str, Any] = field(default_factory=dict)
     alignment: dict[str, Any] = field(default_factory=dict)
+    cpu_fast_path: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -850,13 +852,19 @@ class BenchmarkReport:
     reference_file: str | None
     created_at_utc: str
     cases: list[BenchmarkCaseResult]
+    cpu_fast_path_gate: dict[str, Any] = field(default_factory=dict)
 
     def best_by_wer(self) -> BenchmarkCaseResult | None:
         scored = [case for case in self.cases if case.wer is not None]
         return min(scored, key=lambda case: cast(float, case.wer)) if scored else None
 
     def best_by_rtf(self) -> BenchmarkCaseResult | None:
-        return min(self.cases, key=lambda case: case.rtf) if self.cases else None
+        completed = [
+            case
+            for case in self.cases
+            if case.audio_duration_seconds > 0 and case.details.get("error") is None
+        ]
+        return min(completed, key=lambda case: case.rtf) if completed else None
 
     def to_dict(self) -> dict[str, Any]:
         best_wer = self.best_by_wer()
@@ -869,6 +877,7 @@ class BenchmarkReport:
             "best_by_wer": None if best_wer is None else best_wer.name,
             "best_by_rtf": None if best_rtf is None else best_rtf.name,
             "cases": [case.to_dict() for case in self.cases],
+            "cpu_fast_path_gate": dict(self.cpu_fast_path_gate),
         }
 
 

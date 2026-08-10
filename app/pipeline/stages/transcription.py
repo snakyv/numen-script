@@ -11,11 +11,13 @@ from app.core.micro_rescue import MicroRescueController
 from app.core.models import AudioPreparationReport, PipelineStageTimings, TranscriptSegment
 from app.export.exporters import export_txt, export_txt_with_timestamps
 from app.media.decoder import (
+    DecodedAudioBuffer,
+    decode_audio_for_slicing,
     decode_audio_to_float32,
     extract_audio_chunk,
     human_duration,
     remove_file_silent,
-    slice_audio_array,
+    select_language_probe_range,
 )
 from app.pipeline.context import PipelineContext
 from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
@@ -51,7 +53,7 @@ class TranscriptionRepairStage(
     JsonPipelineStage[TranscriptionRepairInput, TranscriptionRepairArtifact]
 ):
     stage_id = "repair"
-    stage_version = "2"
+    stage_version = "3"
     stage_label = "Transcribing and repairing speech chunks"
     dependencies = ("segmentation",)
 
@@ -111,6 +113,7 @@ class TranscriptionRepairStage(
             "micro_rescue_report": value.micro_rescue_report,
             "speed_state": value.speed_state,
             "segmentation_report": value.segmentation_report,
+            "cpu_fast_path_report": value.cpu_fast_path_report,
         }
 
     def decode(self, payload: dict[str, Any]) -> TranscriptionRepairArtifact:
@@ -144,6 +147,7 @@ class TranscriptionRepairStage(
             ),
             speed_state=dict(payload.get("speed_state", {})),
             segmentation_report=dict(payload.get("segmentation_report", {})),
+            cpu_fast_path_report=dict(payload.get("cpu_fast_path_report", {})),
         )
 
 
@@ -214,38 +218,148 @@ class TranscriptionRepairExecutor:
             repair_coordinator=repair_coordinator,
         )
 
-        decoded_audio = None
-        in_memory_chunks_enabled = (
+        cpu_fast = getattr(transcriber.execution_plan, "cpu_fast_path", None)
+        cpu_fast_path_report: dict[str, Any] = {
+            "version": "cpu-adaptive-fast-path-v1",
+            "requested": bool(cpu_fast is not None and cpu_fast.requested),
+            "enabled": bool(cpu_fast is not None and cpu_fast.enabled),
+            "disabled_reason": None if cpu_fast is None else cpu_fast.disabled_reason,
+            "planned_chunks": total_chunks,
+            "primary_decode_calls": 0,
+            "extra_decode_calls": 0,
+            "language_detection_calls": 0,
+            "language_probe": {"attempted": False},
+            "audio_buffer": {"enabled": False},
+        }
+        if first_language and cpu_fast is not None and cpu_fast.enabled:
+            asr_orchestrator.seed_language(
+                first_language,
+                first_language_probability,
+                source="resume_checkpoint",
+            )
+
+        audio_buffer: DecodedAudioBuffer | None = None
+        realtime_in_memory_enabled = (
             transcriber.execution_plan.segmentation.in_memory_chunks_enabled
             and transcriber.execution_plan.model.selected_profile == "realtime_quality"
             and total_chunks > 0
         )
-        if in_memory_chunks_enabled:
+        cpu_audio_buffer_enabled = bool(cpu_fast is not None and cpu_fast.enabled and total_chunks > 0)
+        if realtime_in_memory_enabled or cpu_audio_buffer_enabled:
             try:
                 audio_decode_started = time.perf_counter()
-                transcriber._emit_event("audio", "Decoding transcription audio once for in-memory chunk slicing.")
-                decoded_audio = decode_audio_to_float32(
-                    source_audio,
-                    transcriber.execution_plan.preparation.target_sample_rate,
-                )
+                transcriber._emit_event("audio", "Decoding transcription audio once for reusable slicing.")
+                sample_rate = transcriber.execution_plan.preparation.target_sample_rate
+                if cpu_audio_buffer_enabled and cpu_fast is not None:
+                    audio_buffer = decode_audio_for_slicing(
+                        source_audio,
+                        sample_rate,
+                        duration_seconds=transcription_duration,
+                        temp_dir=temp_root,
+                        max_in_memory_mb=cpu_fast.max_in_memory_mb,
+                        min_free_ram_mb=cpu_fast.min_free_ram_mb,
+                    )
+                else:
+                    decoded_audio = decode_audio_to_float32(source_audio, sample_rate)
+                    audio_buffer = DecodedAudioBuffer(
+                        sample_rate=sample_rate,
+                        sample_count=int(decoded_audio.shape[0]),
+                        storage="memory",
+                        estimated_bytes=int(decoded_audio.nbytes),
+                        available_ram_before_bytes=None,
+                        samples=decoded_audio,
+                    )
                 stage_timings.audio_decode_seconds = time.perf_counter() - audio_decode_started
+                cpu_fast_path_report["audio_buffer"] = {
+                    "enabled": True,
+                    **audio_buffer.to_dict(),
+                }
                 transcriber.logger.info(
-                    "Realtime in-memory chunks enabled: samples=%d sample_rate=%d",
-                    int(decoded_audio.shape[0]),
-                    transcriber.execution_plan.preparation.target_sample_rate,
+                    "Reusable audio buffer enabled: storage=%s samples=%d sample_rate=%d",
+                    audio_buffer.storage,
+                    audio_buffer.sample_count,
+                    sample_rate,
                 )
             except (PipelineOwnershipLostError, PipelineCancelledError):
                 raise
             except Exception as exc:
-                decoded_audio = None
+                audio_buffer = None
+                cpu_fast_path_report["audio_buffer"] = {
+                    "enabled": False,
+                    "fallback_reason": type(exc).__name__,
+                }
                 transcriber._emit_event(
                     "audio",
-                    f"In-memory chunk slicing unavailable, falling back to FFmpeg chunks: {exc}",
+                    f"Reusable audio slicing unavailable, falling back to FFmpeg chunks: {exc}",
                 )
                 transcriber.logger.warning(
-                    "In-memory chunk slicing unavailable, using FFmpeg chunk extraction: %s",
+                    "Reusable audio slicing unavailable, using FFmpeg chunk extraction: %s",
                     exc,
                 )
+
+        if (
+            cpu_fast is not None
+            and cpu_fast.enabled
+            and cpu_fast.language_probe_enabled
+            and first_language is None
+            and audio_buffer is not None
+            and start_idx < total_chunks
+        ):
+            detect_language = getattr(transcriber.engine, "detect_language", None)
+            if callable(detect_language):
+                probe_start, probe_duration, probe_speech = select_language_probe_range(
+                    speech_plan,
+                    total_duration_seconds=transcription_duration,
+                    probe_seconds=cpu_fast.language_probe_seconds,
+                )
+                probe_report: dict[str, Any] = {
+                    "attempted": True,
+                    "start_seconds": probe_start,
+                    "duration_seconds": probe_duration,
+                    "speech_seconds": probe_speech,
+                }
+                try:
+                    transcriber._check_active("before_language_probe")
+                    probe_audio = audio_buffer.slice(
+                        start_seconds=probe_start,
+                        duration_seconds=probe_duration,
+                    )
+                    language, probability, probe_stats = detect_language(probe_audio)
+                    transcriber._check_active("after_language_probe")
+                    probe_seconds = float(probe_stats.get("inference_seconds", 0.0) or 0.0)
+                    stage_timings.language_probe_seconds = probe_seconds
+                    asr_inference_seconds_total += probe_seconds
+                    accepted = asr_orchestrator.seed_language(
+                        language,
+                        probability,
+                        source="representative_language_probe",
+                    )
+                    probe_report.update(
+                        {
+                            "detected_language": language,
+                            "language_probability": probability,
+                            "accepted_for_pinning": accepted,
+                            "inference_seconds": round(probe_seconds, 4),
+                        }
+                    )
+                    cpu_fast_path_report["language_detection_calls"] = 1
+                    if language:
+                        first_language = language
+                        first_language_probability = probability
+                except (PipelineOwnershipLostError, PipelineCancelledError):
+                    raise
+                except Exception as exc:
+                    probe_report["fallback_reason"] = type(exc).__name__
+                    transcriber.logger.warning(
+                        "CPU language probe failed; the first ASR chunk will detect language: %s",
+                        exc,
+                    )
+                cpu_fast_path_report["language_probe"] = probe_report
+            else:
+                cpu_fast_path_report["language_probe"] = {
+                    "attempted": False,
+                    "fallback_reason": "engine_probe_unsupported",
+                }
 
         for idx in range(start_idx, total_chunks):
             transcriber._check_active(f"before_chunk:{idx}")
@@ -265,12 +379,10 @@ class TranscriptionRepairExecutor:
             store.save(manifest)
 
             try:
-                if decoded_audio is not None:
-                    chunk_input = slice_audio_array(
-                        decoded_audio,
+                if audio_buffer is not None:
+                    chunk_input = audio_buffer.slice(
                         start_seconds=chunk.start,
                         duration_seconds=chunk.duration,
-                        sample_rate=transcriber.execution_plan.preparation.target_sample_rate,
                     )
                 else:
                     extract_audio_chunk(
@@ -446,7 +558,8 @@ class TranscriptionRepairExecutor:
         micro_rescue_started = time.perf_counter()
         repair = transcriber.execution_plan.repair
         if transcriber.execution_plan.model.selected_profile == "realtime_quality" and repair.micro_rescue_enabled:
-            if decoded_audio is None:
+            full_audio = None if audio_buffer is None else audio_buffer.full_audio
+            if full_audio is None:
                 transcriber._emit_event("micro_rescue", "Micro-rescue skipped: in-memory audio is not available.")
                 micro_rescue_report = {
                     "enabled": False,
@@ -468,7 +581,7 @@ class TranscriptionRepairExecutor:
                 )
                 language_policy_snapshot = asr_orchestrator.current_language_policy()
                 merged_segments, micro_report = controller.run(
-                    audio=decoded_audio,
+                    audio=full_audio,
                     sample_rate=transcriber.execution_plan.preparation.target_sample_rate,
                     segments=merged_segments,
                     file_language=(
@@ -501,6 +614,8 @@ class TranscriptionRepairExecutor:
                 )
                 stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
         stage_timings.micro_rescue_seconds = time.perf_counter() - micro_rescue_started
+        if audio_buffer is not None:
+            audio_buffer.close()
 
         confidence_retry_started = time.perf_counter()
         repair_report_obj = repair_coordinator.build_report()
@@ -516,6 +631,50 @@ class TranscriptionRepairExecutor:
             "policy_version": repair_report["policy_version"],
             "ledger_hash": repair_report["ledger_hash"],
         }
+        primary_decode_calls = 0
+        extra_decode_calls = 0
+        automatic_language_calls = 0
+        for telemetry in chunk_telemetry:
+            orchestrator_stats = telemetry.get("orchestrator", {})
+            if not isinstance(orchestrator_stats, dict):
+                continue
+            attempts = orchestrator_stats.get("attempts", [])
+            if not isinstance(attempts, list):
+                continue
+            if attempts:
+                primary_decode_calls += 1
+                extra_decode_calls += max(0, len(attempts) - 1)
+            automatic_language_calls += sum(
+                1
+                for attempt in attempts
+                if isinstance(attempt, dict)
+                and isinstance(attempt.get("stats"), dict)
+                and bool(attempt["stats"].get("language_detection_requested"))
+            )
+        current_language_policy = getattr(
+            asr_orchestrator,
+            "current_language_policy",
+            None,
+        )
+        cpu_fast_path_report.update(
+            {
+                "primary_decode_calls": primary_decode_calls,
+                "extra_decode_calls": extra_decode_calls,
+                "language_detection_calls": (
+                    int(cpu_fast_path_report.get("language_detection_calls", 0) or 0)
+                    + automatic_language_calls
+                ),
+                "language_policy": (
+                    current_language_policy()
+                    if callable(current_language_policy)
+                    else {}
+                ),
+                "primary_beam_size": (
+                    None if cpu_fast is None else cpu_fast.primary_beam_size
+                ),
+                "retry_beam_size": None if cpu_fast is None else cpu_fast.retry_beam_size,
+            }
+        )
         stage_timings.confidence_retry_seconds = time.perf_counter() - confidence_retry_started
         return TranscriptionRepairArtifact(
             raw_segments=raw_segments,
@@ -534,4 +693,5 @@ class TranscriptionRepairExecutor:
             micro_rescue_report=micro_rescue_report,
             speed_state=asr_orchestrator.speed_state.to_dict(),
             segmentation_report=segmentation_report.to_dict(),
+            cpu_fast_path_report=cpu_fast_path_report,
         )

@@ -14,6 +14,7 @@ from app.planning.intent import TranscriptionIntent
 from app.planning.plans import (
     PLAN_VERSION,
     PLANNER_VERSION,
+    CpuFastPathPlan,
     DecodingPlan,
     EnrichmentPlan,
     ModelPlan,
@@ -130,6 +131,29 @@ class ExecutionPlanner:
             external_vad_enabled = False
             internal_vad_enabled = False
 
+        cpu_fast_requested = bool(effective_config.cpu_adaptive_fast_path)
+        cpu_fast_disabled_reason: str | None = None
+        if not cpu_fast_requested:
+            cpu_fast_disabled_reason = "feature_flag_disabled"
+        elif runtime.device != "cpu":
+            cpu_fast_disabled_reason = "non_cpu_runtime"
+        elif runtime.engine != "standard":
+            # Array inputs intentionally use WhisperModel rather than the
+            # version-dependent batched wrapper, so claiming a batched plan here
+            # would make execution evidence inaccurate.
+            cpu_fast_disabled_reason = "standard_engine_required"
+        elif runtime.profile_name == "realtime_quality":
+            cpu_fast_disabled_reason = "realtime_quality_has_dedicated_fast_path"
+        cpu_fast_enabled = cpu_fast_disabled_reason is None
+        if cpu_fast_requested:
+            reasons = (
+                *reasons,
+                (
+                    "CPU Adaptive Fast Path v1 admitted."
+                    if cpu_fast_enabled
+                    else f"CPU Adaptive Fast Path v1 not admitted: {cpu_fast_disabled_reason}."
+                ),
+            )
         candidate = ResolvedExecutionPlan(
             plan_version=PLAN_VERSION,
             planner_version=PLANNER_VERSION,
@@ -245,6 +269,33 @@ class ExecutionPlanner:
             ),
             decision_reasons=tuple(reasons),
             warnings=(),
+            cpu_fast_path=CpuFastPathPlan(
+                requested=cpu_fast_requested,
+                enabled=cpu_fast_enabled,
+                disabled_reason=cpu_fast_disabled_reason,
+                primary_beam_size=effective_config.cpu_fast_primary_beam_size,
+                retry_beam_size=effective_config.cpu_fast_retry_beam_size,
+                retry_best_of=effective_config.cpu_fast_retry_best_of,
+                superchunk_target_seconds=effective_config.cpu_superchunk_target_seconds,
+                superchunk_max_seconds=effective_config.cpu_superchunk_max_seconds,
+                superchunk_max_gap_seconds=effective_config.cpu_superchunk_max_gap_seconds,
+                language_probe_enabled=(
+                    cpu_fast_enabled
+                    and effective_config.cpu_language_probe_enabled
+                    and runtime.language == "auto"
+                ),
+                language_probe_seconds=effective_config.cpu_language_probe_seconds,
+                language_probe_min_probability=(
+                    effective_config.cpu_language_probe_min_probability
+                ),
+                language_pinning_enabled=(
+                    cpu_fast_enabled
+                    and effective_config.cpu_language_pinning_enabled
+                    and runtime.language == "auto"
+                ),
+                max_in_memory_mb=effective_config.cpu_fast_max_in_memory_mb,
+                min_free_ram_mb=effective_config.cpu_fast_min_free_ram_mb,
+            ),
             resource_admission=ResourceAdmissionPlan(
                 policy_version=resource_decision.policy_version,
                 status=resource_decision.status.value,

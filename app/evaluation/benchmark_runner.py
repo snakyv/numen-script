@@ -10,6 +10,7 @@ from typing import Any
 from app.core.config import AppConfig
 from app.core.models import BenchmarkCaseResult, BenchmarkReport
 from app.core.pipeline import LocalTranscriber
+from app.evaluation.cpu_fast_path_gate import evaluate_cpu_fast_path_gate
 from app.evaluation.metrics import calculate_error_rates, calculate_performance_metrics
 from app.evaluation.reference_loader import ReferenceTranscript, load_reference
 from app.media.file_utils import build_output_paths
@@ -25,6 +26,8 @@ class BenchmarkCase:
     smart_audio_prep: bool
     confidence_retry: bool
     use_prepared_audio: bool = True
+    cpu_adaptive_fast_path: bool | None = None
+    model_size: str | None = None
     extra_config: dict[str, Any] = field(default_factory=dict)
 
 
@@ -40,26 +43,48 @@ class BenchmarkMatrix:
     profiles: tuple[str, ...]
     compare_prepared_audio: bool = True
     compare_retry: bool = True
+    compare_cpu_fast_path: bool = False
+    models: tuple[str, ...] = ()
 
     def build_cases(self, base_config: AppConfig) -> list[BenchmarkCase]:
         cases: list[BenchmarkCase] = []
 
         for profile in self.profiles:
-            prep_values = (False, True) if self.compare_prepared_audio else (base_config.smart_audio_prep,)
-            retry_values = (False, True) if self.compare_retry else (base_config.confidence_retry,)
+            prep_values = (
+                (False, True)
+                if self.compare_prepared_audio
+                else (base_config.smart_audio_prep,)
+            )
+            retry_values = (
+                (False, True)
+                if self.compare_retry
+                else (base_config.confidence_retry,)
+            )
+            fast_path_values = (
+                (False, True) if self.compare_cpu_fast_path else (None,)
+            )
+            model_values: tuple[str | None, ...] = self.models or (None,)
 
             for prep in prep_values:
                 for retry in retry_values:
-                    name = f"{profile}__prep_{int(prep)}__retry_{int(retry)}"
-                    cases.append(
-                        BenchmarkCase(
-                            name=name,
-                            profile=profile,
-                            smart_audio_prep=prep,
-                            confidence_retry=retry,
-                            use_prepared_audio=prep,
-                        )
-                    )
+                    for model_size in model_values:
+                        for fast_path in fast_path_values:
+                            name = f"{profile}__prep_{int(prep)}__retry_{int(retry)}"
+                            if model_size is not None:
+                                name += f"__model_{model_size}"
+                            if self.compare_cpu_fast_path:
+                                name += f"__cpu_fast_{int(fast_path)}"
+                            cases.append(
+                                BenchmarkCase(
+                                    name=name,
+                                    profile=profile,
+                                    smart_audio_prep=prep,
+                                    confidence_retry=retry,
+                                    use_prepared_audio=prep,
+                                    cpu_adaptive_fast_path=fast_path,
+                                    model_size=model_size,
+                                )
+                            )
 
         return cases
 
@@ -93,12 +118,20 @@ class BenchmarkRunner:
         return cls(base_config, logger, reference=load_reference(reference_path))
 
     def _config_for_case(self, case: BenchmarkCase) -> AppConfig:
+        explicit_overrides = set(self.base_config.explicit_overrides)
         updates = {
             "profile": case.profile,
             "smart_audio_prep": case.smart_audio_prep,
             "confidence_retry": case.confidence_retry,
             **case.extra_config,
         }
+        if case.cpu_adaptive_fast_path is not None:
+            updates["cpu_adaptive_fast_path"] = case.cpu_adaptive_fast_path
+            explicit_overrides.add("cpu_adaptive_fast_path")
+        if case.model_size is not None:
+            updates["model_size"] = case.model_size
+            explicit_overrides.add("model_size")
+        updates["explicit_overrides"] = tuple(sorted(explicit_overrides))
 
         return replace(self.base_config, **updates)
 
@@ -149,6 +182,10 @@ class BenchmarkRunner:
                 "quality_summary": quality_summary,
                 "retry_report": retry_report,
                 "pipeline_metrics": pipeline_metrics,
+                "benchmark_case": {
+                    "cpu_adaptive_fast_path": case.cpu_adaptive_fast_path,
+                    "model_size_override": case.model_size,
+                },
             },
         )
 
@@ -156,10 +193,11 @@ class BenchmarkRunner:
         """Run all cases and return a structured report."""
 
         input_path = Path(input_file)
+        case_list = list(cases)
         results: list[BenchmarkCaseResult] = []
         started_at = now_utc_iso()
 
-        for case in cases:
+        for case in case_list:
             self.logger.info("Benchmark case started: %s", case.name)
             try:
                 results.append(self.run_case(input_path, case))
@@ -183,7 +221,13 @@ class BenchmarkRunner:
                         quality_score=None,
                         retry_improvement=None,
                         output_files={},
-                        details={"error": str(exc)},
+                        details={
+                            "error": str(exc),
+                            "benchmark_case": {
+                                "cpu_adaptive_fast_path": case.cpu_adaptive_fast_path,
+                                "model_size_override": case.model_size,
+                            },
+                        },
                     )
                 )
 
@@ -193,6 +237,8 @@ class BenchmarkRunner:
             created_at_utc=started_at,
             cases=results,
         )
+        if any(case.cpu_adaptive_fast_path is not None for case in case_list):
+            report.cpu_fast_path_gate = evaluate_cpu_fast_path_gate(results).to_dict()
 
         return report
 

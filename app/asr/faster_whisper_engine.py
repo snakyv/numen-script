@@ -235,8 +235,68 @@ class FasterWhisperEngine(ASREngine):
             "initial_prompt_chars": len(str(kwargs.get("initial_prompt") or "")),
             "strategy": "primary" if decode_options is None else decode_options.strategy_name,
             "vad_filter": bool(kwargs.get("vad_filter")),
+            "decode_language": kwargs.get("language") or "auto",
+            "language_detection_requested": kwargs.get("language") is None,
         }
         return normalized, detected_language, language_probability, stats
+
+    def detect_language(
+        self,
+        audio_input: AudioInput,
+    ) -> tuple[str | None, float | None, dict[str, Any]]:
+        """Run Faster-Whisper's eager encoder-side language probe only.
+
+        ``WhisperModel.transcribe`` resolves ``TranscriptionInfo`` before its
+        segment generator is consumed. Closing that untouched generator avoids
+        decoder work while using the public faster-whisper API.
+        """
+
+        options = ASRDecodeOptions(
+            strategy_name="cpu_language_probe_v1",
+            language="auto",
+            temperature=0.0,
+            beam_size=1,
+            best_of=1,
+            patience=1.0,
+            condition_on_previous_text=False,
+            initial_prompt="",
+            vad_filter=False,
+        )
+        kwargs = self._transcribe_kwargs(options)
+        kwargs["word_timestamps"] = False
+        input_kind = "array" if isinstance(audio_input, np.ndarray) else "path"
+        started = time.perf_counter()
+        segments_iter = None
+        try:
+            if isinstance(audio_input, np.ndarray):
+                audio = audio_input
+                if audio.dtype != np.float32 or not audio.flags.c_contiguous:
+                    audio = np.ascontiguousarray(audio, dtype=np.float32)
+                segments_iter, info = self.model.transcribe(audio, **kwargs)
+            else:
+                segments_iter, info = self.model.transcribe(str(audio_input), **kwargs)
+        except Exception as exc:
+            classified = classify_asr_failure(exc)
+            if classified is not None:
+                raise classified from exc
+            raise ASRError(f"Language probe failed: {exc}") from exc
+        finally:
+            close_generator = getattr(segments_iter, "close", None)
+            if callable(close_generator):
+                close_generator()
+
+        language = str(getattr(info, "language", "") or "").strip().lower() or None
+        probability_value = getattr(info, "language_probability", None)
+        probability = None if probability_value is None else float(probability_value)
+        elapsed = time.perf_counter() - started
+        return language, probability, {
+            "strategy": options.strategy_name,
+            "input_kind": input_kind,
+            "inference_seconds": round(elapsed, 4),
+            "detected_language": language,
+            "language_probability": probability,
+            "decoder_consumed": False,
+        }
 
     def _normalize_segments(
         self,

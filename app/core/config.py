@@ -483,6 +483,22 @@ class AppConfig:
     max_media_duration_seconds: int
     api_transcription_wait_timeout_seconds: float
     api_transcription_poll_interval_seconds: float
+    # CPU Adaptive Fast Path is deliberately opt-in. Keeping defaults here also
+    # preserves compatibility with tests and integrations that construct
+    # AppConfig directly instead of going through ``from_env``.
+    cpu_adaptive_fast_path: bool = False
+    cpu_fast_primary_beam_size: int = 1
+    cpu_fast_retry_beam_size: int = 5
+    cpu_fast_retry_best_of: int = 1
+    cpu_superchunk_target_seconds: float = 75.0
+    cpu_superchunk_max_seconds: float = 90.0
+    cpu_superchunk_max_gap_seconds: float = 3.0
+    cpu_language_probe_enabled: bool = True
+    cpu_language_probe_seconds: float = 30.0
+    cpu_language_probe_min_probability: float = 0.65
+    cpu_language_pinning_enabled: bool = True
+    cpu_fast_max_in_memory_mb: int = 256
+    cpu_fast_min_free_ram_mb: int = 1536
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -660,6 +676,34 @@ class AppConfig:
                 "API_TRANSCRIPTION_POLL_INTERVAL_SECONDS",
                 0.25,
             ),
+            cpu_adaptive_fast_path=_env_bool("CPU_ADAPTIVE_FAST_PATH", False),
+            cpu_fast_primary_beam_size=_env_int("CPU_FAST_PRIMARY_BEAM_SIZE", 1),
+            cpu_fast_retry_beam_size=_env_int("CPU_FAST_RETRY_BEAM_SIZE", 5),
+            cpu_fast_retry_best_of=_env_int("CPU_FAST_RETRY_BEST_OF", 1),
+            cpu_superchunk_target_seconds=_env_float(
+                "CPU_SUPERCHUNK_TARGET_SECONDS",
+                75.0,
+            ),
+            cpu_superchunk_max_seconds=_env_float(
+                "CPU_SUPERCHUNK_MAX_SECONDS",
+                90.0,
+            ),
+            cpu_superchunk_max_gap_seconds=_env_float(
+                "CPU_SUPERCHUNK_MAX_GAP_SECONDS",
+                3.0,
+            ),
+            cpu_language_probe_enabled=_env_bool("CPU_LANGUAGE_PROBE_ENABLED", True),
+            cpu_language_probe_seconds=_env_float("CPU_LANGUAGE_PROBE_SECONDS", 30.0),
+            cpu_language_probe_min_probability=_env_float(
+                "CPU_LANGUAGE_PROBE_MIN_PROBABILITY",
+                0.65,
+            ),
+            cpu_language_pinning_enabled=_env_bool(
+                "CPU_LANGUAGE_PINNING_ENABLED",
+                True,
+            ),
+            cpu_fast_max_in_memory_mb=_env_int("CPU_FAST_MAX_IN_MEMORY_MB", 256),
+            cpu_fast_min_free_ram_mb=_env_int("CPU_FAST_MIN_FREE_RAM_MB", 1536),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> AppConfig:
@@ -737,6 +781,19 @@ class AppConfig:
             "resource_unknown_vram_conservative",
             "gpu_slot_lock_enabled",
             "gpu_slot_lock_timeout_seconds",
+            "cpu_adaptive_fast_path",
+            "cpu_fast_primary_beam_size",
+            "cpu_fast_retry_beam_size",
+            "cpu_fast_retry_best_of",
+            "cpu_superchunk_target_seconds",
+            "cpu_superchunk_max_seconds",
+            "cpu_superchunk_max_gap_seconds",
+            "cpu_language_probe_enabled",
+            "cpu_language_probe_seconds",
+            "cpu_language_probe_min_probability",
+            "cpu_language_pinning_enabled",
+            "cpu_fast_max_in_memory_mb",
+            "cpu_fast_min_free_ram_mb",
             "job_gc_enabled",
             "job_gc_interval_seconds",
             "job_gc_pending_min_age_seconds",
@@ -897,6 +954,29 @@ class AppConfig:
             raise ValueError("LANGUAGE_WINDOW_SIZE must be >= 1.")
         if not (0.0 <= self.language_window_min_probability <= 1.0):
             raise ValueError("LANGUAGE_WINDOW_MIN_PROBABILITY must be in range [0, 1].")
+        if self.cpu_fast_primary_beam_size < 1:
+            raise ValueError("CPU_FAST_PRIMARY_BEAM_SIZE must be >= 1.")
+        if self.cpu_fast_retry_beam_size < 1:
+            raise ValueError("CPU_FAST_RETRY_BEAM_SIZE must be >= 1.")
+        if self.cpu_fast_retry_best_of < 1:
+            raise ValueError("CPU_FAST_RETRY_BEST_OF must be >= 1.")
+        if not 15.0 <= self.cpu_superchunk_target_seconds <= 300.0:
+            raise ValueError("CPU_SUPERCHUNK_TARGET_SECONDS must be in range [15, 300].")
+        if not self.cpu_superchunk_target_seconds <= self.cpu_superchunk_max_seconds <= 300.0:
+            raise ValueError(
+                "CPU_SUPERCHUNK_MAX_SECONDS must be >= CPU_SUPERCHUNK_TARGET_SECONDS "
+                "and <= 300."
+            )
+        if not 0.0 <= self.cpu_superchunk_max_gap_seconds <= 30.0:
+            raise ValueError("CPU_SUPERCHUNK_MAX_GAP_SECONDS must be in range [0, 30].")
+        if not 5.0 <= self.cpu_language_probe_seconds <= 30.0:
+            raise ValueError("CPU_LANGUAGE_PROBE_SECONDS must be in range [5, 30].")
+        if not 0.0 <= self.cpu_language_probe_min_probability <= 1.0:
+            raise ValueError("CPU_LANGUAGE_PROBE_MIN_PROBABILITY must be in range [0, 1].")
+        if self.cpu_fast_max_in_memory_mb < 16:
+            raise ValueError("CPU_FAST_MAX_IN_MEMORY_MB must be >= 16.")
+        if self.cpu_fast_min_free_ram_mb < 256:
+            raise ValueError("CPU_FAST_MIN_FREE_RAM_MB must be >= 256.")
         if self.job_gc_interval_seconds < 1:
             raise ValueError("JOB_GC_INTERVAL_SECONDS must be >= 1.")
         if self.job_gc_pending_min_age_seconds < 0:

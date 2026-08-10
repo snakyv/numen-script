@@ -246,7 +246,12 @@ class TypedPipelineRunner:
             SegmentationInput(
                 prepared_audio_fingerprint=prepared_audio_fingerprint,
                 duration_seconds=transcription_duration,
-                segmentation_plan=execution_plan_to_dict(transcriber.execution_plan)["segmentation"],
+                segmentation_plan={
+                    **execution_plan_to_dict(transcriber.execution_plan)["segmentation"],
+                    "cpu_fast_path": execution_plan_to_dict(transcriber.execution_plan).get(
+                        "cpu_fast_path"
+                    ),
+                },
                 selected_profile=transcriber.execution_plan.model.selected_profile,
                 implementation_identity=segmentation_identity,
             ),
@@ -654,6 +659,8 @@ class TypedPipelineRunner:
                 {
                     "pipeline_helper": hash_value(inspect.getsource(TranscriptionRepairExecutor.run)),
                     "orchestrator": hash_file(_source_path("core", "asr_orchestrator.py")),
+                    "asr_engine": hash_file(_source_path("asr", "faster_whisper_engine.py")),
+                    "audio_decoder": hash_file(_source_path("media", "decoder.py")),
                     "micro_rescue": hash_file(_source_path("core", "micro_rescue.py")),
                     "repair_policy": hash_file(_source_path("repair", "policy.py")),
                     "repair_evidence": hash_file(_source_path("repair", "evidence.py")),
@@ -679,7 +686,7 @@ class TypedPipelineRunner:
                     implementation_identity=repair_implementation_identity,
                     execution_plan_subset={
                         key: execution_plan_to_dict(transcriber.execution_plan)[key]
-                        for key in ("model", "decoding", "repair")
+                        for key in ("model", "decoding", "repair", "cpu_fast_path")
                     },
                     evaluation_controls={
                         "boundary_reconciliation_enabled": transcriber.evaluation_controls.boundary_reconciliation_enabled,
@@ -752,6 +759,7 @@ class TypedPipelineRunner:
             micro_rescue_report = repair_artifact.micro_rescue_report
             segmentation_report_payload = repair_artifact.segmentation_report
             speed_state_payload = repair_artifact.speed_state
+            cpu_fast_path_report = repair_artifact.cpu_fast_path_report
             if not repair_execution.reused:
                 for timing_name, timing_value in repair_artifact.stage_timing_deltas.items():
                     if hasattr(stage_timings, timing_name):
@@ -763,7 +771,7 @@ class TypedPipelineRunner:
             pipeline_executor.record_observed_stage(
                 stage_id="transcription",
                 stage_label="Decoding speech chunks",
-                stage_version="2",
+                stage_version="3",
                 fingerprint_payload={
                     "repair_stage_fingerprint": repair_execution.fingerprint,
                     "chunk_plan_hash": chunk_plan_hash,
@@ -974,6 +982,7 @@ class TypedPipelineRunner:
                 micro_rescue=micro_rescue_report or {},
                 repair=repair_report,
                 alignment=alignment_report or {},
+                cpu_fast_path=cpu_fast_path_report,
             )
 
             transcriber._emit_event("finalizing", "Calculating quality summary and final transcript payload.")
@@ -1114,6 +1123,7 @@ class TypedPipelineRunner:
             manifest["alignment_report"] = alignment_report
             manifest["segmentation_report"] = segmentation_report_payload
             manifest["micro_rescue_report"] = micro_rescue_report
+            manifest["cpu_fast_path_report"] = cpu_fast_path_report
             manifest["adaptive_strategy"] = (
                 None
                 if transcriber.config.adaptive_strategy is None
