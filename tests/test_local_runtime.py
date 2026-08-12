@@ -27,7 +27,19 @@ def _config(tmp_path: Path) -> AppConfig:
         job_db_path=tmp_path / "db" / "jobs.sqlite3",
         job_gc_enabled=False,
         asr_preflight_enabled=False,
+        # Embedded-runtime tests install fake workers. Keep their readiness
+        # deterministic even when the developer enables preload in .env.
+        asr_model_preload=False,
     )
+
+
+def test_local_runtime_config_disables_environment_model_preload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ASR_MODEL_PRELOAD", "true")
+
+    assert _config(tmp_path).asr_model_preload is False
 
 
 def _queued_job(job_id: str, upload: Path) -> WebJob:

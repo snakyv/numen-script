@@ -37,11 +37,23 @@ def _config(tmp_path: Path, **updates: Any) -> AppConfig:
         "temp_dir": tmp_path / "temp",
         "job_db_path": tmp_path / "db" / "jobs.sqlite3",
         "job_gc_enabled": False,
+        # API contract tests use fake transcribers and must never inherit a
+        # production preload setting from the developer's local .env file.
+        "asr_model_preload": False,
         "api_transcription_wait_timeout_seconds": 2.0,
         "api_transcription_poll_interval_seconds": 0.05,
     }
     values.update(updates)
     return replace(AppConfig.from_env(), **values)
+
+
+def test_api_contract_config_disables_environment_model_preload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ASR_MODEL_PRELOAD", "true")
+
+    assert _config(tmp_path).asr_model_preload is False
 
 
 def _upload(filename: str | None, payload: bytes = b"RIFF-audio") -> UploadFile:
