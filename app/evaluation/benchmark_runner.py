@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
+import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -11,8 +13,12 @@ from app.core.config import AppConfig
 from app.core.models import BenchmarkCaseResult, BenchmarkReport
 from app.core.pipeline import LocalTranscriber
 from app.evaluation.cpu_fast_path_gate import evaluate_cpu_fast_path_gate
+from app.evaluation.hallucination_metrics import (
+    calculate_timed_reference_hallucination_metrics,
+)
 from app.evaluation.metrics import calculate_error_rates, calculate_performance_metrics
 from app.evaluation.reference_loader import ReferenceTranscript, load_reference
+from app.evaluation.silence_metrics import calculate_silence_metrics
 from app.media.file_utils import build_output_paths
 from app.storage.manifest import ManifestStore, now_utc_iso, write_json
 
@@ -117,7 +123,13 @@ class BenchmarkRunner:
     ) -> BenchmarkRunner:
         return cls(base_config, logger, reference=load_reference(reference_path))
 
-    def _config_for_case(self, case: BenchmarkCase) -> AppConfig:
+    def _config_for_case(
+        self,
+        case: BenchmarkCase,
+        *,
+        output_dir: Path | None = None,
+        temp_dir: Path | None = None,
+    ) -> AppConfig:
         explicit_overrides = set(self.base_config.explicit_overrides)
         updates = {
             "profile": case.profile,
@@ -131,14 +143,29 @@ class BenchmarkRunner:
         if case.model_size is not None:
             updates["model_size"] = case.model_size
             explicit_overrides.add("model_size")
+        if output_dir is not None:
+            updates["output_dir"] = output_dir
+        if temp_dir is not None:
+            updates["temp_dir"] = temp_dir
         updates["explicit_overrides"] = tuple(sorted(explicit_overrides))
 
         return replace(self.base_config, **updates)
 
-    def run_case(self, input_file: Path, case: BenchmarkCase) -> BenchmarkCaseResult:
+    def run_case(
+        self,
+        input_file: Path,
+        case: BenchmarkCase,
+        *,
+        output_dir: Path | None = None,
+        temp_dir: Path | None = None,
+    ) -> BenchmarkCaseResult:
         """Run a single benchmark case."""
 
-        config = self._config_for_case(case)
+        config = self._config_for_case(
+            case,
+            output_dir=output_dir,
+            temp_dir=temp_dir,
+        )
         started = time.perf_counter()
         transcriber = LocalTranscriber(config, self.logger)
 
@@ -158,6 +185,57 @@ class BenchmarkRunner:
         )
         quality_summary = result.settings.get("quality_summary", {})
         retry_report = result.settings.get("retry_report", {})
+        release_hallucination_metrics: dict[str, Any] | None = None
+        release_hallucination_metric: str | None = None
+        release_hallucination_source: str | None = None
+        diagnostic_silence_metrics = None
+        if self.reference is not None and self.reference.diagnostic_silence_regions:
+            diagnostic_silence_metrics = calculate_silence_metrics(
+                result.segments,
+                self.reference.diagnostic_silence_regions,
+            ).to_dict()
+        if self.reference is not None and self.reference.release_silence_regions:
+            release_hallucination_metrics = calculate_silence_metrics(
+                result.segments,
+                self.reference.release_silence_regions,
+            ).to_dict()
+            release_hallucination_metric = "hallucinated_words_per_silence_minute"
+            release_hallucination_source = "human_verified_silence_regions"
+        elif (
+            self.reference is not None
+            and self.reference.timed_words
+            and self.reference.timed_words_release_eligible
+        ):
+            release_hallucination_metrics = (
+                calculate_timed_reference_hallucination_metrics(
+                    result.segments,
+                    self.reference.timed_words,
+                    audio_duration_seconds=result.total_duration,
+                ).to_dict()
+            )
+            release_hallucination_metric = "unsupported_words_per_audio_minute"
+            release_hallucination_source = "verified_timed_reference_words"
+
+        reference_trust = (
+            {}
+            if self.reference is None
+            else {
+                "release_silence_region_count": len(
+                    self.reference.release_silence_regions
+                ),
+                "diagnostic_silence_region_count": len(
+                    self.reference.diagnostic_silence_regions
+                ),
+                "silence_release_reason": self.reference.silence_release_reason,
+                "timed_word_count": len(self.reference.timed_words),
+                "timed_words_release_eligible": (
+                    self.reference.timed_words_release_eligible
+                ),
+                "timed_words_release_reason": (
+                    self.reference.timed_words_release_reason
+                ),
+            }
+        )
 
         return BenchmarkCaseResult(
             name=case.name,
@@ -180,11 +258,35 @@ class BenchmarkRunner:
                 "error_rates": error_rates.to_dict(),
                 "performance": performance.to_dict(),
                 "quality_summary": quality_summary,
+                "hallucination_evidence": {
+                    "heuristic": {
+                        "metric": "flagged_segment_ratio",
+                        "value": quality_summary.get("hallucination_ratio"),
+                        "release_gate": False,
+                    },
+                    "reference": {
+                        "available": release_hallucination_metrics is not None,
+                        "source": release_hallucination_source,
+                        "metric": release_hallucination_metric,
+                        "schema_version": (
+                            None if self.reference is None else self.reference.schema_version
+                        ),
+                        "metrics": release_hallucination_metrics or {},
+                        "release_gate": release_hallucination_metrics is not None,
+                        "trust": reference_trust,
+                        "diagnostics": {
+                            "automatic_gap_metrics": diagnostic_silence_metrics or {},
+                            "automatic_gap_release_gate": False,
+                        },
+                    },
+                },
                 "retry_report": retry_report,
                 "pipeline_metrics": pipeline_metrics,
                 "benchmark_case": {
                     "cpu_adaptive_fast_path": case.cpu_adaptive_fast_path,
                     "model_size_override": case.model_size,
+                    "output_root": str(config.output_dir),
+                    "temp_root": str(config.temp_dir),
                 },
             },
         )
@@ -196,11 +298,22 @@ class BenchmarkRunner:
         case_list = list(cases)
         results: list[BenchmarkCaseResult] = []
         started_at = now_utc_iso()
+        run_id = _benchmark_run_id()
 
-        for case in case_list:
+        for index, case in enumerate(case_list, start=1):
             self.logger.info("Benchmark case started: %s", case.name)
+            case_directory = _benchmark_case_directory(index, case.name)
+            case_output_dir = self.base_config.output_dir / "benchmarks" / run_id / case_directory
+            case_temp_dir = self.base_config.temp_dir / "benchmarks" / run_id / case_directory
             try:
-                results.append(self.run_case(input_path, case))
+                results.append(
+                    self.run_case(
+                        input_path,
+                        case,
+                        output_dir=case_output_dir,
+                        temp_dir=case_temp_dir,
+                    )
+                )
             except Exception as exc:
                 self.logger.exception("Benchmark case failed: %s", case.name)
                 results.append(
@@ -226,6 +339,8 @@ class BenchmarkRunner:
                             "benchmark_case": {
                                 "cpu_adaptive_fast_path": case.cpu_adaptive_fast_path,
                                 "model_size_override": case.model_size,
+                                "output_root": str(case_output_dir),
+                                "temp_root": str(case_temp_dir),
                             },
                         },
                     )
@@ -286,3 +401,14 @@ def run_default_benchmark(
         runner.save_next_to_manifest(input_file, report)
 
     return report
+
+
+def _benchmark_run_id() -> str:
+    return f"run-{uuid.uuid4().hex[:16]}"
+
+
+def _benchmark_case_directory(index: int, case_name: str) -> str:
+    digest = hashlib.sha256(case_name.encode("utf-8")).hexdigest()[:8]
+    # Keep Windows paths comfortably below legacy MAX_PATH once the pipeline's
+    # input-derived directory and export filenames are appended.
+    return f"{index:03d}-{digest}"

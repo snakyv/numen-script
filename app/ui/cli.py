@@ -357,6 +357,8 @@ def _print_benchmark_summary(report, output_path: Path | None) -> None:
                 f"RTF {pair.get('baseline_rtf')} -> {pair.get('candidate_rtf')} | "
                 f"reduction={float(pair.get('rtf_reduction', 0.0)) * 100:.1f}% | "
                 f"WER delta={_format_metric(pair.get('wer_delta'))} | "
+                "reference hallucination delta="
+                f"{_format_metric(pair.get('reference_hallucination_delta'))} | "
                 f"chunks={pair.get('baseline_chunk_count')} -> "
                 f"{pair.get('candidate_chunk_count')} | "
                 f"passed={str(bool(pair.get('passed'))).lower()}"
@@ -532,6 +534,25 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
 
     _print_benchmark_summary(report, saved_path)
 
+    return _benchmark_exit_code(
+        report,
+        require_cpu_fast_path_gate=bool(args.compare_cpu_fast_path),
+    )
+
+
+def _benchmark_exit_code(report, *, require_cpu_fast_path_gate: bool) -> int:
+    """Return a process status that cannot hide failed benchmark evidence."""
+
+    if any(case.details.get("error") for case in report.cases):
+        return 1
+    if not require_cpu_fast_path_gate:
+        return 0
+
+    gate = report.cpu_fast_path_gate
+    if not gate or not bool(gate.get("ready")):
+        return 2
+    if not bool(gate.get("passed")):
+        return 3
     return 0
 
 

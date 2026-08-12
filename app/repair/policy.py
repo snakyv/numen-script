@@ -17,7 +17,7 @@ from app.repair.repetition import DETECTOR_VERSION
 
 
 class RepairPolicy:
-    VERSION = "repair-policy-v2"
+    VERSION = "repair-policy-v3"
     MINIMUM_RETRY_UTILITY = 0.14
     MINIMUM_INDEPENDENT_SIGNALS = 2
     STRONG_LOOP_THRESHOLD = 0.62
@@ -424,6 +424,8 @@ def _expected_quality_gain(disposition: RepairDisposition, categories: set[str],
     if disposition is RepairDisposition.RETRY_LANGUAGE:
         return 0.76
     if disposition is RepairDisposition.RETRY_SLICE:
+        if "cpu_hallucination_rescue_candidate" in set(evidence.quality_flags):
+            return 0.90
         return 0.68
     if disposition is not RepairDisposition.RETRY_CHUNK:
         return 0.0

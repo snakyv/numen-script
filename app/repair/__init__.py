@@ -39,6 +39,11 @@ from app.repair.ledger import RepairLedger
 from app.repair.policy import RepairPolicy
 from app.repair.repetition import RepetitionAnalysis, RepetitionKind, analyze_repetition
 from app.repair.replay import RepairReplaySummary, replay_repair_events
+from app.repair.silence_consensus import (
+    SilenceConsensusContext,
+    SilenceConsensusVerdict,
+    evaluate_silence_consensus,
+)
 
 __all__ = [
     "CandidateDifference",
@@ -66,6 +71,8 @@ __all__ = [
     "RepairReservation",
     "RepairSelection",
     "RepairStatePersistenceError",
+    "SilenceConsensusContext",
+    "SilenceConsensusVerdict",
     "RepetitionAnalysis",
     "RepetitionKind",
     "TranscriptQualityState",
@@ -73,6 +80,7 @@ __all__ = [
     "analyze_repetition",
     "build_repair_evidence",
     "events_from_repair_report",
+    "evaluate_silence_consensus",
     "classify_candidate_difference",
     "infer_repair_reasons",
     "read_repair_events_jsonl",

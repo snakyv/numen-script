@@ -5,6 +5,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.evaluation.reference_schema import ReferenceRegion, ReferenceWord, reference_from_dict
+from app.evaluation.reference_trust import classify_reference_evidence
+
 
 @dataclass(frozen=True, slots=True)
 class ReferenceTranscript:
@@ -13,6 +16,14 @@ class ReferenceTranscript:
     text: str
     source_path: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    silence_regions: tuple[ReferenceRegion, ...] = ()
+    release_silence_regions: tuple[ReferenceRegion, ...] = ()
+    diagnostic_silence_regions: tuple[ReferenceRegion, ...] = ()
+    timed_words: tuple[ReferenceWord, ...] = ()
+    timed_words_release_eligible: bool = False
+    silence_release_reason: str = "no_structured_silence_regions"
+    timed_words_release_reason: str = "no_timed_reference_words"
+    schema_version: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -98,6 +109,46 @@ def load_reference(path: Path | str | None) -> ReferenceTranscript | None:
         payload = json.loads(reference_path.read_text(encoding="utf-8"))
         text, metadata = _extract_text_from_json(payload)
         metadata.setdefault("format", "json")
-        return ReferenceTranscript(text=text, source_path=str(reference_path), metadata=metadata)
+        silence_regions: tuple[ReferenceRegion, ...] = ()
+        release_silence_regions: tuple[ReferenceRegion, ...] = ()
+        diagnostic_silence_regions: tuple[ReferenceRegion, ...] = ()
+        timed_words: tuple[ReferenceWord, ...] = ()
+        timed_words_release_eligible = False
+        silence_release_reason = "no_structured_silence_regions"
+        timed_words_release_reason = "no_timed_reference_words"
+        schema_version: int | None = None
+        if isinstance(payload, dict) and any(
+            key in payload
+            for key in ("schema_version", "silence_regions", "boundary_events", "words")
+        ):
+            structured = reference_from_dict(payload)
+            text = structured.text
+            silence_regions = structured.silence_regions
+            trust = classify_reference_evidence(structured)
+            release_silence_regions = trust.release_silence_regions
+            diagnostic_silence_regions = trust.diagnostic_silence_regions
+            silence_release_reason = trust.silence_release_reason
+            timed_words = trust.timed_words
+            timed_words_release_eligible = trust.timed_words_release_eligible
+            timed_words_release_reason = trust.timed_words_release_reason
+            schema_version = structured.schema_version
+            metadata["structured_reference"] = True
+            metadata["silence_region_count"] = len(silence_regions)
+            metadata["reference_evidence_trust"] = trust.to_dict()
+            if structured.provenance is not None:
+                metadata["reference_provenance"] = structured.provenance.to_dict()
+        return ReferenceTranscript(
+            text=text,
+            source_path=str(reference_path),
+            metadata=metadata,
+            silence_regions=silence_regions,
+            release_silence_regions=release_silence_regions,
+            diagnostic_silence_regions=diagnostic_silence_regions,
+            timed_words=timed_words,
+            timed_words_release_eligible=timed_words_release_eligible,
+            silence_release_reason=silence_release_reason,
+            timed_words_release_reason=timed_words_release_reason,
+            schema_version=schema_version,
+        )
 
     raise ValueError(f"Unsupported reference format: {suffix}. Use .txt or .json.")

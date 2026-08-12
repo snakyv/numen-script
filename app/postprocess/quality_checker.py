@@ -29,6 +29,7 @@ HALLUCINATION_FLAGS = {
     "context_poisoning_risk",
     "silence_drop_candidate",
     "micro_rescue_candidate",
+    "cpu_hallucination_rescue_candidate",
     "micro_rescue_dropped_hallucination",
 }
 
@@ -54,6 +55,7 @@ WARNING_FLAGS = {
     "orchestrator_retry_not_better",
     "orchestrator_danger",
     "micro_rescue_candidate",
+    "cpu_hallucination_rescue_candidate",
     "micro_rescue_rejected",
 }
 
@@ -70,6 +72,7 @@ RETRY_FLAGS = {
     "context_poisoning_risk",
     "orchestrator_danger",
     "micro_rescue_candidate",
+    "cpu_hallucination_rescue_candidate",
     "micro_rescue_rejected",
 }
 

@@ -596,9 +596,9 @@ def test_repair_evaluation_metrics_measure_quality_and_cost() -> None:
 
 def test_repair_plan_is_frozen_and_versions_are_advanced(tmp_path: Path) -> None:
     plan = _planning(tmp_path).plan
-    assert plan.plan_version == "5"
-    assert plan.planner_version == "execution-planner-v5"
-    assert plan.repair.repair_policy_version == "repair-policy-v2"
+    assert plan.plan_version == "6"
+    assert plan.planner_version == "execution-planner-v6"
+    assert plan.repair.repair_policy_version == "repair-policy-v3"
     assert plan.repair.max_total_repair_attempts == (
         plan.repair.max_chunk_retries_per_job
         + plan.repair.max_slice_repairs
@@ -622,6 +622,7 @@ def test_repair_state_hash_rejects_budget_tampering(tmp_path: Path) -> None:
     )
     coordinator.select(chunk_id=primary.chunk_id, candidates=[primary])
     state = coordinator.state_dict()
+    assert state["comparator_version"] == "repair-candidate-comparator-v3"
     state["budget"]["attempts_used"] = 1
 
     restored_path = tmp_path / "restored"

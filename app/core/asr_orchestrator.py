@@ -444,7 +444,12 @@ class ASROrchestrator:
             or str(final_decision.status) == QualityDecisionStatus.SILENCE_DROP.value
         )
         final_segments = [] if dropped_as_silence else list(final_attempt.segments)
-        self._apply_final_flags(final_segments, final_decision, len(attempts))
+        self._apply_final_flags(
+            final_segments,
+            final_decision,
+            len(attempts),
+            final_attempt.strategy_name,
+        )
 
         if final_decision.is_clean:
             self._update_language_pin(final_attempt, chunk_index=chunk_index)
@@ -995,6 +1000,19 @@ class ASROrchestrator:
         segments: list[TranscriptSegment], decision: QualityDecision, strategy_name: str
     ) -> None:
         gate_flags = set(decision.flags)
+        cpu_window_no_speech_only = bool(
+            strategy_name == "primary_cpu_adaptive_fast_v1"
+            and gate_flags
+            and gate_flags <= {
+                "possible_no_speech_hallucination",
+                "borderline_silence_hallucination",
+            }
+        )
+        if cpu_window_no_speech_only:
+            # Faster-Whisper reports no_speech_prob for a decoder window, not for
+            # each sentence later split from it. Keep the chunk decision in
+            # telemetry; local VAD calibration assigns segment flags downstream.
+            return
         if strategy_name not in {
             "primary_contextual",
             "primary_realtime_fast",
@@ -1017,9 +1035,24 @@ class ASROrchestrator:
 
     @staticmethod
     def _apply_final_flags(
-        segments: list[TranscriptSegment], decision: QualityDecision, attempt_count: int
+        segments: list[TranscriptSegment],
+        decision: QualityDecision,
+        attempt_count: int,
+        strategy_name: str,
     ) -> None:
         if not segments:
+            return
+        decision_flags = set(decision.flags)
+        if (
+            attempt_count == 1
+            and strategy_name == "primary_cpu_adaptive_fast_v1"
+            and decision_flags
+            and decision_flags
+            <= {
+                "possible_no_speech_hallucination",
+                "borderline_silence_hallucination",
+            }
+        ):
             return
         final_flags: set[str] = set()
         if attempt_count > 1:

@@ -499,6 +499,7 @@ class AppConfig:
     cpu_language_pinning_enabled: bool = True
     cpu_fast_max_in_memory_mb: int = 256
     cpu_fast_min_free_ram_mb: int = 1536
+    cpu_fast_hallucination_rescue_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -704,6 +705,10 @@ class AppConfig:
             ),
             cpu_fast_max_in_memory_mb=_env_int("CPU_FAST_MAX_IN_MEMORY_MB", 256),
             cpu_fast_min_free_ram_mb=_env_int("CPU_FAST_MIN_FREE_RAM_MB", 1536),
+            cpu_fast_hallucination_rescue_enabled=_env_bool(
+                "CPU_FAST_HALLUCINATION_RESCUE_ENABLED",
+                True,
+            ),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> AppConfig:
@@ -794,6 +799,7 @@ class AppConfig:
             "cpu_language_pinning_enabled",
             "cpu_fast_max_in_memory_mb",
             "cpu_fast_min_free_ram_mb",
+            "cpu_fast_hallucination_rescue_enabled",
             "job_gc_enabled",
             "job_gc_interval_seconds",
             "job_gc_pending_min_age_seconds",

@@ -678,6 +678,11 @@ class MicroRescueCandidate:
     dominant_script: str | None = None
     detected_language: str | None = None
     language_probability: float | None = None
+    kind: str = "language_drift"
+    vad_overlap_seconds: float | None = None
+    vad_overlap_ratio: float | None = None
+    chunk_tail_distance_seconds: float | None = None
+    known_pattern: str | None = None
 
     @property
     def duration(self) -> float:
@@ -695,6 +700,11 @@ class MicroRescueCandidate:
             "dominant_script": self.dominant_script,
             "detected_language": self.detected_language,
             "language_probability": self.language_probability,
+            "kind": self.kind,
+            "vad_overlap_seconds": self.vad_overlap_seconds,
+            "vad_overlap_ratio": self.vad_overlap_ratio,
+            "chunk_tail_distance_seconds": self.chunk_tail_distance_seconds,
+            "known_pattern": self.known_pattern,
         }
 
 

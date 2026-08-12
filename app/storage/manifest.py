@@ -1,10 +1,23 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
+import tempfile
+import threading
+import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+# JSON manifests are updated frequently while a native decoder is running.  On
+# Windows, antivirus/indexing software can briefly open the published file
+# without delete sharing; ``os.replace`` then raises WinError 5/32 even though
+# the directory is writable.  A short bounded retry absorbs that transient
+# condition without hiding persistent permission problems.
+_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.0, 1.0)
+_WRITE_LOCK_STRIPES = tuple(threading.RLock() for _ in range(64))
 
 
 def now_utc_iso() -> str:
@@ -16,21 +29,77 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically persist JSON and flush file contents before publication."""
+    """Atomically persist JSON and flush file contents before publication.
 
+    Publication uses a unique temporary file in the destination directory, so
+    independent writers never truncate or remove each other's staging file.
+    Writes to the same path are serialized within this process, and transient
+    Windows sharing violations are retried for a small, bounded interval.
+    """
+
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f"{path.suffix}.tmp")
     encoded = json.dumps(payload, ensure_ascii=False, indent=2)
-    try:
-        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        _fsync_directory(path.parent)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
+
+    with _write_lock_for(path):
+        descriptor = -1
+        temporary: Path | None = None
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=".atomic-json-",
+                suffix=".tmp",
+                dir=path.parent,
+            )
+            temporary = Path(temporary_name)
+            handle = os.fdopen(descriptor, "w", encoding="utf-8", newline="\n")
+            descriptor = -1
+            with handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _replace_with_retry(temporary, path)
+            temporary = None
+            _fsync_directory(path.parent)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary is not None:
+                _unlink_best_effort(temporary)
+
+
+def _write_lock_for(path: Path) -> threading.RLock:
+    canonical = os.path.normcase(str(path.resolve(strict=False)))
+    return _WRITE_LOCK_STRIPES[hash(canonical) % len(_WRITE_LOCK_STRIPES)]
+
+
+def _replace_with_retry(source: Path, destination: Path) -> None:
+    for attempt in range(len(_REPLACE_RETRY_DELAYS_SECONDS) + 1):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            if attempt >= len(_REPLACE_RETRY_DELAYS_SECONDS) or not _is_retryable_replace_error(
+                exc
+            ):
+                raise
+            time.sleep(_REPLACE_RETRY_DELAYS_SECONDS[attempt])
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in {5, 32, 33}:
+        return True
+    retryable_errnos = {errno.EACCES, errno.EBUSY, errno.EPERM}
+    if hasattr(errno, "ETXTBSY"):
+        retryable_errnos.add(errno.ETXTBSY)
+    return exc.errno in retryable_errnos
+
+
+def _unlink_best_effort(path: Path) -> None:
+    # Never replace the original persistence exception with cleanup noise.
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 def _fsync_directory(directory: Path) -> None:

@@ -71,7 +71,12 @@ def _hardware(*, cuda: bool = False) -> HardwareResources:
     )
 
 
-def _planning(tmp_path: Path, *, enabled: bool = True):
+def _planning(
+    tmp_path: Path,
+    *,
+    enabled: bool = True,
+    hallucination_rescue_enabled: bool = True,
+):
     input_path = tmp_path / "sample.wav"
     input_path.write_bytes(b"cpu-fast-path-audio")
     config = replace(
@@ -80,6 +85,7 @@ def _planning(tmp_path: Path, *, enabled: bool = True):
         device="cpu",
         compute_type="int8",
         cpu_adaptive_fast_path=enabled,
+        cpu_fast_hallucination_rescue_enabled=hallucination_rescue_enabled,
         output_dir=tmp_path / "output",
         log_dir=tmp_path / "logs",
         temp_dir=tmp_path / "temp",
@@ -111,7 +117,7 @@ def test_cpu_fast_path_is_explicitly_planned_and_hash_stable(tmp_path: Path) -> 
     planning = _planning(tmp_path)
     cpu_fast = planning.plan.cpu_fast_path
 
-    assert planning.plan.plan_version == "5"
+    assert planning.plan.plan_version == "6"
     assert cpu_fast is not None and cpu_fast.enabled is True
     assert cpu_fast.primary_beam_size == 1
     assert cpu_fast.retry_beam_size == 5
@@ -119,6 +125,7 @@ def test_cpu_fast_path_is_explicitly_planned_and_hash_stable(tmp_path: Path) -> 
     assert cpu_fast.superchunk_max_seconds == 90.0
     assert cpu_fast.language_probe_enabled is True
     assert cpu_fast.language_pinning_enabled is True
+    assert cpu_fast.hallucination_rescue_enabled is True
     assert execution_plan_from_dict(execution_plan_to_dict(planning.plan)) == planning.plan
 
 
@@ -139,6 +146,16 @@ def test_feature_off_preserves_balanced_primary_decode(tmp_path: Path) -> None:
     assert options.strategy_name == "primary_contextual"
     assert options.beam_size == 5
     assert options.language is None
+
+
+def test_hallucination_rescue_subflag_is_independently_disableable(
+    tmp_path: Path,
+) -> None:
+    planning = _planning(tmp_path, hallucination_rescue_enabled=False)
+
+    assert planning.plan.cpu_fast_path is not None
+    assert planning.plan.cpu_fast_path.enabled is True
+    assert planning.plan.cpu_fast_path.hallucination_rescue_enabled is False
 
 
 def test_cpu_superchunks_coalesce_short_vad_windows_into_one_decode() -> None:
@@ -524,6 +541,8 @@ def _benchmark_result(
     inference_seconds: float,
     wer: float | None,
     hallucination_ratio: float | None,
+    reference_hallucination: float | None = None,
+    reference_metric: str = "hallucinated_words_per_silence_minute",
     chunks: int,
     error: str | None = None,
 ) -> BenchmarkCaseResult:
@@ -538,6 +557,16 @@ def _benchmark_result(
             else {"hallucination_ratio": hallucination_ratio}
         ),
         "pipeline_metrics": {"chunk_count": chunks},
+        "hallucination_evidence": {
+            "reference": {
+                "available": reference_hallucination is not None,
+                "release_gate": reference_hallucination is not None,
+                "metric": reference_metric,
+                "metrics": {
+                    reference_metric: reference_hallucination,
+                },
+            }
+        },
     }
     if error is not None:
         details["error"] = error
@@ -596,6 +625,7 @@ def test_cpu_fast_path_gate_requires_speed_and_reference_quality() -> None:
         inference_seconds=300.0,
         wer=0.10,
         hallucination_ratio=0.02,
+        reference_hallucination=1.5,
         chunks=5,
     )
     candidate = _benchmark_result(
@@ -603,7 +633,8 @@ def test_cpu_fast_path_gate_requires_speed_and_reference_quality() -> None:
         rtf=2.1,
         inference_seconds=200.0,
         wer=0.104,
-        hallucination_ratio=0.02,
+        hallucination_ratio=0.22,
+        reference_hallucination=1.5,
         chunks=2,
     )
 
@@ -614,6 +645,8 @@ def test_cpu_fast_path_gate_requires_speed_and_reference_quality() -> None:
     assert gate.pairs[0].rtf_source == "inference_rtf"
     assert gate.pairs[0].rtf_reduction == pytest.approx(1 / 3, abs=1e-6)
     assert gate.pairs[0].wer_delta == pytest.approx(0.004)
+    assert gate.pairs[0].hallucination_ratio_delta == pytest.approx(0.20)
+    assert gate.pairs[0].reference_hallucination_delta == 0.0
     assert gate.pairs[0].baseline_chunk_count == 5
     assert gate.pairs[0].candidate_chunk_count == 2
 
@@ -644,4 +677,93 @@ def test_cpu_fast_path_gate_never_passes_without_reference_or_after_failure() ->
     failed = evaluate_cpu_fast_path_gate([baseline, candidate])
     assert failed.ready is False
     assert failed.passed is False
+    assert failed.pairs[0].speed_passed is False
     assert any("candidate" in issue for issue in failed.issues)
+
+
+def test_cpu_fast_path_gate_rejects_diagnostic_only_reference_metric() -> None:
+    baseline = _benchmark_result(
+        enabled=False,
+        rtf=3.0,
+        inference_seconds=280.0,
+        wer=0.10,
+        hallucination_ratio=0.10,
+        reference_hallucination=0.5,
+        chunks=5,
+    )
+    candidate = _benchmark_result(
+        enabled=True,
+        rtf=1.5,
+        inference_seconds=140.0,
+        wer=0.09,
+        hallucination_ratio=0.05,
+        reference_hallucination=0.4,
+        chunks=2,
+    )
+    for case in (baseline, candidate):
+        case.details["hallucination_evidence"]["reference"]["release_gate"] = False
+
+    gate = evaluate_cpu_fast_path_gate([baseline, candidate])
+
+    assert gate.ready is False
+    assert gate.passed is False
+    assert gate.pairs[0].quality_evidence_available is False
+
+
+def test_cpu_fast_path_gate_fails_on_reference_backed_silence_regression() -> None:
+    baseline = _benchmark_result(
+        enabled=False,
+        rtf=3.0,
+        inference_seconds=280.0,
+        wer=0.10,
+        hallucination_ratio=0.20,
+        reference_hallucination=0.5,
+        chunks=5,
+    )
+    candidate = _benchmark_result(
+        enabled=True,
+        rtf=1.5,
+        inference_seconds=140.0,
+        wer=0.09,
+        hallucination_ratio=0.01,
+        reference_hallucination=0.75,
+        chunks=2,
+    )
+
+    gate = evaluate_cpu_fast_path_gate([baseline, candidate])
+
+    assert gate.ready is True
+    assert gate.passed is False
+    assert gate.pairs[0].hallucination_passed is False
+    assert gate.pairs[0].reference_hallucination_delta == 0.25
+
+
+def test_cpu_fast_path_gate_accepts_verified_timed_word_metric() -> None:
+    baseline = _benchmark_result(
+        enabled=False,
+        rtf=3.0,
+        inference_seconds=280.0,
+        wer=0.10,
+        hallucination_ratio=0.20,
+        reference_hallucination=1.2,
+        reference_metric="unsupported_words_per_audio_minute",
+        chunks=5,
+    )
+    candidate = _benchmark_result(
+        enabled=True,
+        rtf=1.5,
+        inference_seconds=140.0,
+        wer=0.09,
+        hallucination_ratio=0.01,
+        reference_hallucination=1.0,
+        reference_metric="unsupported_words_per_audio_minute",
+        chunks=2,
+    )
+
+    gate = evaluate_cpu_fast_path_gate([baseline, candidate])
+
+    assert gate.ready is True
+    assert gate.passed is True
+    assert gate.policy_version == "cpu-fast-path-gate-v3"
+    assert gate.pairs[0].reference_hallucination_metric == "unsupported_words_per_audio_minute"
+    assert gate.pairs[0].reference_hallucination_delta == pytest.approx(-0.2)

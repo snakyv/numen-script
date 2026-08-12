@@ -15,6 +15,10 @@ from app.evaluation.cpu_fast_path_gate import (
     evaluate_cpu_fast_path_gate,
 )
 from app.evaluation.diarization_metrics import DiarizationMetrics, calculate_diarization_metrics
+from app.evaluation.hallucination_metrics import (
+    TimedReferenceHallucinationMetrics,
+    calculate_timed_reference_hallucination_metrics,
+)
 from app.evaluation.manifest import (
     CORPUS_SCHEMA_VERSION,
     AnnotationRecord,
@@ -56,6 +60,10 @@ from app.evaluation.qualification import (
     qualify_corpus,
 )
 from app.evaluation.reference_schema import REFERENCE_SCHEMA_VERSION
+from app.evaluation.reference_trust import (
+    ReferenceEvidenceTrust,
+    classify_reference_evidence,
+)
 from app.evaluation.repair_metrics import (
     RepairEvaluationMetrics,
     RepairEvaluationSample,
@@ -106,6 +114,7 @@ __all__ = [
     "QualityLabRunner",
     "QualityRunOptions",
     "REFERENCE_SCHEMA_VERSION",
+    "ReferenceEvidenceTrust",
     "RepairEvaluationMetrics",
     "RepairEvaluationSample",
     "SampleDifficulty",
@@ -115,6 +124,7 @@ __all__ = [
     "SubtitleDiagnostics",
     "TimingInvariantIssue",
     "TimingInvariantSummary",
+    "TimedReferenceHallucinationMetrics",
     "TokenCategoryMetrics",
     "calculate_alignment_metrics",
     "calculate_boundary_quality_metrics",
@@ -122,6 +132,8 @@ __all__ = [
     "calculate_diarization_metrics",
     "calculate_error_rates",
     "calculate_interval_detection_metrics",
+    "calculate_timed_reference_hallucination_metrics",
+    "classify_reference_evidence",
     "calculate_meeting_word_metrics",
     "calculate_performance_metrics",
     "calculate_repair_evaluation_metrics",

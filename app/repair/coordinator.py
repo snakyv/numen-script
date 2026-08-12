@@ -39,6 +39,12 @@ from app.repair.ledger import RepairLedger
 from app.repair.policy import RepairPolicy
 from app.repair.repetition import DETECTOR_VERSION
 from app.repair.report import summarize_policy_decisions
+from app.repair.silence_consensus import (
+    SilenceConsensusContext,
+    SilenceConsensusVerdict,
+    consensus_selection,
+    evaluate_silence_consensus,
+)
 
 
 class RepairCancelledError(RuntimeError):
@@ -302,6 +308,8 @@ class RepairCoordinator:
         candidate: RepairCandidate,
         audio_start: float,
         audio_end: float,
+        beam_size: int | None = None,
+        best_of: int | None = None,
     ) -> tuple[RepairInstruction | None, RepairAuthorization]:
         self.ensure_not_cancelled()
         decision = self._policy_decisions.get(candidate.chunk_id)
@@ -323,8 +331,16 @@ class RepairCoordinator:
             decision=decision,
             audio_start=audio_start,
             audio_end=audio_end,
-            beam_size=self.execution_plan.repair.micro_rescue_beam_size,
-            best_of=self.execution_plan.repair.micro_rescue_best_of,
+            beam_size=(
+                self.execution_plan.repair.micro_rescue_beam_size
+                if beam_size is None
+                else max(1, int(beam_size))
+            ),
+            best_of=(
+                self.execution_plan.repair.micro_rescue_best_of
+                if best_of is None
+                else max(1, int(best_of))
+            ),
         )
         if instruction is None:
             return (
@@ -399,6 +415,7 @@ class RepairCoordinator:
         *,
         chunk_id: str,
         candidates: list[RepairCandidate],
+        silence_consensus_context: SilenceConsensusContext | None = None,
     ) -> RepairSelection:
         self.ensure_not_cancelled()
         uncommitted = [
@@ -425,6 +442,7 @@ class RepairCoordinator:
             )
             if accepted is None:
                 raise RuntimeError(f"Repair selection for {chunk_id!r} references a missing candidate.")
+            diagnostic = self._selection_diagnostics.get(chunk_id, {})
             return RepairSelection(
                 selected=accepted,
                 candidates=tuple(candidates),
@@ -433,9 +451,32 @@ class RepairCoordinator:
                     self._resolve_final_outcome(accepted),
                 ),
                 explanation="Reused the durable repair selection restored from the ledger.",
+                candidate_equivalence=str(
+                    diagnostic.get("candidate_equivalence", CandidateEquivalence.EXACT.value)
+                ),
+                material_improvement=bool(diagnostic.get("material_improvement", False)),
+                improvement_signals=tuple(
+                    str(item) for item in diagnostic.get("improvement_signals", ())
+                ),
             )
-        provisional = self.comparator.select(candidates)
-        final_outcome = self._resolve_final_outcome(provisional.selected)
+        consensus_verdict = self._silence_consensus_verdict(
+            candidates=candidates,
+            context=silence_consensus_context,
+        )
+        if consensus_verdict is not None and consensus_verdict.confirmed:
+            retry = max(candidates, key=lambda candidate: candidate.attempt_index)
+            provisional = consensus_selection(
+                retry=retry,
+                verdict=consensus_verdict,
+                candidates=tuple(candidates),
+            )
+        else:
+            provisional = self.comparator.select(candidates)
+        final_outcome = (
+            RepairOutcome.CONFIRMED_SILENCE
+            if provisional.final_outcome is RepairOutcome.CONFIRMED_SILENCE
+            else self._resolve_final_outcome(provisional.selected)
+        )
         explanation = provisional.explanation
         if final_outcome is RepairOutcome.REVIEW_REQUIRED and provisional.selected.outcome in {
             RepairOutcome.NEEDS_CHUNK_REPAIR,
@@ -461,7 +502,11 @@ class RepairCoordinator:
             "material_improvement": selection.material_improvement,
             "improvement_signals": list(selection.improvement_signals),
             "selected_candidate_id": selection.selected.candidate_id,
+            "final_outcome": selection.final_outcome.value,
             "explanation": selection.explanation,
+            "silence_consensus": (
+                None if consensus_verdict is None else consensus_verdict.to_dict()
+            ),
         }
         self._accepted_candidates[chunk_id] = selection.selected.candidate_id
         self._accepted_outcomes[chunk_id] = final_outcome
@@ -475,7 +520,11 @@ class RepairCoordinator:
                 if final_outcome in {RepairOutcome.REVIEW_REQUIRED, RepairOutcome.BUDGET_EXHAUSTED}
                 else RepairAction.ACCEPT
             ),
-            reason=selection.selected.reason,
+            reason=(
+                RepairReason.CONFIRMED_SILENCE
+                if final_outcome is RepairOutcome.CONFIRMED_SILENCE
+                else selection.selected.reason
+            ),
             candidate_id=selection.selected.candidate_id,
             parent_candidate_id=selection.selected.parent_candidate_id,
             budget_before=snapshot,
@@ -499,6 +548,7 @@ class RepairCoordinator:
     def _state_payload(self) -> dict[str, Any]:
         return {
             "policy_version": self.policy_version,
+            "comparator_version": COMPARATOR_VERSION,
             "ledger": self.ledger.to_dict(),
             "ledger_hash": self.ledger.hash,
             "budget": self.budget.snapshot().to_dict(),
@@ -532,6 +582,12 @@ class RepairCoordinator:
         if policy_version != self.policy_version:
             raise RuntimeError(
                 f"Repair policy mismatch: checkpoint={policy_version!r}, current={self.policy_version!r}."
+            )
+        comparator_version = state.get("comparator_version")
+        if comparator_version != COMPARATOR_VERSION:
+            raise RuntimeError(
+                "Repair comparator mismatch: "
+                f"checkpoint={comparator_version!r}, current={COMPARATOR_VERSION!r}."
             )
 
         budget_payload = dict(state.get("budget", {}))
@@ -705,8 +761,8 @@ class RepairCoordinator:
             language_retries=self.budget.snapshot().language_retries_used,
             confirmed_silence=sum(
                 1
-                for chunk_id, outcome in self._accepted_outcomes.items()
-                if chunk_id.startswith("chunk:") and outcome is RepairOutcome.CONFIRMED_SILENCE
+                for outcome in self._accepted_outcomes.values()
+                if outcome is RepairOutcome.CONFIRMED_SILENCE
             ),
             review_required=sum(
                 1 for outcome in self._accepted_outcomes.values() if outcome is RepairOutcome.REVIEW_REQUIRED
@@ -750,6 +806,21 @@ class RepairCoordinator:
             expected_utility_blocks=policy_counters.expected_utility_blocks,
         )
         return report
+
+    @staticmethod
+    def _silence_consensus_verdict(
+        *,
+        candidates: list[RepairCandidate],
+        context: SilenceConsensusContext | None,
+    ) -> SilenceConsensusVerdict | None:
+        if context is None or len(candidates) != 2:
+            return None
+        ordered = sorted(candidates, key=lambda candidate: candidate.attempt_index)
+        return evaluate_silence_consensus(
+            primary=ordered[0],
+            retry=ordered[1],
+            context=context,
+        )
 
     def _build_repair_events(
         self,

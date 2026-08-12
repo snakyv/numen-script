@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from app.core.hallucination_guard import calibrate_cpu_hallucination_flags
 from app.core.models import (
     PipelineStageTimings,
     PipelineTelemetry,
@@ -662,12 +663,16 @@ class TypedPipelineRunner:
                     "asr_engine": hash_file(_source_path("asr", "faster_whisper_engine.py")),
                     "audio_decoder": hash_file(_source_path("media", "decoder.py")),
                     "micro_rescue": hash_file(_source_path("core", "micro_rescue.py")),
+                    "hallucination_guard": hash_file(
+                        _source_path("core", "hallucination_guard.py")
+                    ),
                     "repair_policy": hash_file(_source_path("repair", "policy.py")),
                     "repair_evidence": hash_file(_source_path("repair", "evidence.py")),
                     "repair_repetition": hash_file(_source_path("repair", "repetition.py")),
                     "repair_comparator": hash_file(_source_path("repair", "comparator.py")),
                     "repair_equivalence": hash_file(_source_path("repair", "equivalence.py")),
                     "repair_coordinator": hash_file(_source_path("repair", "coordinator.py")),
+                    "repair_report": hash_file(_source_path("repair", "report.py")),
                     "packages": package_versions(
                         "faster-whisper",
                         "ctranslate2",
@@ -771,7 +776,7 @@ class TypedPipelineRunner:
             pipeline_executor.record_observed_stage(
                 stage_id="transcription",
                 stage_label="Decoding speech chunks",
-                stage_version="3",
+                stage_version="4",
                 fingerprint_payload={
                     "repair_stage_fingerprint": repair_execution.fingerprint,
                     "chunk_plan_hash": chunk_plan_hash,
@@ -909,6 +914,9 @@ class TypedPipelineRunner:
                     "segment_refiner": hash_file(_source_path("postprocess", "segment_refiner.py")),
                     "normalizer": hash_file(_source_path("postprocess", "text_normalizer.py")),
                     "corrections": hash_file(_source_path("postprocess", "corrections.py")),
+                    "hallucination_guard": hash_file(
+                        _source_path("core", "hallucination_guard.py")
+                    ),
                 }
             )
             postprocessing_execution = pipeline_executor.run(
@@ -930,6 +938,21 @@ class TypedPipelineRunner:
                 ),
             )
             merged_segments = postprocessing_execution.value.segments
+            cpu_fast = transcriber.execution_plan.cpu_fast_path
+            if cpu_fast is not None and cpu_fast.enabled:
+                merged_segments, _remaining_candidates, published_calibration = (
+                    calibrate_cpu_hallucination_flags(
+                        merged_segments,
+                        speech_plan=speech_plan,
+                        chunks=chunk_plan,
+                        max_segment_seconds=(
+                            transcriber.execution_plan.repair.micro_rescue_max_segment_seconds
+                        ),
+                    )
+                )
+                cpu_fast_path_report["hallucination_guard_published"] = (
+                    published_calibration.to_dict()
+                )
             final_transcript_path = paths.base_dir / "final_transcript.json"
             transcriber._check_active("before_final_transcript_artifact")
             write_json(

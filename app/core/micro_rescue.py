@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -39,6 +40,7 @@ from app.repair import (
     RepairOutcome,
     RepairReason,
     RepairStatePersistenceError,
+    SilenceConsensusContext,
 )
 
 
@@ -125,20 +127,36 @@ class MicroRescueController:
         language_probability: float | None,
         budget: MicroRescueBudget | None = None,
         speed_state: RuntimeSpeedState | None = None,
+        candidates_override: list[MicroRescueCandidate] | None = None,
+        audio_slicer: Callable[[float, float], np.ndarray] | None = None,
     ) -> tuple[list[TranscriptSegment], MicroRescueReport]:
         started = time.perf_counter()
         policy = build_target_language_policy(file_language, language_probability)
         active_budget = budget or self.build_budget()
-        enabled = (
+        realtime_enabled = (
             self.execution_plan.repair.micro_rescue_enabled
             if self.execution_plan is not None
             else bool(getattr(self.config, "realtime_micro_rescue", True))
         )
+        hallucination_safe = candidates_override is not None
+        cpu_safety_enabled = bool(
+            hallucination_safe
+            and self.execution_plan is not None
+            and self.execution_plan.cpu_fast_path is not None
+            and self.execution_plan.cpu_fast_path.enabled
+            and self.execution_plan.cpu_fast_path.hallucination_rescue_enabled
+        )
+        enabled = realtime_enabled or cpu_safety_enabled
 
         report = MicroRescueReport(
-            enabled=enabled and audio is not None and policy.enabled,
+            enabled=(
+                enabled
+                and (audio is not None or audio_slicer is not None)
+                and (policy.enabled or hallucination_safe)
+            ),
             budget=self._budget_payload(active_budget),
-            target_language_policy=policy.to_dict(),
+            target_language_policy=policy.to_dict()
+            | {"rescue_mode": "hallucination_safe" if hallucination_safe else "language_drift"},
         )
 
         if not report.enabled:
@@ -146,7 +164,16 @@ class MicroRescueController:
             report.seconds_total = time.perf_counter() - started
             return segments, report
 
-        candidates = self._select_candidates(segments, policy, active_budget)
+        if candidates_override is None:
+            candidates = self._select_candidates(segments, policy, active_budget)
+        else:
+            candidates = [
+                candidate
+                for candidate in candidates_override
+                if 0.0 < candidate.duration <= active_budget.max_segment_seconds
+            ]
+            candidates.sort(key=lambda item: (item.risk_score, -item.duration), reverse=True)
+            candidates = candidates[: max(0, active_budget.max_rescues_per_job)]
         report.candidates = len(candidates)
         if not candidates:
             report.skipped = len(segments)
@@ -211,6 +238,7 @@ class MicroRescueController:
             attempt_started = time.perf_counter()
             decision = self._attempt_rescue(
                 audio=audio,
+                audio_slicer=audio_slicer,
                 sample_rate=sample_rate,
                 segment=segment,
                 candidate=candidate,
@@ -222,7 +250,11 @@ class MicroRescueController:
                 active_budget.consume(candidate.duration, wall_seconds=attempt_wall_seconds)
 
             report.attempted += 1
-            report.inference_seconds += decision.inference_seconds or attempt_wall_seconds
+            # ``inference_seconds`` tracks native ASR work only.  A completed
+            # slice can be restored from durable repair state without another
+            # model call; do not turn the tiny orchestration overhead of that
+            # replay into apparent inference time.
+            report.inference_seconds += max(0.0, decision.inference_seconds)
             by_id[candidate.segment_id] = decision
 
             match decision.status:
@@ -389,13 +421,14 @@ class MicroRescueController:
     ) -> _UnifiedSliceRepairContext | None:
         if self.repair_coordinator is None:
             return None
+        local_speech_seconds = self._candidate_speech_seconds(segment, candidate)
         features = ChunkQualityAudioFeatures(
             chunk_index=0,
             total_chunks=1,
             chunk_start=segment.start,
             chunk_duration=segment.duration,
-            speech_window_count=1,
-            speech_duration=segment.duration,
+            speech_window_count=int(local_speech_seconds >= 0.18),
+            speech_duration=local_speech_seconds,
             expected_language=policy.file_language,
             detected_language=candidate.detected_language,
             language_probability=candidate.language_probability,
@@ -431,6 +464,8 @@ class MicroRescueController:
             candidate=original_candidate,
             audio_start=max(0.0, segment.start - before),
             audio_end=segment.end + after,
+            beam_size=self._rescue_beam_size(candidate),
+            best_of=self._rescue_best_of(candidate),
         )
         if instruction is None:
             return None
@@ -463,12 +498,13 @@ class MicroRescueController:
     def _attempt_rescue(
         self,
         *,
-        audio: np.ndarray,
+        audio: np.ndarray | None,
         sample_rate: int,
         segment: TranscriptSegment,
         candidate: MicroRescueCandidate,
         policy: TargetLanguagePolicy,
         repair_context: _UnifiedSliceRepairContext | None = None,
+        audio_slicer: Callable[[float, float], np.ndarray] | None = None,
     ) -> MicroRescueDecision:
         repair = self.execution_plan.repair if self.execution_plan is not None else None
         padding_before = (
@@ -499,6 +535,7 @@ class MicroRescueController:
         if repair_context is not None and repair_context.reused_candidate is not None:
             return self._decision_from_unified_candidates(
                 segment=segment,
+                hallucination_candidate=candidate,
                 decision=decision,
                 original_candidate=repair_context.original_candidate,
                 rescue_candidate=repair_context.reused_candidate,
@@ -508,43 +545,46 @@ class MicroRescueController:
         try:
             if self.repair_coordinator is not None and repair_context is not None:
                 self.repair_coordinator.ensure_not_cancelled()
-            audio_slice = slice_audio_array(
-                audio,
-                start_seconds=rescue_start,
-                duration_seconds=rescue_duration,
-                sample_rate=sample_rate,
-            )
+            if audio_slicer is not None:
+                audio_slice = audio_slicer(rescue_start, rescue_duration)
+            elif audio is not None:
+                audio_slice = slice_audio_array(
+                    audio,
+                    start_seconds=rescue_start,
+                    duration_seconds=rescue_duration,
+                    sample_rate=sample_rate,
+                )
+            else:
+                raise RuntimeError("Micro-rescue audio source is unavailable.")
             if self.repair_coordinator is not None and repair_context is not None:
                 self.repair_coordinator.ensure_not_cancelled()
+            rescue_options = ASRDecodeOptions(
+                strategy_name=(
+                    "cpu_hallucination_safe_rescue_v2"
+                    if candidate.kind == "hallucination_safe"
+                    else "micro_rescue_language_locked"
+                ),
+                temperature=(
+                    repair.micro_rescue_temperature
+                    if repair is not None
+                    else float(
+                        getattr(self.config, "realtime_micro_rescue_temperature", 0.0)
+                        or 0.0
+                    )
+                ),
+                beam_size=max(1, self._rescue_beam_size(candidate)),
+                best_of=max(1, self._rescue_best_of(candidate)),
+                patience=1.0,
+                condition_on_previous_text=False,
+                initial_prompt=None,
+                vad_filter=False,
+                language=policy.file_language,
+            )
             rescue_segments, rescue_language, rescue_probability, stats = self.engine.transcribe_chunk(
                 audio_slice,
                 chunk_start_seconds=rescue_start,
                 drop_overlap_before=0.0,
-                decode_options=ASRDecodeOptions(
-                    strategy_name="micro_rescue_language_locked",
-                    temperature=(
-                        repair.micro_rescue_temperature
-                        if repair is not None
-                        else float(getattr(self.config, "realtime_micro_rescue_temperature", 0.0) or 0.0)
-                    ),
-                    beam_size=max(
-                        1,
-                        repair.micro_rescue_beam_size
-                        if repair is not None
-                        else int(getattr(self.config, "realtime_micro_rescue_beam_size", 2) or 2),
-                    ),
-                    best_of=max(
-                        1,
-                        repair.micro_rescue_best_of
-                        if repair is not None
-                        else int(getattr(self.config, "realtime_micro_rescue_best_of", 1) or 1),
-                    ),
-                    patience=1.0,
-                    condition_on_previous_text=False,
-                    initial_prompt=None,
-                    vad_filter=False,
-                    language=policy.file_language,
-                ),
+                decode_options=rescue_options,
             )
             decision.inference_seconds = float(
                 stats.get("inference_seconds", 0.0) or (time.perf_counter() - inference_started)
@@ -555,6 +595,8 @@ class MicroRescueController:
             rescue_segments = normalize_segments_text(rescue_segments)
             rescue_segments = add_quality_flags(rescue_segments)
             rescue_segments = [item for item in rescue_segments if item.text and item.text.strip()]
+            if candidate.kind == "hallucination_safe":
+                rescue_segments = self._segments_overlapping_target(rescue_segments, segment)
 
             rescue_text = " ".join(item.text.strip() for item in rescue_segments if item.text.strip()).strip()
             decision.rescue_text = rescue_text or None
@@ -566,8 +608,10 @@ class MicroRescueController:
                     total_chunks=1,
                     chunk_start=rescue_start,
                     chunk_duration=rescue_duration,
-                    speech_window_count=1,
-                    speech_duration=segment.duration,
+                    speech_window_count=int(
+                        self._candidate_speech_seconds(segment, candidate) >= 0.18
+                    ),
+                    speech_duration=self._candidate_speech_seconds(segment, candidate),
                     expected_language=policy.file_language,
                     detected_language=rescue_language,
                     language_probability=rescue_probability,
@@ -586,6 +630,7 @@ class MicroRescueController:
                 authorization = repair_context.authorization
                 if authorization.reservation is None:
                     raise RuntimeError("Slice repair authorization has no reservation.")
+                local_speech_seconds = self._candidate_speech_seconds(segment, candidate)
                 rescue_candidate = self.repair_coordinator.create_candidate(
                     chunk_id=f"segment:{segment.id}",
                     action=RepairAction.SLICE_REPAIR,
@@ -598,8 +643,8 @@ class MicroRescueController:
                         total_chunks=1,
                         chunk_start=rescue_start,
                         chunk_duration=rescue_duration,
-                        speech_window_count=1,
-                        speech_duration=segment.duration,
+                        speech_window_count=int(local_speech_seconds >= 0.18),
+                        speech_duration=local_speech_seconds,
                         expected_language=policy.file_language,
                         detected_language=rescue_language,
                         language_probability=rescue_probability,
@@ -607,11 +652,11 @@ class MicroRescueController:
                     ),
                     language=rescue_language,
                     language_probability=rescue_probability,
-                    decode_options=instruction.to_decode_options().to_dict(),
+                    decode_options=rescue_options.to_dict(),
                     processing_seconds=decision.inference_seconds,
                     extra_audio_seconds=rescue_duration,
                     attempt_index=2,
-                    strategy_name=instruction.strategy_name,
+                    strategy_name=rescue_options.strategy_name,
                 )
                 self.repair_coordinator.commit_attempt(
                     reservation=authorization.reservation,
@@ -621,6 +666,7 @@ class MicroRescueController:
                 )
                 decision = self._decision_from_unified_candidates(
                     segment=segment,
+                    hallucination_candidate=candidate,
                     decision=decision,
                     original_candidate=original_candidate,
                     rescue_candidate=rescue_candidate,
@@ -680,10 +726,65 @@ class MicroRescueController:
             self.logger.debug("Micro-rescue failed for segment %s", segment.id, exc_info=True)
             return decision
 
+    def _rescue_beam_size(self, candidate: MicroRescueCandidate) -> int:
+        if candidate.kind == "hallucination_safe" and self.execution_plan is not None:
+            cpu_fast = self.execution_plan.cpu_fast_path
+            if cpu_fast is not None and cpu_fast.enabled:
+                return max(1, cpu_fast.retry_beam_size)
+        if self.execution_plan is not None:
+            return max(1, self.execution_plan.repair.micro_rescue_beam_size)
+        return max(
+            1,
+            int(getattr(self.config, "realtime_micro_rescue_beam_size", 2) or 2),
+        )
+
+    def _rescue_best_of(self, candidate: MicroRescueCandidate) -> int:
+        if candidate.kind == "hallucination_safe" and self.execution_plan is not None:
+            cpu_fast = self.execution_plan.cpu_fast_path
+            if cpu_fast is not None and cpu_fast.enabled:
+                return max(1, cpu_fast.retry_best_of)
+        if self.execution_plan is not None:
+            return max(1, self.execution_plan.repair.micro_rescue_best_of)
+        return max(
+            1,
+            int(getattr(self.config, "realtime_micro_rescue_best_of", 1) or 1),
+        )
+
+    @staticmethod
+    def _candidate_speech_seconds(
+        segment: TranscriptSegment,
+        candidate: MicroRescueCandidate,
+    ) -> float:
+        if candidate.vad_overlap_seconds is not None:
+            return min(segment.duration, max(0.0, candidate.vad_overlap_seconds))
+        if candidate.vad_overlap_ratio is not None:
+            return min(
+                segment.duration,
+                max(0.0, segment.duration * candidate.vad_overlap_ratio),
+            )
+        return max(0.0, segment.duration)
+
+    @staticmethod
+    def _segments_overlapping_target(
+        rescue_segments: list[TranscriptSegment],
+        target: TranscriptSegment,
+    ) -> list[TranscriptSegment]:
+        selected: list[TranscriptSegment] = []
+        for segment in rescue_segments:
+            overlap = max(
+                0.0,
+                min(segment.end, target.end) - max(segment.start, target.start),
+            )
+            midpoint = segment.start + segment.duration / 2.0
+            if overlap >= 0.12 or target.start <= midpoint <= target.end:
+                selected.append(segment)
+        return selected
+
     def _decision_from_unified_candidates(
         self,
         *,
         segment: TranscriptSegment,
+        hallucination_candidate: MicroRescueCandidate,
         decision: MicroRescueDecision,
         original_candidate: RepairCandidate,
         rescue_candidate: RepairCandidate,
@@ -694,6 +795,20 @@ class MicroRescueController:
         selection = self.repair_coordinator.select(
             chunk_id=f"segment:{segment.id}",
             candidates=[original_candidate, rescue_candidate],
+            silence_consensus_context=(
+                SilenceConsensusContext(
+                    detector_version="cpu-hallucination-guard-v1",
+                    risk_score=hallucination_candidate.risk_score,
+                    vad_overlap_seconds=hallucination_candidate.vad_overlap_seconds,
+                    vad_overlap_ratio=hallucination_candidate.vad_overlap_ratio,
+                    chunk_tail_distance_seconds=(
+                        hallucination_candidate.chunk_tail_distance_seconds
+                    ),
+                    known_pattern=hallucination_candidate.known_pattern,
+                )
+                if hallucination_candidate.kind == "hallucination_safe"
+                else None
+            ),
         )
         rescue_text = " ".join(
             item.text.strip() for item in rescue_candidate.segments if item.text.strip()
@@ -704,15 +819,25 @@ class MicroRescueController:
         decision.rescue_language = rescue_candidate.language
         decision.rescue_language_probability = rescue_candidate.language_probability
         decision.inference_seconds = 0.0 if reused else rescue_candidate.processing_seconds
-        if selection.selected.candidate_id == rescue_candidate.candidate_id:
-            if selection.final_outcome is RepairOutcome.CONFIRMED_SILENCE:
-                decision.status = "dropped"
+        if selection.final_outcome is RepairOutcome.CONFIRMED_SILENCE:
+            decision.status = "dropped"
+            consensus = "consensus_silence" in selection.improvement_signals or (
+                "equivalent_independent_retry" in selection.improvement_signals
+            )
+            if consensus:
+                decision.reason = (
+                    "unified_repair_reused_consensus_silence"
+                    if reused
+                    else "unified_repair_consensus_silence"
+                )
+            else:
                 decision.reason = (
                     "unified_repair_reused_confirmed_silence"
                     if reused
                     else "unified_repair_confirmed_silence"
                 )
-            elif selection.final_outcome is RepairOutcome.ACCEPTED and rescue_text:
+        elif selection.selected.candidate_id == rescue_candidate.candidate_id:
+            if selection.final_outcome is RepairOutcome.ACCEPTED and rescue_text:
                 decision.status = "improved"
                 decision.reason = (
                     "unified_repair_reused_slice_candidate"
@@ -779,6 +904,18 @@ class MicroRescueController:
     def _is_probable_silence_hallucination(
         segment: TranscriptSegment, candidate: MicroRescueCandidate
     ) -> bool:
+        if candidate.kind == "hallucination_safe":
+            low_vad = (
+                candidate.vad_overlap_ratio is not None
+                and candidate.vad_overlap_ratio <= 0.15
+            )
+            return bool(
+                low_vad
+                and (
+                    candidate.known_pattern is not None
+                    or (segment.no_speech_prob or 0.0) >= 0.72
+                )
+            )
         flags = set(segment.quality_flags)
         if "silence_drop_candidate" in flags or "possible_no_speech_hallucination" in flags:
             return True
@@ -814,6 +951,9 @@ class MicroRescueController:
                     "orchestrator_review",
                     "micro_rescue_candidate",
                     "micro_rescue_rejected",
+                    "cpu_hallucination_rescue_candidate",
+                    "possible_no_speech_hallucination",
+                    "silence_drop_candidate",
                 }
             )
             | {"micro_rescue_improved"}

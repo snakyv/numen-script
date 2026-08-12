@@ -108,22 +108,46 @@ def validate_repair_report(report: RepairReport) -> None:
     if set(report.final_outcomes) != set(report.accepted_candidates):
         raise RuntimeError("Repair report outcomes do not match selected chunks.")
 
-    summary_ids = {
-        str(item.get("candidate_id", "")) for item in report.candidate_summaries if isinstance(item, dict)
+    summaries_by_id = {
+        str(item.get("candidate_id", "")): item
+        for item in report.candidate_summaries
+        if isinstance(item, dict)
     }
+    summary_ids = set(summaries_by_id)
     if "" in summary_ids:
         raise RuntimeError("Repair report contains a candidate summary without an ID.")
     if not summary_ids.issubset(completed_ids):
         raise RuntimeError("Repair report candidate summaries reference incomplete candidates.")
 
+    # A policy decision can be rooted either in a full chunk decode or in a
+    # localized baseline evaluation created by micro-rescue.  The latter is a
+    # policy-evaluable candidate, but deliberately does not increment
+    # ``primary_candidates`` because that counter represents ASR chunks and is
+    # used by silence/throughput metrics.  Validate against the actual eligible
+    # candidate set instead of conflating those two independent counters.
+    policy_candidate_ids = {
+        candidate_id
+        for candidate_id, summary in summaries_by_id.items()
+        if str(summary.get("action", ""))
+        in {"primary_decode", "baseline_evaluation"}
+    }
+
     decision_ids: set[str] = set()
     decision_chunks: set[str] = set()
     for payload in report.policy_decisions:
-        _validate_policy_decision(payload, completed_ids, decision_ids, decision_chunks)
+        _validate_policy_decision(
+            payload,
+            completed_ids,
+            policy_candidate_ids,
+            decision_ids,
+            decision_chunks,
+        )
 
     decision_count = len(report.policy_decisions)
-    if decision_count > report.primary_candidates:
-        raise RuntimeError("Repair report has more policy decisions than primary candidates.")
+    if decision_count > len(policy_candidate_ids):
+        raise RuntimeError(
+            "Repair report has more policy decisions than policy-evaluable candidates."
+        )
 
     derived_counters = summarize_policy_decisions(report.policy_decisions)
     _require_counter(
@@ -201,6 +225,7 @@ def _decision_value(
 def _validate_policy_decision(
     payload: dict[str, Any],
     completed_ids: set[str],
+    policy_candidate_ids: set[str],
     decision_ids: set[str],
     decision_chunks: set[str],
 ) -> None:
@@ -215,6 +240,10 @@ def _validate_policy_decision(
         raise RuntimeError("Repair report contains multiple policy decisions for one chunk.")
     if candidate_id not in completed_ids:
         raise RuntimeError("Repair policy decision references an incomplete candidate.")
+    if candidate_id not in policy_candidate_ids:
+        raise RuntimeError(
+            "Repair policy decision references a non-evaluable candidate action."
+        )
     expected_utility = float(payload.get("expected_utility", 0.0) or 0.0)
     if not -2.0 <= expected_utility <= 2.0:
         raise RuntimeError("Repair policy expected utility is outside the valid range.")

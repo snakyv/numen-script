@@ -473,7 +473,7 @@ class RepairReport:
     decisions: list[dict[str, Any]] = field(default_factory=list)
     evidence_version: str = "repair-evidence-v2"
     detector_version: str = "repair-repetition-detector-v2"
-    comparator_version: str = "repair-candidate-comparator-v2"
+    comparator_version: str = "repair-candidate-comparator-v3"
     event_schema_version: int = 1
     policy_decisions: list[dict[str, Any]] = field(default_factory=list)
     repair_events: list[dict[str, Any]] = field(default_factory=list)

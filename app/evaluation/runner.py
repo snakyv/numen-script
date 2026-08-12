@@ -42,6 +42,7 @@ from app.evaluation.qualification import (
     metric_qualification_issues,
     qualify_corpus,
 )
+from app.evaluation.reference_trust import classify_reference_evidence
 from app.evaluation.repair_attribution import build_repair_evaluation
 from app.evaluation.results import QualityRunReport, SampleEvaluationResult
 from app.evaluation.run_state import QualityRunStateStore, SampleRunStatus
@@ -1264,7 +1265,15 @@ class QualityLabRunner:
             result.segments,
             audio_duration_seconds=result.total_duration,
         )
-        silence = calculate_silence_metrics(result.segments, reference.silence_regions)
+        reference_trust = classify_reference_evidence(reference)
+        silence = calculate_silence_metrics(
+            result.segments,
+            reference_trust.release_silence_regions,
+        )
+        diagnostic_silence = calculate_silence_metrics(
+            result.segments,
+            reference_trust.diagnostic_silence_regions,
+        )
         reference_words = reference.all_words
         hypothesis_words = tuple(word for segment in result.segments for word in segment.words)
         alignment = calculate_alignment_metrics(
@@ -1333,7 +1342,13 @@ class QualityLabRunner:
         return {
             "text": text_metrics.to_dict(),
             "boundary": boundary.to_dict(),
-            "silence": silence.to_dict(),
+            "silence": silence.to_dict()
+            | {
+                "release_evidence": bool(reference_trust.release_silence_regions),
+                "release_reason": reference_trust.silence_release_reason,
+            },
+            "silence_diagnostics": diagnostic_silence.to_dict()
+            | {"release_gate": False},
             "alignment": alignment.to_dict(),
             "diarization": diarization.to_dict(),
             "meeting": meeting.to_dict(),

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.asr_orchestrator import ASROrchestrator
+from app.core.hallucination_guard import calibrate_cpu_hallucination_flags
 from app.core.micro_rescue import MicroRescueController
 from app.core.models import AudioPreparationReport, PipelineStageTimings, TranscriptSegment
 from app.export.exporters import export_txt, export_txt_with_timestamps
@@ -53,7 +54,7 @@ class TranscriptionRepairStage(
     JsonPipelineStage[TranscriptionRepairInput, TranscriptionRepairArtifact]
 ):
     stage_id = "repair"
-    stage_version = "3"
+    stage_version = "4"
     stage_label = "Transcribing and repairing speech chunks"
     dependencies = ("segmentation",)
 
@@ -220,7 +221,7 @@ class TranscriptionRepairExecutor:
 
         cpu_fast = getattr(transcriber.execution_plan, "cpu_fast_path", None)
         cpu_fast_path_report: dict[str, Any] = {
-            "version": "cpu-adaptive-fast-path-v1",
+            "version": "cpu-adaptive-fast-path-v1.1",
             "requested": bool(cpu_fast is not None and cpu_fast.requested),
             "enabled": bool(cpu_fast is not None and cpu_fast.enabled),
             "disabled_reason": None if cpu_fast is None else cpu_fast.disabled_reason,
@@ -557,21 +558,58 @@ class TranscriptionRepairExecutor:
         micro_rescue_report: dict[str, Any] | None = None
         micro_rescue_started = time.perf_counter()
         repair = transcriber.execution_plan.repair
-        if transcriber.execution_plan.model.selected_profile == "realtime_quality" and repair.micro_rescue_enabled:
+        hallucination_candidates = []
+        hallucination_calibration: dict[str, Any] | None = None
+        cpu_hallucination_rescue = bool(
+            cpu_fast is not None
+            and cpu_fast.enabled
+            and cpu_fast.hallucination_rescue_enabled
+        )
+        if cpu_fast is not None and cpu_fast.enabled:
+            (
+                merged_segments,
+                hallucination_candidates,
+                calibration_report,
+            ) = calibrate_cpu_hallucination_flags(
+                merged_segments,
+                speech_plan=speech_plan,
+                chunks=chunk_plan,
+                max_segment_seconds=repair.micro_rescue_max_segment_seconds,
+            )
+            hallucination_calibration = calibration_report.to_dict()
+            cpu_fast_path_report["hallucination_guard"] = hallucination_calibration
+
+        realtime_micro_rescue = bool(
+            transcriber.execution_plan.model.selected_profile == "realtime_quality"
+            and repair.micro_rescue_enabled
+        )
+        if realtime_micro_rescue or cpu_hallucination_rescue:
             full_audio = None if audio_buffer is None else audio_buffer.full_audio
-            if full_audio is None:
-                transcriber._emit_event("micro_rescue", "Micro-rescue skipped: in-memory audio is not available.")
+            if audio_buffer is None:
+                transcriber._emit_event(
+                    "micro_rescue",
+                    "Micro-rescue skipped: reusable audio is not available.",
+                )
                 micro_rescue_report = {
                     "enabled": False,
-                    "disabled_by": "in_memory_audio_unavailable",
+                    "disabled_by": "reusable_audio_unavailable",
                     "attempted": 0,
                     "replaced": 0,
                     "dropped": 0,
                     "rejected": 0,
                     "items": [],
                 }
+                if hallucination_calibration is not None:
+                    micro_rescue_report["hallucination_calibration"] = (
+                        hallucination_calibration
+                    )
             else:
-                transcriber._emit_event("micro_rescue", "Running selective language-drift micro-rescue.")
+                rescue_mode = (
+                    "hallucination-safe CPU rescue"
+                    if cpu_hallucination_rescue
+                    else "selective language-drift micro-rescue"
+                )
+                transcriber._emit_event("micro_rescue", f"Running {rescue_mode}.")
                 controller = MicroRescueController(
                     engine=transcriber.engine,
                     config=transcriber.config,
@@ -591,9 +629,23 @@ class TranscriptionRepairExecutor:
                     ),
                     language_probability=first_language_probability,
                     speed_state=asr_orchestrator.speed_state,
+                    candidates_override=(
+                        hallucination_candidates if cpu_hallucination_rescue else None
+                    ),
+                    audio_slicer=(
+                        None
+                        if full_audio is not None
+                        else lambda start, duration: audio_buffer.slice(
+                            start_seconds=start, duration_seconds=duration
+                        )
+                    ),
                 )
                 micro_report.target_language_policy["dynamic_language_policy"] = language_policy_snapshot
                 resolved_micro_rescue_report = micro_report.to_dict()
+                if hallucination_calibration is not None:
+                    resolved_micro_rescue_report["hallucination_calibration"] = (
+                        hallucination_calibration
+                    )
                 micro_rescue_report = resolved_micro_rescue_report
                 asr_inference_seconds_total += float(
                     resolved_micro_rescue_report.get("inference_seconds", 0.0) or 0.0
@@ -612,6 +664,18 @@ class TranscriptionRepairExecutor:
                     refine=True,
                     respect_speaker=False,
                 )
+                if cpu_fast is not None and cpu_fast.enabled:
+                    merged_segments, _remaining, final_calibration = (
+                        calibrate_cpu_hallucination_flags(
+                            merged_segments,
+                            speech_plan=speech_plan,
+                            chunks=chunk_plan,
+                            max_segment_seconds=repair.micro_rescue_max_segment_seconds,
+                        )
+                    )
+                    cpu_fast_path_report["hallucination_guard_final"] = (
+                        final_calibration.to_dict()
+                    )
                 stage_timings.postprocess_seconds += time.perf_counter() - postprocess_started
         stage_timings.micro_rescue_seconds = time.perf_counter() - micro_rescue_started
         if audio_buffer is not None:

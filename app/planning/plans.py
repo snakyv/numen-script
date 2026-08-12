@@ -7,8 +7,8 @@ from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.segmentation.contracts import SegmentationOwner
 
-PLAN_VERSION = "5"
-PLANNER_VERSION = "execution-planner-v5"
+PLAN_VERSION = "6"
+PLANNER_VERSION = "execution-planner-v6"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +59,7 @@ class ResourceAdmissionPlan:
 
 @dataclass(frozen=True, slots=True)
 class CpuFastPathPlan:
-    """Immutable admission and tuning decisions for CPU Adaptive Fast Path v1."""
+    """Immutable admission and tuning decisions for CPU Adaptive Fast Path v1.1."""
 
     requested: bool
     enabled: bool
@@ -76,6 +76,7 @@ class CpuFastPathPlan:
     language_pinning_enabled: bool
     max_in_memory_mb: int
     min_free_ram_mb: int
+    hallucination_rescue_enabled: bool
 
 
 @dataclass(frozen=True, slots=True)

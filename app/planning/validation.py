@@ -161,6 +161,8 @@ def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult
             errors.append("CPU fast path requires the standard ASR engine.")
         if cpu_fast.enabled and plan.model.selected_profile == "realtime_quality":
             errors.append("CPU fast path cannot replace the realtime_quality pipeline.")
+        if cpu_fast.hallucination_rescue_enabled and not cpu_fast.enabled:
+            errors.append("CPU hallucination rescue requires the CPU fast path.")
         if cpu_fast.primary_beam_size < 1 or cpu_fast.retry_beam_size < 1:
             errors.append("CPU fast-path beam sizes must be at least 1.")
         if cpu_fast.retry_best_of < 1:

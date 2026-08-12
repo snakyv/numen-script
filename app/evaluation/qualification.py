@@ -18,6 +18,7 @@ from app.evaluation.manifest import (
     CorpusManifest,
     CorpusState,
 )
+from app.evaluation.reference_trust import classify_reference_evidence
 from app.evaluation.validation import validate_corpus_manifest
 
 QUALIFICATION_POLICY_SCHEMA_VERSION = 1
@@ -1293,6 +1294,7 @@ def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, 
             reference = load_benchmark_reference(reference_path)
         except Exception:
             continue
+        reference_trust = classify_reference_evidence(reference)
         if reference.text:
             text_samples += 1
         if reference.segments:
@@ -1302,8 +1304,12 @@ def _coverage(manifest: CorpusManifest, manifest_path: Path | str) -> dict[str, 
             1 for segment in reference.segments if segment.text.strip() and segment.end - segment.start <= 2.0
         )
         boundary_events += len(reference.boundary_events)
-        silence_seconds += sum(max(0.0, item.end - item.start) for item in reference.silence_regions)
-        reviewed_words += len(reference.all_words)
+        silence_seconds += sum(
+            max(0.0, item.end - item.start)
+            for item in reference_trust.release_silence_regions
+        )
+        if reference_trust.timed_words_release_eligible:
+            reviewed_words += len(reference_trust.timed_words)
         if (sample.expected_speakers or len(reference.speakers)) >= 2:
             diarization_seconds += sum(
                 max(0.0, segment.end - segment.start) for segment in reference.segments if segment.speaker

@@ -8,7 +8,7 @@ from typing import Any
 
 from app.repair.repetition import tokenize_repair_text
 
-COMPARATOR_VERSION = "repair-candidate-comparator-v2"
+COMPARATOR_VERSION = "repair-candidate-comparator-v3"
 
 
 class CandidateEquivalence(StrEnum):

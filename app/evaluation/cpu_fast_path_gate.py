@@ -14,7 +14,12 @@ class CpuFastPathGatePair:
     rtf_source: str
     rtf_reduction: float
     wer_delta: float | None
+    # Internal detector output is diagnostic only; it is not release evidence.
     hallucination_ratio_delta: float | None
+    reference_hallucination_metric: str
+    baseline_reference_hallucination: float | None
+    candidate_reference_hallucination: float | None
+    reference_hallucination_delta: float | None
     baseline_chunk_count: int | None
     candidate_chunk_count: int | None
     speed_passed: bool
@@ -32,7 +37,7 @@ class CpuFastPathGateReport:
     policy_version: str
     minimum_rtf_reduction: float
     maximum_wer_delta: float
-    maximum_hallucination_ratio_delta: float
+    maximum_reference_hallucination_delta: float
     pairs: tuple[CpuFastPathGatePair, ...]
     ready: bool
     passed: bool
@@ -49,9 +54,15 @@ def evaluate_cpu_fast_path_gate(
     *,
     minimum_rtf_reduction: float = 0.30,
     maximum_wer_delta: float = 0.005,
-    maximum_hallucination_ratio_delta: float = 0.0,
+    maximum_reference_hallucination_delta: float = 0.0,
 ) -> CpuFastPathGateReport:
-    """Pair feature-off/on cases and enforce speed plus reference-quality gates."""
+    """Pair feature-off/on cases and enforce speed plus reference-quality gates.
+
+    Segment heuristic flags remain visible for diagnostics, but release approval
+    uses only explicitly trusted structured-reference evidence. This prevents one
+    decoder-window ``no_speech`` value or an automatic annotation gap from failing
+    every sentence split from it.
+    """
 
     grouped: dict[str, dict[bool, Any]] = {}
     for case in cases:
@@ -115,21 +126,49 @@ def evaluate_cpu_fast_path_gate(
             if baseline.wer is None or candidate.wer is None
             else float(candidate.wer) - float(baseline.wer)
         )
-        baseline_hallucination = _hallucination_ratio(baseline)
-        candidate_hallucination = _hallucination_ratio(candidate)
-        hallucination_delta = (
+        baseline_heuristic = _hallucination_ratio(baseline)
+        candidate_heuristic = _hallucination_ratio(candidate)
+        heuristic_hallucination_delta = (
             None
-            if baseline_hallucination is None or candidate_hallucination is None
-            else candidate_hallucination - baseline_hallucination
+            if baseline_heuristic is None or candidate_heuristic is None
+            else candidate_heuristic - baseline_heuristic
         )
-        speed_passed = reduction >= minimum_rtf_reduction
+        baseline_reference_metric, baseline_reference_hallucination = (
+            _reference_hallucination_value(baseline)
+        )
+        candidate_reference_metric, candidate_reference_hallucination = (
+            _reference_hallucination_value(candidate)
+        )
+        reference_hallucination_metric = (
+            baseline_reference_metric
+            or candidate_reference_metric
+            or "hallucinated_words_per_silence_minute"
+        )
+        if (
+            baseline_reference_metric is not None
+            and candidate_reference_metric is not None
+            and baseline_reference_metric != candidate_reference_metric
+        ):
+            issues.append(
+                "Reference hallucination metric differs between feature-off/on "
+                f"cases for {key}."
+            )
+            baseline_reference_hallucination = None
+            candidate_reference_hallucination = None
+        reference_hallucination_delta = (
+            None
+            if baseline_reference_hallucination is None
+            or candidate_reference_hallucination is None
+            else candidate_reference_hallucination - baseline_reference_hallucination
+        )
+        execution_succeeded = baseline_error is None and candidate_error is None
+        speed_passed = execution_succeeded and reduction >= minimum_rtf_reduction
         wer_passed = None if wer_delta is None else wer_delta <= maximum_wer_delta
         hallucination_passed = (
             None
-            if hallucination_delta is None
-            else hallucination_delta <= maximum_hallucination_ratio_delta
+            if reference_hallucination_delta is None
+            else reference_hallucination_delta <= maximum_reference_hallucination_delta
         )
-        execution_succeeded = baseline_error is None and candidate_error is None
         quality_available = (
             execution_succeeded
             and wer_passed is not None
@@ -153,7 +192,25 @@ def evaluate_cpu_fast_path_gate(
                 rtf_reduction=round(reduction, 6),
                 wer_delta=None if wer_delta is None else round(wer_delta, 6),
                 hallucination_ratio_delta=(
-                    None if hallucination_delta is None else round(hallucination_delta, 6)
+                    None
+                    if heuristic_hallucination_delta is None
+                    else round(heuristic_hallucination_delta, 6)
+                ),
+                reference_hallucination_metric=reference_hallucination_metric,
+                baseline_reference_hallucination=(
+                    None
+                    if baseline_reference_hallucination is None
+                    else round(baseline_reference_hallucination, 6)
+                ),
+                candidate_reference_hallucination=(
+                    None
+                    if candidate_reference_hallucination is None
+                    else round(candidate_reference_hallucination, 6)
+                ),
+                reference_hallucination_delta=(
+                    None
+                    if reference_hallucination_delta is None
+                    else round(reference_hallucination_delta, 6)
                 ),
                 baseline_chunk_count=_chunk_count(baseline),
                 candidate_chunk_count=_chunk_count(candidate),
@@ -168,13 +225,16 @@ def evaluate_cpu_fast_path_gate(
     if not pairs:
         issues.append("No complete CPU fast-path benchmark pairs were found.")
     if any(not pair.quality_evidence_available for pair in pairs):
-        issues.append("WER/hallucination evidence is incomplete; run with --reference.")
+        issues.append(
+            "WER/reference-backed hallucination evidence is incomplete; run with "
+            "--reference using human-verified silence regions or verified timed words."
+        )
     ready = bool(pairs) and all(pair.quality_evidence_available for pair in pairs)
     return CpuFastPathGateReport(
-        policy_version="cpu-fast-path-gate-v1",
+        policy_version="cpu-fast-path-gate-v3",
         minimum_rtf_reduction=minimum_rtf_reduction,
         maximum_wer_delta=maximum_wer_delta,
-        maximum_hallucination_ratio_delta=maximum_hallucination_ratio_delta,
+        maximum_reference_hallucination_delta=maximum_reference_hallucination_delta,
         pairs=tuple(pairs),
         ready=ready,
         passed=ready and all(pair.passed for pair in pairs),
@@ -203,6 +263,28 @@ def _hallucination_ratio(case: Any) -> float | None:
     if not isinstance(summary, dict) or summary.get("hallucination_ratio") is None:
         return None
     return float(summary["hallucination_ratio"])
+
+
+def _reference_hallucination_value(case: Any) -> tuple[str | None, float | None]:
+    details = case.details if isinstance(case.details, dict) else {}
+    evidence = details.get("hallucination_evidence", {})
+    if not isinstance(evidence, dict):
+        return None, None
+    reference = evidence.get("reference", {})
+    if (
+        not isinstance(reference, dict)
+        or not reference.get("available")
+        or reference.get("release_gate") is not True
+    ):
+        return None, None
+    metrics = reference.get("metrics", {})
+    if not isinstance(metrics, dict):
+        return None, None
+    metric = str(
+        reference.get("metric") or "hallucinated_words_per_silence_minute"
+    )
+    value = metrics.get(metric)
+    return metric, None if value is None else float(value)
 
 
 def _chunk_count(case: Any) -> int | None:

@@ -149,9 +149,9 @@ class ExecutionPlanner:
             reasons = (
                 *reasons,
                 (
-                    "CPU Adaptive Fast Path v1 admitted."
+                    "CPU Adaptive Fast Path v1.1 admitted."
                     if cpu_fast_enabled
-                    else f"CPU Adaptive Fast Path v1 not admitted: {cpu_fast_disabled_reason}."
+                    else f"CPU Adaptive Fast Path v1.1 not admitted: {cpu_fast_disabled_reason}."
                 ),
             )
         candidate = ResolvedExecutionPlan(
@@ -217,7 +217,7 @@ class ExecutionPlanner:
                 language_window_min_probability=effective_config.language_window_min_probability,
             ),
             repair=RepairPlan(
-                repair_policy_version="repair-policy-v2",
+                repair_policy_version="repair-policy-v3",
                 confidence_retry_enabled=effective_config.confidence_retry,
                 confidence_retry_max_segments=effective_config.confidence_retry_max_segments,
                 confidence_retry_padding_seconds=effective_config.confidence_retry_padding_seconds,
@@ -295,6 +295,10 @@ class ExecutionPlanner:
                 ),
                 max_in_memory_mb=effective_config.cpu_fast_max_in_memory_mb,
                 min_free_ram_mb=effective_config.cpu_fast_min_free_ram_mb,
+                hallucination_rescue_enabled=(
+                    cpu_fast_enabled
+                    and effective_config.cpu_fast_hallucination_rescue_enabled
+                ),
             ),
             resource_admission=ResourceAdmissionPlan(
                 policy_version=resource_decision.policy_version,
