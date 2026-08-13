@@ -319,7 +319,7 @@ def test_database_head_contains_execution_plan_columns(tmp_path: Path) -> None:
         with repository.engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             columns = {row[1] for row in connection.execute(text("PRAGMA table_info(job_runs)")).all()}
-        assert revision == "0004_resource_fallback"
+        assert revision == "0005_transcript_workspace"
         assert {
             "plan_version",
             "planner_version",
@@ -571,7 +571,7 @@ def test_migration_from_stage2_head_preserves_existing_run(tmp_path: Path) -> No
     finally:
         connection.close()
 
-    assert revision == "0004_resource_fallback"
+    assert revision == "0005_transcript_workspace"
     assert run == ("existing-run", "existing-job", "failed", None, None)
     assert job_count == 1
     assert violations == []

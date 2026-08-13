@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -229,3 +230,60 @@ class JobMetricRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
 
     job: Mapped[JobRow] = relationship(back_populates="metrics")
+
+
+class TranscriptDocumentRow(Base):
+    __tablename__ = "transcript_documents"
+    __table_args__ = (
+        CheckConstraint("revision >= 1", name="ck_transcript_documents_revision"),
+        CheckConstraint("payload_size_bytes >= 0", name="ck_transcript_documents_payload_size"),
+    )
+
+    job_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("jobs.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_compressed: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    payload_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_result_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+
+class TranscriptRevisionRow(Base):
+    __tablename__ = "transcript_revisions"
+    __table_args__ = (
+        CheckConstraint("revision >= 1", name="ck_transcript_revisions_revision"),
+        CheckConstraint("payload_size_bytes >= 0", name="ck_transcript_revisions_payload_size"),
+        UniqueConstraint(
+            "job_id",
+            "mutation_id",
+            name="uq_transcript_revisions_job_mutation",
+        ),
+        Index(
+            "ix_transcript_revisions_job_created",
+            "job_id",
+            "created_at",
+        ),
+    )
+
+    job_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("transcript_documents.job_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_compressed: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    payload_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    parent_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parent_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    mutation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reason: Mapped[str] = mapped_column(String(32), nullable=False)
+    restored_from_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

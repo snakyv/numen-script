@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -33,6 +33,14 @@ from app.api.schemas.jobs import (
     JobRunsResponse,
     JobSummaryResponse,
 )
+from app.api.schemas.transcript_workspace import (
+    TranscriptDocumentResponse,
+    TranscriptRestoreRequest,
+    TranscriptRevisionListResponse,
+    TranscriptRevisionResponse,
+    TranscriptSaveRequest,
+    TranscriptSaveResponse,
+)
 from app.api.schemas.transcriptions import TranscriptionAcceptedResponse
 from app.api.submission import SubmissionService
 from app.api.transcription_compat import (
@@ -50,6 +58,15 @@ from app.storage.artifact_store import (
     ArtifactStoreError,
 )
 from app.storage.repository import JobRepository, WebJob
+from app.transcript.contracts import TranscriptValidationError
+from app.transcript.repository import (
+    TranscriptConflictError,
+    TranscriptDocument,
+    TranscriptMutationError,
+    TranscriptNotFoundError,
+    TranscriptRevisionNotFoundError,
+)
+from app.transcript.service import TranscriptWorkspaceService
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
@@ -829,6 +846,7 @@ def register_web_routes(
     *,
     store: JobRepository,
     artifact_store: ArtifactStore,
+    transcript_workspace: TranscriptWorkspaceService,
     worker_status_provider: WorkerStatusProvider | None = None,
     runtime_status_provider: RuntimeStatusProvider | None = None,
 ) -> None:
@@ -840,6 +858,39 @@ def register_web_routes(
         max_media_duration_seconds=base_config.max_media_duration_seconds,
     )
     app.state.submission_service = submission_service
+
+    def transcript_document_response(
+        document: TranscriptDocument,
+    ) -> TranscriptDocumentResponse:
+        return TranscriptDocumentResponse.model_validate(document.to_dict())
+
+    def transcript_etag(document: TranscriptDocument) -> str:
+        return f'"r{document.revision}-{document.sha256}"'
+
+    def ensure_transcript_document(job_id: str) -> tuple[WebJob, TranscriptDocument]:
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        if job.status not in COMPLETED_STATUSES or not job.result:
+            raise HTTPException(status_code=409, detail="job is not completed")
+        existing = transcript_workspace.repository.get(job_id)
+        if existing is not None:
+            return job, existing
+        try:
+            result = _load_job_result(job, artifact_store)
+        except ArtifactNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="result artifact not found") from exc
+        except (ArtifactSecurityError, ArtifactStoreError) as exc:
+            logger.exception("Transcript source artifact could not be loaded: job_id=%s", job_id)
+            raise HTTPException(status_code=500, detail="result artifact could not be loaded") from exc
+        if result is None:
+            raise HTTPException(status_code=409, detail="job has no transcription result")
+        try:
+            document = transcript_workspace.ensure_document(job_id, result)
+        except TranscriptValidationError as exc:
+            logger.exception("Transcript workspace initialization failed: job_id=%s", job_id)
+            raise HTTPException(status_code=500, detail="transcript workspace could not be initialized") from exc
+        return job, document
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -1087,12 +1138,37 @@ def register_web_routes(
                 },
             )
 
+        if result is None:
+            return render(
+                request,
+                "error.html",
+                {
+                    "title": "Transcript unavailable",
+                    "message": "The completed job has no readable transcript result.",
+                },
+            )
+
+        try:
+            transcript_document = transcript_workspace.ensure_document(job.id, result)
+        except TranscriptValidationError:
+            logger.exception("Transcript workspace initialization failed: job_id=%s", job.id)
+            return render(
+                request,
+                "error.html",
+                {
+                    "title": "Transcript workspace error",
+                    "message": "The transcript could not be opened safely.",
+                },
+                status_code=500,
+            )
+
         return render(
             request,
             "editor.html",
             {
                 "job": _job_public_payload(job, result=result),
                 "result": result,
+                "transcript_document": transcript_document.to_dict(),
             },
         )
 
@@ -1378,6 +1454,238 @@ def register_web_routes(
             return JSONResponse({"error": "result artifact could not be read"}, status_code=500)
 
         return _public_transcription_result(job, result)
+
+    @app.get(
+        "/api/jobs/{job_id}/transcript",
+        response_model=TranscriptDocumentResponse,
+    )
+    def api_transcript_document(job_id: str, response: Response) -> TranscriptDocumentResponse:
+        _job, document = ensure_transcript_document(job_id)
+        response.headers["ETag"] = transcript_etag(document)
+        response.headers["Cache-Control"] = "no-store"
+        return transcript_document_response(document)
+
+    @app.put(
+        "/api/jobs/{job_id}/transcript",
+        response_model=TranscriptSaveResponse,
+    )
+    def api_save_transcript(
+        job_id: str,
+        payload: TranscriptSaveRequest,
+        response: Response,
+    ):
+        if payload.job_id != job_id:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_job_mismatch",
+                        "message": "Request job_id does not match the URL.",
+                    }
+                },
+                status_code=400,
+            )
+        ensure_transcript_document(job_id)
+        try:
+            outcome = transcript_workspace.save_document(
+                job_id,
+                base_revision=payload.base_revision,
+                base_sha256=payload.base_sha256,
+                mutation_id=payload.mutation_id,
+                segments=[item.model_dump() for item in payload.segments],
+            )
+        except TranscriptConflictError as exc:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_revision_conflict",
+                        "message": "A newer transcript revision already exists.",
+                    },
+                    "current": exc.current.to_dict(),
+                },
+                status_code=409,
+                headers={"ETag": transcript_etag(exc.current), "Cache-Control": "no-store"},
+            )
+        except TranscriptMutationError as exc:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_mutation_conflict",
+                        "message": "The mutation id was already used for different content.",
+                    },
+                    "current": exc.current.to_dict(),
+                },
+                status_code=409,
+                headers={"ETag": transcript_etag(exc.current), "Cache-Control": "no-store"},
+            )
+        except TranscriptValidationError as exc:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "invalid_transcript_document",
+                        "message": str(exc),
+                    }
+                },
+                status_code=422,
+            )
+        except LookupError:
+            return JSONResponse({"error": {"code": "transcript_not_found"}}, status_code=404)
+
+        response.headers["ETag"] = transcript_etag(outcome.document)
+        response.headers["Cache-Control"] = "no-store"
+        return TranscriptSaveResponse(
+            document=transcript_document_response(outcome.document),
+            applied_revision=outcome.applied_revision,
+            idempotent_replay=outcome.idempotent_replay,
+        )
+
+    @app.get(
+        "/api/jobs/{job_id}/transcript/revisions",
+        response_model=TranscriptRevisionListResponse,
+    )
+    def api_transcript_revisions(
+        job_id: str,
+        response: Response,
+        limit: int = 100,
+    ) -> TranscriptRevisionListResponse:
+        _job, document = ensure_transcript_document(job_id)
+        revisions = transcript_workspace.list_revisions(job_id, limit=limit)
+        response.headers["Cache-Control"] = "no-store"
+        return TranscriptRevisionListResponse(
+            job_id=job_id,
+            current_revision=document.revision,
+            revisions=[
+                TranscriptRevisionResponse.model_validate(item.to_dict()) for item in revisions
+            ],
+        )
+
+    @app.post(
+        "/api/jobs/{job_id}/transcript/revisions/{revision}/restore",
+        response_model=TranscriptSaveResponse,
+    )
+    def api_restore_transcript_revision(
+        job_id: str,
+        revision: int,
+        payload: TranscriptRestoreRequest,
+        response: Response,
+    ):
+        if payload.job_id != job_id:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_job_mismatch",
+                        "message": "Request job_id does not match the URL.",
+                    }
+                },
+                status_code=400,
+            )
+        ensure_transcript_document(job_id)
+        try:
+            outcome = transcript_workspace.restore_revision(
+                job_id,
+                revision,
+                base_revision=payload.base_revision,
+                base_sha256=payload.base_sha256,
+                mutation_id=payload.mutation_id,
+            )
+        except TranscriptRevisionNotFoundError:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_revision_not_found",
+                        "message": "The requested transcript revision does not exist.",
+                    }
+                },
+                status_code=404,
+            )
+        except (TranscriptConflictError, TranscriptMutationError) as exc:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_revision_conflict",
+                        "message": "A newer transcript revision already exists.",
+                    },
+                    "current": exc.current.to_dict(),
+                },
+                status_code=409,
+                headers={"ETag": transcript_etag(exc.current), "Cache-Control": "no-store"},
+            )
+        except TranscriptNotFoundError:
+            return JSONResponse({"error": {"code": "transcript_not_found"}}, status_code=404)
+
+        response.headers["ETag"] = transcript_etag(outcome.document)
+        response.headers["Cache-Control"] = "no-store"
+        return TranscriptSaveResponse(
+            document=transcript_document_response(outcome.document),
+            applied_revision=outcome.applied_revision,
+            idempotent_replay=outcome.idempotent_replay,
+        )
+
+    @app.get("/api/jobs/{job_id}/transcript/export/{format_name}", response_model=None)
+    def api_export_transcript(
+        job_id: str,
+        format_name: str,
+        include_timestamps: bool = True,
+        include_speakers: bool = True,
+        revision: int | None = None,
+        sha256: str | None = None,
+    ):
+        job, document = ensure_transcript_document(job_id)
+        if revision is not None:
+            if revision < 1:
+                return JSONResponse(
+                    {"error": {"code": "invalid_transcript_revision"}},
+                    status_code=400,
+                )
+            try:
+                document = transcript_workspace.get_revision_document(job_id, revision)
+            except TranscriptRevisionNotFoundError:
+                return JSONResponse(
+                    {"error": {"code": "transcript_revision_not_found"}},
+                    status_code=404,
+                )
+        if sha256 is not None and sha256 != document.sha256:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "transcript_export_revision_mismatch",
+                        "message": "The requested revision checksum does not match.",
+                    }
+                },
+                status_code=409,
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            exported = transcript_workspace.export(
+                document,
+                format_name,
+                include_timestamps=include_timestamps,
+                include_speakers=include_speakers,
+            )
+        except ValueError:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": "unsupported_transcript_export",
+                        "message": "Supported formats are txt, srt, vtt, and json.",
+                    }
+                },
+                status_code=400,
+            )
+
+        filename = f"{Path(job.original_filename).stem or 'transcript'}.edited.{exported.extension}"
+        safe_filename = _safe_header_filename(filename).encode("ascii", "ignore").decode() or (
+            f"transcript-{job.id[:8]}.{exported.extension}"
+        )
+        return Response(
+            content=exported.payload,
+            media_type=exported.media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_filename}"',
+                "Cache-Control": "no-store",
+                "ETag": transcript_etag(document),
+                "X-Transcript-Revision": str(document.revision),
+            },
+        )
 
     @app.get("/api/jobs/{job_id}/artifacts/{artifact_id}", response_model=None)
     def api_artifact_download(job_id: str, artifact_id: str):

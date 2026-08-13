@@ -265,3 +265,68 @@ button, .button, .nav-link, select, label { touch-action: manipulation; }
     order: 1;
   }
 }
+
+.editor-save-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 7px 11px;
+  border: 1px solid rgba(111, 140, 95, 0.24);
+  border-radius: 999px;
+  background: rgba(111, 140, 95, 0.09);
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.editor-save-status.is-saving,
+.editor-save-status.is-dirty,
+.editor-save-status.is-loading {
+  border-color: rgba(184, 138, 45, 0.28);
+  background: var(--yellow-bg);
+  color: var(--gold-deep);
+}
+
+.editor-save-status.is-offline,
+.editor-save-status.is-conflict,
+.editor-save-status.is-error {
+  border-color: rgba(182, 93, 76, 0.28);
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.transcript-version-list {
+  display: grid;
+  gap: 10px;
+  max-height: min(55vh, 520px);
+  overflow: auto;
+}
+
+.transcript-version-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  padding: 13px 14px;
+  border: 1px solid rgba(143, 106, 34, 0.15);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.transcript-version-row strong,
+.transcript-version-row small {
+  display: block;
+}
+
+.transcript-version-row small {
+  margin-top: 3px;
+  color: var(--text-soft);
+}
+
+.transcript-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}

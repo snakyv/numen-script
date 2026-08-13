@@ -10,6 +10,7 @@
 {% set retry_report = result.settings.retry_report or quality_summary.retry_report or {} %}
 {% set adaptive_strategy = result.settings.adaptive_strategy or result.adaptive_strategy or {} %}
 {% set review_priority_segments = quality_summary.review_priority_segments or [] %}
+{% set editable_segments = transcript_document.segments %}
 {% set browser_preview_ready = audio_prep.browser_media_path is defined and audio_prep.browser_media_path %}
 {% set prepared_audio_ready = audio_prep.prepared_audio_path is defined and audio_prep.prepared_audio_path %}
 {% set speech_ratio = quality_summary.speech_ratio|default(audio_quality.speech_ratio|default(none)) %}
@@ -27,13 +28,30 @@
   <div>
     <h2>{{ job.original_filename }}</h2>
     <p>
-      {{ result.segments|length }} segments ·
+      {{ editable_segments|length }} segments ·
       {{ result.detected_language }} ·
       {{ result.profile_name }}
     </p>
   </div>
 
   <div class="actions editor-toolbar-actions">
+    <span
+      class="editor-save-status is-loading"
+      id="editorSaveStatus"
+      data-state="loading"
+      role="status"
+      aria-live="polite">
+      Opening saved workspace…
+    </span>
+
+    <button class="button button-quiet" id="saveTranscriptNow" type="button">
+      Save now
+    </button>
+
+    <button class="button button-quiet" id="transcriptVersionHistory" type="button">
+      Version history
+    </button>
+
     <button class="button button-tonal btn-next-issue" id="nextIssueButton" type="button">
       Next Issue
     </button>
@@ -208,7 +226,7 @@
       <div class="segment-review-filters" id="reviewFilterList">
         <button class="review-filter-button is-active" type="button" data-review-filter="all">
           <span>All</span>
-          <strong>{{ result.segments|length }}</strong>
+          <strong>{{ editable_segments|length }}</strong>
         </button>
 
         <button class="review-filter-button" type="button" data-review-filter="warning">
@@ -459,26 +477,9 @@
     </section>
 
     <section class="segments" id="segments">
-      {% for segment in result.segments %}
+      {% for segment in editable_segments %}
         {% set flags = segment.quality_flags or [] %}
-        {% set ns = namespace(is_danger=false, is_warning=false) %}
-        {% set danger_flags = ["possible_no_speech_hallucination", "high_compression_ratio", "too_much_text_for_duration", "repetition_risk"] %}
-
-        {% for flag in flags %}
-          {% if flag in danger_flags %}
-            {% set ns.is_danger = true %}
-          {% else %}
-            {% set ns.is_warning = true %}
-          {% endif %}
-        {% endfor %}
-
-        {% if ns.is_danger %}
-          {% set quality_level = "danger" %}
-        {% elif flags %}
-          {% set quality_level = "warning" %}
-        {% else %}
-          {% set quality_level = "normal" %}
-        {% endif %}
+        {% set quality_level = segment.quality %}
 
         <article
           class="segment-card transcript-segment quality-{{ quality_level }}"
@@ -487,10 +488,10 @@
           data-start="{{ segment.start }}"
           data-end="{{ segment.end }}"
           data-speaker="{{ segment.speaker or 'SPEAKER_UNKNOWN' }}"
-          data-original-speaker="{{ segment.speaker or 'SPEAKER_UNKNOWN' }}"
+          data-original-speaker="{{ segment.source_speaker or 'SPEAKER_UNKNOWN' }}"
           data-quality="{{ quality_level }}"
-          data-review-priority="{{ quality_level }}"
-          data-retry-state=""
+          data-review-priority="{{ segment.review_priority }}"
+          data-retry-state="{{ segment.retry_state }}"
           data-quality-flags="{{ flags|join(',') }}"
           data-avg-logprob="{{ segment.avg_logprob if segment.avg_logprob is not none else '' }}"
           data-no-speech-prob="{{ segment.no_speech_prob if segment.no_speech_prob is not none else '' }}"
@@ -548,7 +549,15 @@
   "retry_report": retry_report,
   "adaptive_strategy": adaptive_strategy,
   "review_priority_segments": review_priority_segments,
-  "media_url": job.media_url|default('/media/' ~ job.id)
+  "media_url": job.media_url|default('/media/' ~ job.id),
+  "workspace": {
+    "job_id": job.id,
+    "revision": transcript_document.revision,
+    "sha256": transcript_document.sha256,
+    "document_url": '/api/jobs/' ~ job.id ~ '/transcript',
+    "revisions_url": '/api/jobs/' ~ job.id ~ '/transcript/revisions',
+    "export_url": '/api/jobs/' ~ job.id ~ '/transcript/export'
+  }
 }|tojson }}
 </script>
 
@@ -559,6 +568,7 @@
     id="speakerNameInput"
     type="text"
     placeholder="Speaker name"
+    maxlength="128"
     autocomplete="off">
 
   <div class="speaker-popover-actions">
@@ -578,5 +588,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/editor.js?v=ux-refinement-v1"></script>
+<script src="/static/js/editor.js?v=persistent-workspace-v1"></script>
 {% endblock %}

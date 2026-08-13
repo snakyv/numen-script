@@ -17,6 +17,8 @@ from app.storage.artifact_store import ArtifactStore
 from app.storage.database import database_maintenance_lock
 from app.storage.job_gc import cancel_task, pending_deletion_gc_loop
 from app.storage.repository import SQLiteJobRepository
+from app.transcript.repository import TranscriptWorkspaceRepository
+from app.transcript.service import TranscriptWorkspaceService
 from app.web.routes import register_web_routes
 from app.worker.supervisor import WorkerRuntimeSnapshot, WorkerSupervisor, external_worker_snapshot
 
@@ -36,6 +38,9 @@ def create_app(
     resolved_config = config or AppConfig.from_env()
     repository = SQLiteJobRepository(resolved_config.job_db_path)
     artifact_store = ArtifactStore.from_database_path(resolved_config.job_db_path)
+    transcript_workspace = TranscriptWorkspaceService(
+        TranscriptWorkspaceRepository(repository.session_factory)
+    )
     logger = logging.getLogger(__name__)
     runtime: dict[str, WorkerSupervisor | None] = {"supervisor": None}
     asr_runtime = (
@@ -137,6 +142,7 @@ def create_app(
         app.state.config = resolved_config
         app.state.job_repository = repository
         app.state.artifact_store = artifact_store
+        app.state.transcript_workspace = transcript_workspace
         app.state.worker_mode = "embedded" if embedded_worker else "external"
         app.state.worker_supervisor = None
         app.state.asr_runtime_service = asr_runtime
@@ -224,6 +230,7 @@ def create_app(
         resolved_config,
         store=repository,
         artifact_store=artifact_store,
+        transcript_workspace=transcript_workspace,
         worker_status_provider=worker_status_payload,
         runtime_status_provider=runtime_status_payload,
     )

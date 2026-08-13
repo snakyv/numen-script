@@ -176,7 +176,7 @@ def test_alembic_migrates_legacy_database_without_losing_job(tmp_path: Path) -> 
         event_run_id = connection.execute(
             text("SELECT run_id FROM job_events WHERE job_id = 'legacy-job'")
         ).scalar_one()
-    assert revision == "0004_resource_fallback"
+    assert revision == "0005_transcript_workspace"
     assert event_run_id == migrated.active_run_id
 
     backups = list((db_path.parent / "backups").glob("jobs.pre_migration.*.sqlite3"))
@@ -636,7 +636,7 @@ def test_alembic_cli_honors_job_db_path_environment(tmp_path: Path, monkeypatch:
     finally:
         connection.close()
 
-    assert revision == "0004_resource_fallback"
+    assert revision == "0005_transcript_workspace"
     assert str(journal_mode).lower() == "wal"
     assert {
         "trg_jobs_status_insert",
@@ -666,7 +666,7 @@ def test_programmatic_alembic_url_is_not_overridden_by_job_db_path(
     finally:
         explicit_connection.close()
 
-    assert revision == "0004_resource_fallback"
+    assert revision == "0005_transcript_workspace"
     assert not environment_db_path.exists()
 
 
@@ -684,7 +684,7 @@ def test_concurrent_repository_startup_serializes_alembic_upgrade(tmp_path: Path
     with ThreadPoolExecutor(max_workers=2) as executor:
         revisions = list(executor.map(open_repository, range(2)))
 
-    assert revisions == ["0004_resource_fallback", "0004_resource_fallback"]
+    assert revisions == ["0005_transcript_workspace", "0005_transcript_workspace"]
 
 
 def test_in_memory_repository_matches_retry_and_artifact_contract(tmp_path: Path) -> None:
