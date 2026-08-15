@@ -4,12 +4,14 @@ import json
 import os
 import stat
 import zipfile
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from app.evaluation.artifacts import verify_quality_run_integrity
-from app.evaluation.identity import canonical_json_bytes, sha256_bytes, sha256_file
+from app.evaluation.identity import canonical_json_bytes, semantic_identity, sha256_bytes, sha256_file
+from app.evaluation.release_decision import validate_release_decision
 from app.storage.manifest import read_json
 
 _MEDIA_SUFFIXES = frozenset(
@@ -80,6 +82,48 @@ def _redacted_sample(sample: dict[str, Any], *, salt: str) -> dict[str, Any]:
     return {"sample_key": sample_key, **{key: sample.get(key) for key in sorted(allowed)}}
 
 
+def _redacted_qualification(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    issues = payload.get("issues", [])
+    safe = {key: value for key, value in payload.items() if key not in {"issues", "validation"}}
+    safe["issue_count"] = len(issues) if isinstance(issues, list | tuple) else None
+    safe["issue_identity"] = semantic_identity(issues)
+    return safe
+
+
+def _redacted_environment(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    allowed = {
+        "captured_at_utc",
+        "python_version",
+        "platform",
+        "machine",
+        "processor",
+        "git_commit",
+        "git_dirty",
+        "packages",
+        "cpu_count",
+        "total_ram_bytes",
+        "cuda_available",
+        "cuda_device_name",
+        "environment_fingerprint",
+        "source_identity",
+        "source_kind",
+        "source_clean",
+        "source_tree_sha256",
+        "dependency_identity",
+        "dependency_lock_sha256",
+        "model_identity",
+        "model_identifier",
+        "model_revision",
+        "model_files_sha256",
+        "model_identity_complete",
+    }
+    return {key: payload.get(key) for key in sorted(allowed)}
+
+
 def _redacted_run(run: dict[str, Any]) -> dict[str, Any]:
     payload = {
         key: value
@@ -88,6 +132,7 @@ def _redacted_run(run: dict[str, Any]) -> dict[str, Any]:
         not in {
             "samples",
             "configuration",
+            "metadata",
         }
     }
     configuration = run.get("configuration", {})
@@ -101,6 +146,9 @@ def _redacted_run(run: dict[str, Any]) -> dict[str, Any]:
             configuration.get("evaluation_run", {}) if isinstance(configuration, dict) else {}
         ),
     }
+    payload["environment"] = _redacted_environment(run.get("environment"))
+    payload["qualification"] = _redacted_qualification(run.get("qualification"))
+    payload["metadata_identity"] = semantic_identity(run.get("metadata", {}))
     salt = str(run.get("corpus_identity", ""))
     payload["samples"] = [
         _redacted_sample(dict(item), salt=salt) for item in run.get("samples", []) if isinstance(item, dict)
@@ -141,18 +189,21 @@ def _redacted_files(root: Path, run: dict[str, Any]) -> list[tuple[str, bytes]]:
         "release_summary.json": _redacted_run(run),
         "source_artifact_ledger.json": _redacted_artifact_ledger(root),
     }
-    for name in (
-        "aggregate.json",
-        "buckets.json",
-        "corpus_qualification.json",
-        "corpus_revision.json",
-        "environment.json",
-        "evaluation_policy.json",
-        "qualification.json",
-    ):
+    for name in ("aggregate.json", "buckets.json", "corpus_revision.json", "evaluation_policy.json"):
         path = root / name
         if path.is_file():
             payloads[name] = read_json(path)
+    qualification_path = root / "qualification.json"
+    if qualification_path.is_file():
+        payloads["qualification.json"] = _redacted_qualification(read_json(qualification_path))
+    corpus_qualification_path = root / "corpus_qualification.json"
+    if corpus_qualification_path.is_file():
+        payloads["corpus_qualification.json"] = _redacted_qualification(
+            read_json(corpus_qualification_path)
+        )
+    environment_path = root / "environment.json"
+    if environment_path.is_file():
+        payloads["environment.json"] = _redacted_environment(read_json(environment_path))
     return [(name, canonical_json_bytes(payload)) for name, payload in sorted(payloads.items())]
 
 
@@ -172,6 +223,8 @@ def build_evidence_bundle(
     destination: Path | str,
     *,
     privacy_mode: Literal["redacted", "full"] = "redacted",
+    release_decision: Path | str | Mapping[str, Any] | None = None,
+    release_inputs: Mapping[str, Path | str] | None = None,
 ) -> EvidenceBundleResult:
     root = Path(run_directory).expanduser().resolve()
     destination_path = Path(destination).expanduser().resolve()
@@ -191,7 +244,33 @@ def build_evidence_bundle(
         raise ValueError(f"Cannot package corrupt evidence artifacts: {list(failures)}")
     run = read_json(run_path)
     qualification = run.get("qualification", {})
-    release_eligible = bool(isinstance(qualification, dict) and qualification.get("release_eligible"))
+    decision_payload: dict[str, Any] | None = None
+    input_bytes: dict[str, bytes] = {}
+    if release_decision is not None:
+        decision_payload = (
+            read_json(Path(release_decision).expanduser().resolve())
+            if isinstance(release_decision, Path | str)
+            else dict(release_decision)
+        )
+        if not isinstance(release_inputs, Mapping):
+            raise ValueError("Release Decision v2 bundling requires all release_inputs.")
+        for raw_name, raw_path in release_inputs.items():
+            name = str(raw_name)
+            if not name or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789_" for character in name):
+                raise ValueError(f"Unsafe release evidence key: {name!r}.")
+            path = Path(raw_path).expanduser().resolve()
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(f"Release evidence input is missing or unsafe: {name!r}.")
+            input_bytes[name] = path.read_bytes()
+        decision_failures = validate_release_decision(decision_payload, evidence_bytes=input_bytes)
+        if decision_failures:
+            raise ValueError(f"Release decision validation failed: {list(decision_failures)}")
+
+    release_eligible = bool(
+        decision_payload.get("release_eligible")
+        if decision_payload is not None
+        else isinstance(qualification, dict) and qualification.get("release_eligible")
+    )
     closure = {
         "schema_version": 2,
         "created_at_utc": run.get("created_at_utc"),
@@ -214,18 +293,30 @@ def build_evidence_bundle(
         "source_artifact_manifest_sha256": run.get("artifact_manifest_sha256"),
         "privacy_mode": privacy_mode,
     }
+    if decision_payload is not None:
+        closure = {
+            **decision_payload,
+            "privacy_mode": privacy_mode,
+            "source_artifact_manifest_sha256": run.get("artifact_manifest_sha256"),
+        }
     files = _redacted_files(root, run) if privacy_mode == "redacted" else _full_files(root)
     reserved = {"closure_verdict.json", "evidence_manifest.json"}
     conflicts = sorted(name for name, _ in files if name in reserved)
     if conflicts:
         raise ValueError(f"Run directory contains reserved evidence paths: {conflicts}")
+    files.extend(
+        (f"release_inputs/{name}.json", data) for name, data in sorted(input_bytes.items())
+    )
     files.append(("closure_verdict.json", canonical_json_bytes(closure)))
     records = [{"path": name, "size_bytes": len(data), "sha256": sha256_bytes(data)} for name, data in files]
     evidence_manifest = {
-        "schema_version": 2,
+        "schema_version": 3 if decision_payload is not None else 2,
         "run_id": run.get("run_id"),
         "privacy_mode": privacy_mode,
         "source_artifact_manifest_sha256": run.get("artifact_manifest_sha256"),
+        "release_decision_id": (
+            None if decision_payload is None else decision_payload.get("decision_id")
+        ),
         "files": records,
     }
     destination_path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,7 +390,8 @@ def verify_evidence_bundle(path: Path | str) -> dict[str, Any]:
                 manifest = json.loads(archive.read("evidence_manifest.json"))
             except Exception as exc:
                 failures.append(f"evidence_manifest.json is invalid: {type(exc).__name__}: {exc}")
-        if int(manifest.get("schema_version", 0) or 0) != 2:
+        manifest_schema = int(manifest.get("schema_version", 0) or 0)
+        if manifest_schema not in {2, 3}:
             failures.append("Unsupported evidence manifest schema.")
         records = manifest.get("files", [])
         if not isinstance(records, list):
@@ -342,6 +434,19 @@ def verify_evidence_bundle(path: Path | str) -> dict[str, Any]:
                     "source_artifact_manifest_sha256"
                 ):
                     failures.append("Closure source artifact identity does not match manifest.")
+                if manifest_schema == 3:
+                    release_inputs: dict[str, bytes] = {}
+                    raw_evidence = closure.get("evidence", {})
+                    if isinstance(raw_evidence, Mapping):
+                        for name in raw_evidence:
+                            member = f"release_inputs/{name}.json"
+                            if member in names:
+                                release_inputs[str(name)] = archive.read(member)
+                    failures.extend(
+                        validate_release_decision(closure, evidence_bytes=release_inputs)
+                    )
+                    if closure.get("decision_id") != manifest.get("release_decision_id"):
+                        failures.append("Closure release decision identity does not match manifest.")
     return {
         "valid": not failures,
         "sha256": sha256_file(source),

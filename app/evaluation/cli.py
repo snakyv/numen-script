@@ -114,10 +114,12 @@ def add_evaluate_parser(
     baseline = commands.add_parser("baseline", help="Promote a completed run to an immutable baseline")
     baseline.add_argument("run_directory")
     baseline.add_argument("destination")
+    baseline.add_argument("--release-decision")
 
     promote = commands.add_parser("promote", help="Strictly promote a release-qualified baseline")
     promote.add_argument("run_directory")
     promote.add_argument("destination")
+    promote.add_argument("--release-decision")
     promote.add_argument(
         "--require-frozen-v2",
         action="store_true",
@@ -143,6 +145,17 @@ def add_evaluate_parser(
         "--full",
         action="store_true",
         help="Include non-media run artifacts instead of the default privacy-redacted projection.",
+    )
+    bundle.add_argument(
+        "--release-decision",
+        help="Release Decision v2 JSON; requires one --release-input NAME=PATH per linked artifact.",
+    )
+    bundle.add_argument(
+        "--release-input",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Cryptographically linked Release Decision input (repeatable).",
     )
 
     compare = commands.add_parser("compare", help="Compare candidate and baseline runs")
@@ -253,6 +266,12 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
             )
         for name, policy in policies.items():
             mode = "release" if policy.release else "non-release"
+            if (
+                policy.release
+                and policy.schema_version >= 2
+                and policy.metadata.get("threshold_status") != "approved"
+            ):
+                mode = "release-provisional (fail-closed)"
             required = sorted(
                 metric_name
                 for metric_name, requirement in policy.required_metrics.items()
@@ -354,7 +373,11 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         )
 
     if command in {"baseline", "promote"}:
-        destination = create_baseline(args.run_directory, args.destination)
+        destination = create_baseline(
+            args.run_directory,
+            args.destination,
+            release_decision_path=args.release_decision,
+        )
         print(f"Baseline created: {destination}")
         return 0
 
@@ -378,10 +401,18 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
         return 0 if payload["valid"] else 5
 
     if command == "bundle":
+        release_inputs: dict[str, str] = {}
+        for raw in args.release_input:
+            name, separator, path = str(raw).partition("=")
+            if not separator or not name or not path or name in release_inputs:
+                raise ValueError("Each --release-input must be a unique NAME=PATH value.")
+            release_inputs[name] = path
         payload = build_evidence_bundle(
             args.run_directory,
             args.output,
             privacy_mode="full" if args.full else "redacted",
+            release_decision=args.release_decision,
+            release_inputs=release_inputs or None,
         ).to_dict()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -449,7 +480,7 @@ def run_evaluate_command(args: argparse.Namespace) -> int:
             baseline_repeat_evidence=baseline_repeat_evidence,
             candidate_repeat_evidence=candidate_repeat_evidence,
         )
-        save_gate_result(args.output, gate_result)
+        save_gate_result(args.output, gate_result, rules_path=args.rules)
         if gate_result.passed:
             print("Quality gate: PASSED")
             return 0

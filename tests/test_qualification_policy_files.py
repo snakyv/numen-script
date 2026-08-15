@@ -26,6 +26,7 @@ EXPECTED_POLICY_NAMES = {
     "full_release",
     "multi_speaker_quality",
     "product_challenge_v1",
+    "product_challenge_v2",
     "repair_safety",
     "silence_safety",
 }

@@ -8,10 +8,12 @@ from typing import Any
 
 from app.asr.model_source import is_immutable_model_revision, is_model_content_digest
 from app.evaluation.artifacts import verify_quality_run_integrity
+from app.evaluation.identity import sha256_file
 from app.evaluation.manifest import CORPUS_SCHEMA_VERSION, CorpusManifest, CorpusState
 from app.evaluation.qualification import (
     QualificationPolicy,
     load_qualification_policy,
+    metric_acceptance_issues,
     metric_qualification_issues,
 )
 from app.storage.manifest import now_utc_iso, read_json, write_json
@@ -68,7 +70,12 @@ def _policy_at_least_full_release(policy: QualificationPolicy) -> None:
             raise ValueError(f"Release policy weakens corpus requirement {name!r}.")
 
 
-def _validate_stage9_promotion(source: Path, run: dict[str, Any]) -> None:
+def _validate_stage9_promotion(
+    source: Path,
+    run: dict[str, Any],
+    *,
+    release_decision_path: Path | None = None,
+) -> dict[str, Any] | None:
     environment = run.get("environment", {})
     if not isinstance(environment, dict) or environment.get("source_clean") is not True:
         raise ValueError("Cannot promote a Stage 9 baseline from dirty or unverified source.")
@@ -96,8 +103,25 @@ def _validate_stage9_promotion(source: Path, run: dict[str, Any]) -> None:
     ):
         raise ValueError("Cannot promote a baseline without an immutable model revision.")
     qualification = run.get("qualification", {})
-    if not isinstance(qualification, dict) or not qualification.get("release_eligible"):
-        raise ValueError("Cannot promote a run that is not release-qualified.")
+    if not isinstance(qualification, dict):
+        raise ValueError("Cannot promote a run without qualification evidence.")
+    decision: dict[str, Any] | None = None
+    if not qualification.get("release_eligible"):
+        if not qualification.get("absolute_quality_eligible"):
+            raise ValueError("Cannot promote a run that failed absolute quality qualification.")
+        if release_decision_path is None:
+            raise ValueError("A schema v2 run requires --release-decision for baseline promotion.")
+        from app.evaluation.release_decision import validate_release_decision
+
+        decision = read_json(release_decision_path)
+        failures = validate_release_decision(decision)
+        if failures or decision.get("release_eligible") is not True:
+            raise ValueError(f"Release decision is not eligible or valid: {list(failures)}")
+        if decision.get("run_id") != run.get("run_id"):
+            raise ValueError("Release decision belongs to another candidate run.")
+        identities = decision.get("identities", {})
+        if identities.get("candidate_run_sha256") != sha256_file(source / "run.json"):
+            raise ValueError("Release decision candidate run digest does not match run.json.")
     if int(run.get("schema_version", 1) or 1) < 3:
         raise ValueError("Release baseline promotion requires quality-run schema v3.")
     for key in (
@@ -189,14 +213,22 @@ def _validate_stage9_promotion(source: Path, run: dict[str, Any]) -> None:
         )
     if metric_qualification_issues(availability):
         raise ValueError("Cannot promote a run with unavailable required metrics.")
+    if policy.schema_version >= 2 and metric_acceptance_issues(availability):
+        raise ValueError("Cannot promote a run with failed absolute metric gates.")
     if policy.identity != run.get("evaluation_policy_identity"):
         raise ValueError("Evaluation policy bytes do not match run policy identity.")
     valid, failures = verify_quality_run_integrity(source)
     if not valid:
         raise ValueError(f"Run artifact integrity verification failed: {list(failures)}")
+    return decision
 
 
-def create_baseline(run_directory: Path | str, destination: Path | str) -> Path:
+def create_baseline(
+    run_directory: Path | str,
+    destination: Path | str,
+    *,
+    release_decision_path: Path | str | None = None,
+) -> Path:
     source = Path(run_directory).expanduser().resolve()
     target = Path(destination).expanduser().resolve()
     run_path = source / "run.json"
@@ -209,18 +241,29 @@ def create_baseline(run_directory: Path | str, destination: Path | str) -> Path:
     if int(aggregate.get("sample_count", 0) or 0) <= 0:
         raise ValueError("Cannot create a baseline from an empty quality run.")
     stage9 = int(run.get("schema_version", 1) or 1) >= 2
-    if stage9:
-        _validate_stage9_promotion(source, run)
+    resolved_decision_path = (
+        None if release_decision_path is None else Path(release_decision_path).expanduser().resolve()
+    )
+    decision = (
+        _validate_stage9_promotion(
+            source,
+            run,
+            release_decision_path=resolved_decision_path,
+        )
+        if stage9
+        else None
+    )
     if target.exists():
         raise FileExistsError(f"Baseline destination already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
     if temporary.exists():
         shutil.rmtree(temporary)
-    source_hash = directory_hash(source)
     shutil.copytree(source, temporary)
+    if decision is not None:
+        write_json(temporary / "release_decision.json", decision)
     metadata: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3 if decision is not None else 2,
         "created_at_utc": now_utc_iso(),
         "source_run_id": run.get("run_id"),
         "corpus_identity": run.get("corpus_identity"),
@@ -232,7 +275,7 @@ def create_baseline(run_directory: Path | str, destination: Path | str) -> Path:
         "immutable": True,
         "release_qualified": stage9,
         "qualification_status": "qualified" if stage9 else "legacy_unqualified",
-        "source_content_sha256": source_hash,
+        "source_content_sha256": directory_hash(temporary),
         "corpus_revision": run.get("corpus_revision"),
         "corpus_root_sha256": run.get("corpus_identity"),
         "normalization_policy_digest": run.get("normalization_policy_digest"),
@@ -241,6 +284,10 @@ def create_baseline(run_directory: Path | str, destination: Path | str) -> Path:
         "evaluation_policy_id": read_json(source / "evaluation_policy.json").get("policy_id")
         if stage9
         else None,
+        "release_decision_id": None if decision is None else decision.get("decision_id"),
+        "release_decision_sha256": (
+            None if decision is None else sha256_file(temporary / "release_decision.json")
+        ),
     }
     write_json(temporary / "baseline_metadata.json", metadata)
     temporary.replace(target)
@@ -280,7 +327,29 @@ def verify_baseline(directory: Path | str) -> bool:
         "annotation_guide_digest": "annotation_guide_digest",
         "data_governance_digest": "data_governance_digest",
     }
-    return all(metadata.get(metadata_key) == run.get(run_key) for metadata_key, run_key in links.items())
+    if not all(metadata.get(metadata_key) == run.get(run_key) for metadata_key, run_key in links.items()):
+        return False
+    if int(metadata.get("schema_version", 1) or 1) >= 3:
+        decision_path = root / "release_decision.json"
+        if not decision_path.is_file() or decision_path.is_symlink():
+            return False
+        from app.evaluation.release_decision import validate_release_decision
+
+        decision = read_json(decision_path)
+        if validate_release_decision(decision) or decision.get("release_eligible") is not True:
+            return False
+        if decision.get("decision_id") != metadata.get("release_decision_id"):
+            return False
+        if sha256_file(decision_path) != metadata.get("release_decision_sha256"):
+            return False
+        if decision.get("run_id") != run.get("run_id"):
+            return False
+        identities = decision.get("identities", {})
+        if not isinstance(identities, dict) or identities.get(
+            "candidate_run_sha256"
+        ) != sha256_file(run_path):
+            return False
+    return True
 
 
 __all__ = ["create_baseline", "directory_hash", "verify_baseline"]

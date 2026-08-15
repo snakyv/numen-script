@@ -39,6 +39,7 @@ from app.evaluation.qualification import (
     build_metric_availability,
     execution_qualification_issues,
     load_qualification_policy,
+    metric_acceptance_issues,
     metric_qualification_issues,
     qualify_corpus,
 )
@@ -773,12 +774,14 @@ class QualityLabRunner:
 
         qualification_issues = list(corpus_qualification.issues)
         metric_issues = metric_qualification_issues(envelopes)
+        acceptance_issues = metric_acceptance_issues(envelopes) if policy.schema_version >= 2 else ()
         execution_issues = execution_qualification_issues(
             sample_results,
             policy,
             configuration=configuration,
         )
         qualification_issues.extend(metric_issues)
+        qualification_issues.extend(acceptance_issues)
         qualification_issues.extend(execution_issues)
         failed_count = int(aggregate.get("failed_sample_count", 0) or 0)
         if failed_count:
@@ -789,12 +792,19 @@ class QualityLabRunner:
             qualification_issues.append("Source is dirty or its clean state cannot be verified.")
         if not self.environment.model_identity_complete:
             qualification_issues.append("Model revision identity is not explicitly pinned.")
+        absolute_quality_eligible = policy.release and not qualification_issues
         final_qualification = {
             **corpus_qualification.to_dict(),
-            "qualified": policy.release and not qualification_issues,
-            "release_eligible": policy.release and not qualification_issues,
+            "corpus_qualified": corpus_qualification.release_eligible,
+            "qualified": absolute_quality_eligible,
+            "absolute_quality_eligible": absolute_quality_eligible,
+            "release_eligible": absolute_quality_eligible if policy.schema_version < 2 else False,
             "issues": qualification_issues,
             "required_metrics_measured": not metric_issues,
+            "absolute_quality_gates_passed": not acceptance_issues,
+            "absolute_quality_issues": list(acceptance_issues),
+            "release_decision_required": policy.schema_version >= 2,
+            "release_decision_status": "not_required" if policy.schema_version < 2 else "pending",
             "runtime_prerequisites_satisfied": not execution_issues,
             "source_clean": self.environment.source_clean is True and self.environment.git_dirty is False,
             "model_identity_complete": self.environment.model_identity_complete,

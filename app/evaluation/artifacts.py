@@ -297,6 +297,19 @@ def verify_quality_run_integrity(directory: Path | str) -> tuple[bool, tuple[str
         else:
             if semantic_identity(policy) != run.get("evaluation_policy_identity"):
                 failures.append("run.json evaluation policy identity does not match policy bytes.")
+            if int(policy.get("schema_version", 1) or 1) >= 2:
+                qualification = run.get("qualification", {})
+                if not isinstance(qualification, dict):
+                    failures.append("Schema v2 run has no structured qualification result.")
+                else:
+                    if qualification.get("release_eligible") is not False:
+                        failures.append(
+                            "Schema v2 run cannot issue final release_eligible without a closure decision."
+                        )
+                    if not isinstance(qualification.get("absolute_quality_eligible"), bool):
+                        failures.append("Schema v2 run has no absolute quality verdict.")
+                    if not isinstance(qualification.get("absolute_quality_gates_passed"), bool):
+                        failures.append("Schema v2 run has no absolute metric gate verdict.")
 
     try:
         state = read_json(root / "run_state.json")

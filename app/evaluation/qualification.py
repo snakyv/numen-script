@@ -21,7 +21,8 @@ from app.evaluation.manifest import (
 from app.evaluation.reference_trust import classify_reference_evidence
 from app.evaluation.validation import validate_corpus_manifest
 
-QUALIFICATION_POLICY_SCHEMA_VERSION = 1
+QUALIFICATION_POLICY_SCHEMA_VERSION = 2
+SUPPORTED_QUALIFICATION_POLICY_SCHEMA_VERSIONS = frozenset({1, 2})
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BUILTIN_POLICY_DIRECTORY = PROJECT_ROOT / "benchmarks" / "policies"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -144,6 +145,21 @@ def _strict_boolean(value: Any, field_name: str, *, default: bool) -> bool:
 def _non_negative_float(value: Any, field_name: str, *, default: float) -> float:
     if value is None:
         return default
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise QualificationPolicyError(
+            f"Qualification policy field {field_name!r} must be a finite non-negative number."
+        )
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise QualificationPolicyError(
+            f"Qualification policy field {field_name!r} must be a finite non-negative number."
+        )
+    return parsed
+
+
+def _optional_finite_float(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise QualificationPolicyError(
             f"Qualification policy field {field_name!r} must be a finite non-negative number."
@@ -289,16 +305,29 @@ class MetricPolicyDecision(StrEnum):
     INFORMATIONAL = "informational"
 
 
+class MetricAcceptanceStatus(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    NOT_EVALUATED = "not_evaluated"
+
+
 @dataclass(frozen=True, slots=True)
 class MetricRequirement:
     required: bool = True
     minimum_denominator: float = 1.0
     minimum_sample_count: int = 1
     minimum_coverage_seconds: float = 0.0
+    minimum_value: float | None = None
+    maximum_value: float | None = None
     description: str = ""
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> MetricRequirement:
+    def from_dict(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        require_value_bound: bool = False,
+    ) -> MetricRequirement:
         if not isinstance(payload, Mapping):
             raise QualificationPolicyError("Each metric requirement must be an object.")
         allowed = {
@@ -306,13 +335,27 @@ class MetricRequirement:
             "minimum_denominator",
             "minimum_sample_count",
             "minimum_coverage_seconds",
+            "minimum_value",
+            "maximum_value",
             "description",
         }
         unknown = sorted(set(payload) - allowed)
         if unknown:
             raise QualificationPolicyError(f"Unknown metric requirement fields: {unknown}")
+        required = _strict_boolean(payload.get("required"), "required", default=True)
+        minimum_value = _optional_finite_float(payload.get("minimum_value"), "minimum_value")
+        maximum_value = _optional_finite_float(payload.get("maximum_value"), "maximum_value")
+        if minimum_value is not None and maximum_value is not None and minimum_value > maximum_value:
+            raise QualificationPolicyError(
+                "Metric requirement minimum_value must not exceed maximum_value."
+            )
+        if require_value_bound and required and minimum_value is None and maximum_value is None:
+            raise QualificationPolicyError(
+                "Every required metric in a schema v2 release policy must declare "
+                "minimum_value or maximum_value."
+            )
         return cls(
-            required=_strict_boolean(payload.get("required"), "required", default=True),
+            required=required,
             minimum_denominator=_non_negative_float(
                 payload.get("minimum_denominator"),
                 "minimum_denominator",
@@ -328,6 +371,8 @@ class MetricRequirement:
                 "minimum_coverage_seconds",
                 default=0.0,
             ),
+            minimum_value=minimum_value,
+            maximum_value=maximum_value,
             description=(
                 ""
                 if payload.get("description") is None
@@ -336,7 +381,18 @@ class MetricRequirement:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = {
+            "required": self.required,
+            "minimum_denominator": self.minimum_denominator,
+            "minimum_sample_count": self.minimum_sample_count,
+            "minimum_coverage_seconds": self.minimum_coverage_seconds,
+            "description": self.description,
+        }
+        if self.minimum_value is not None:
+            payload["minimum_value"] = self.minimum_value
+        if self.maximum_value is not None:
+            payload["maximum_value"] = self.maximum_value
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,12 +437,14 @@ class QualificationPolicy:
         if (
             isinstance(schema_version, bool)
             or not isinstance(schema_version, int)
-            or schema_version != QUALIFICATION_POLICY_SCHEMA_VERSION
+            or schema_version not in SUPPORTED_QUALIFICATION_POLICY_SCHEMA_VERSIONS
         ):
             raise QualificationPolicyError(
                 "Unsupported qualification policy schema: "
-                f"{schema_version!r}; expected {QUALIFICATION_POLICY_SCHEMA_VERSION}."
+                f"{schema_version!r}; supported versions are "
+                f"{sorted(SUPPORTED_QUALIFICATION_POLICY_SCHEMA_VERSIONS)}."
             )
+        release = _strict_boolean(payload.get("release"), "release", default=False)
         raw_metrics = payload.get("required_metrics", {})
         if not isinstance(raw_metrics, Mapping):
             raise QualificationPolicyError("Qualification policy required_metrics must be an object.")
@@ -400,9 +458,11 @@ class QualificationPolicy:
                 raise QualificationPolicyError(
                     f"Unsupported metric {name!r}. Supported metrics: {supported}."
                 )
-            required_metrics[name] = MetricRequirement.from_dict(requirement)
+            required_metrics[name] = MetricRequirement.from_dict(
+                requirement,
+                require_value_bound=schema_version >= 2 and release,
+            )
 
-        release = _strict_boolean(payload.get("release"), "release", default=False)
         normalization_policy_version = _optional_text(
             payload.get("normalization_policy_version"),
             "normalization_policy_version",
@@ -490,6 +550,10 @@ class MetricEnvelope:
     coverage_seconds: float
     reason: str | None
     policy_decision: MetricPolicyDecision
+    acceptance_status: MetricAcceptanceStatus = MetricAcceptanceStatus.NOT_EVALUATED
+    acceptance_reason: str | None = None
+    minimum_value: float | None = None
+    maximum_value: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -501,6 +565,10 @@ class MetricEnvelope:
             "coverage_seconds": self.coverage_seconds,
             "reason": self.reason,
             "policy_decision": self.policy_decision.value,
+            "acceptance_status": self.acceptance_status.value,
+            "acceptance_reason": self.acceptance_reason,
+            "minimum_value": self.minimum_value,
+            "maximum_value": self.maximum_value,
         }
 
 
@@ -607,13 +675,17 @@ def load_qualification_policy(path: Path | str) -> QualificationPolicy:
         ) from exc
     try:
         policy = QualificationPolicy.from_dict(payload)
-        if (
-            policy.policy_id == "numen-product-challenge-v1"
-            or policy.profile == "product_challenge_v1"
+        if policy.policy_id.startswith("numen-product-challenge-v") or policy.profile.startswith(
+            "product_challenge_v"
         ):
-            from app.evaluation.pcq_contract import assert_trusted_pcq_policy
+            from app.evaluation.pcq_contract import assert_trusted_pcq_policy, pcq_contract_version
 
-            assert_trusted_pcq_policy(resolved, semantic_identity=policy.identity)
+            version = pcq_contract_version(policy_id=policy.policy_id, profile=policy.profile)
+            assert_trusted_pcq_policy(
+                resolved,
+                semantic_identity=policy.identity,
+                version=version,
+            )
         return policy
     except (QualificationPolicyError, ValueError) as exc:
         raise QualificationPolicyError(f"Invalid qualification policy {resolved}: {exc}") from exc
@@ -648,7 +720,7 @@ def _envelope(
     if run_failed and sample_count == 0:
         status = MetricAvailabilityStatus.FAILED
         reason = f"No completed samples are available for {name} because evaluation failed."
-    elif value is None or denominator_value <= 0.0:
+    elif value is None or not math.isfinite(float(value)) or denominator_value <= 0.0:
         status = (
             MetricAvailabilityStatus.MISSING_ANNOTATION
             if annotation_backed
@@ -674,6 +746,28 @@ def _envelope(
     else:
         status = MetricAvailabilityStatus.MEASURED
         reason = None
+
+    acceptance_status = MetricAcceptanceStatus.NOT_EVALUATED
+    acceptance_reason = reason
+    if status is MetricAvailabilityStatus.MEASURED:
+        assert value is not None
+        failures: list[str] = []
+        if requirement.minimum_value is not None and float(value) < requirement.minimum_value:
+            failures.append(
+                f"value {float(value):.12g} is below minimum {requirement.minimum_value:.12g}"
+            )
+        if requirement.maximum_value is not None and float(value) > requirement.maximum_value:
+            failures.append(
+                f"value {float(value):.12g} exceeds maximum {requirement.maximum_value:.12g}"
+            )
+        if failures:
+            acceptance_status = MetricAcceptanceStatus.FAILED
+            acceptance_reason = f"{name} failed its absolute quality bound: " + "; ".join(failures) + "."
+        elif requirement.minimum_value is not None or requirement.maximum_value is not None:
+            acceptance_status = MetricAcceptanceStatus.PASSED
+            acceptance_reason = None
+        else:
+            acceptance_reason = f"No absolute acceptance bound is declared for {name}."
     return MetricEnvelope(
         status=status,
         value=value,
@@ -683,6 +777,10 @@ def _envelope(
         coverage_seconds=round(float(coverage_seconds), 6),
         reason=reason,
         policy_decision=decision,
+        acceptance_status=acceptance_status,
+        acceptance_reason=acceptance_reason,
+        minimum_value=requirement.minimum_value,
+        maximum_value=requirement.maximum_value,
     )
 
 
@@ -1079,6 +1177,34 @@ def metric_qualification_issues(
             and status != MetricAvailabilityStatus.MEASURED.value
         ):
             issues.append(f"Required metric {name!r} is {status}: {reason or 'no reason recorded'}")
+    return tuple(issues)
+
+
+def metric_acceptance_issues(
+    envelopes: Mapping[str, MetricEnvelope | Mapping[str, Any]],
+) -> tuple[str, ...]:
+    """Return fail-closed absolute-value gate failures for required metrics.
+
+    Availability and acceptance are deliberately independent: a measured value
+    can still fail its product quality bound, while a legacy v1 envelope has no
+    authority to issue a v2 acceptance verdict.
+    """
+
+    issues: list[str] = []
+    for name, value in sorted(envelopes.items()):
+        if isinstance(value, MetricEnvelope):
+            decision = value.policy_decision.value
+            status = value.acceptance_status.value
+            reason = value.acceptance_reason
+        else:
+            decision = str(value.get("policy_decision", "informational"))
+            status = str(value.get("acceptance_status", "not_evaluated"))
+            reason = value.get("acceptance_reason")
+        if decision == MetricPolicyDecision.REQUIRED.value and status != MetricAcceptanceStatus.PASSED.value:
+            issues.append(
+                f"Required metric {name!r} acceptance is {status}: "
+                f"{reason or 'no reason recorded'}"
+            )
     return tuple(issues)
 
 
@@ -1604,6 +1730,7 @@ __all__ = [
     "CorpusQualificationReport",
     "MetricAvailabilityStatus",
     "MetricEnvelope",
+    "MetricAcceptanceStatus",
     "MetricPolicyDecision",
     "MetricRequirement",
     "QUALIFICATION_POLICY_SCHEMA_VERSION",
@@ -1618,6 +1745,7 @@ __all__ = [
     "load_builtin_qualification_policies",
     "load_qualification_policy",
     "metric_qualification_issues",
+    "metric_acceptance_issues",
     "qualify_corpus",
     "resolve_qualification_policy_path",
 ]

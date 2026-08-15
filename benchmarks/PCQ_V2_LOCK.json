@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "contract_id": "numen-pcq-v2",
+  "qualification_policy": {
+    "path": "policies/product_challenge_v2.json",
+    "sha256": "639a668b8337e10d1e0ac9cc9c46208e0c1f7d8e14ed1dbebda6b9ee572aebed",
+    "semantic_identity": "224acdc450559c34471b65d512fe40fe9f6cad1d59b3e697c22ec01175feb9d9"
+  },
+  "regression_rules": {
+    "path": "product_challenge_regression_v2.json",
+    "sha256": "dc7abf836319264a2eccc4f2d02b11cd157496da2caef0d0c6380412d9a958d8"
+  },
+  "governance_artifacts": [
+    {
+      "path": "ANNOTATION_GUIDE.md",
+      "sha256": "421bb47d2c3ed747761fba9ea104dc4261a53bfebabf9550574847e7c95f3673"
+    },
+    {
+      "path": "NORMALIZATION_V1.json",
+      "sha256": "d7a0ce3f52e401a129d5cbbd8c2bc274d83677fc66304544f1170adfb406d600"
+    },
+    {
+      "path": "DATA_GOVERNANCE_TEMPLATE.json",
+      "sha256": "beb26fc62bc2c6b6a50ee97c07cb66c3f21d4e8aaac4d775f61c15bd779232ab"
+    }
+  ],
+  "rules": {
+    "fail_closed": true,
+    "release_requires_absolute_quality_bounds": true,
+    "release_requires_baseline": true,
+    "release_requires_candidate_and_baseline_stability": true,
+    "release_requires_regression_pass": true,
+    "release_requires_closure_v3": true,
+    "release_requires_clean_git": true,
+    "release_requires_complete_model_identity": true,
+    "release_requires_frozen_human_reviewed_corpus": true
+  }
+}

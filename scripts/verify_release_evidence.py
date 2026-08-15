@@ -381,6 +381,96 @@ def verify_baseline(root: Path) -> dict[str, Any]:
     return {"valid": not failures, "kind": "baseline", "failures": failures}
 
 
+def _verify_release_decision_v2(
+    archive: zipfile.ZipFile,
+    names: set[str],
+    closure: dict[str, Any],
+) -> list[str]:
+    failures: list[str] = []
+    if closure.get("schema_version") != 3 or closure.get("protocol") != "product_challenge_v2":
+        return ["Closure v3 has an unsupported schema or protocol."]
+    body = {
+        key: value
+        for key, value in closure.items()
+        if key not in {"decision_id", "privacy_mode", "source_artifact_manifest_sha256"}
+    }
+    if closure.get("decision_id") != sha256_bytes(canonical_json_bytes(body)):
+        failures.append("Release decision identity mismatch.")
+    required_gates = {
+        "corpus",
+        "environment",
+        "execution",
+        "metric_measurement",
+        "absolute_quality",
+        "stability",
+        "regression",
+        "artifact_integrity",
+        "baseline",
+    }
+    gates = closure.get("gates", {})
+    if not isinstance(gates, dict):
+        failures.append("Release decision gates must be an object.")
+        gates = {}
+    computed = all(
+        isinstance(gates.get(name), dict) and gates[name].get("status") == "passed"
+        for name in required_gates
+    )
+    if closure.get("release_eligible") is not computed:
+        failures.append("Release decision verdict does not match its mandatory gates.")
+    identities = closure.get("identities", {})
+    for name in (
+        "corpus_identity",
+        "evaluation_policy_identity",
+        "source_identity",
+        "dependency_identity",
+        "model_identity",
+        "hardware_identity",
+        "candidate_run_sha256",
+        "baseline_run_sha256",
+        "artifact_manifest_sha256",
+        "policy_sha256",
+        "regression_rules_sha256",
+        "regression_result_sha256",
+        "candidate_stability_sha256",
+        "baseline_stability_sha256",
+        "absolute_quality_sha256",
+    ):
+        value = identities.get(name) if isinstance(identities, dict) else None
+        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+            failures.append(f"Release decision identity is invalid: {name}.")
+    if isinstance(identities, dict) and closure.get("source_artifact_manifest_sha256") != identities.get(
+        "artifact_manifest_sha256"
+    ):
+        failures.append("Closure source artifact manifest does not match its decision identity.")
+    required_evidence = {
+        "absolute_quality_result",
+        "artifact_manifest",
+        "baseline_run",
+        "baseline_stability",
+        "candidate_run",
+        "candidate_stability",
+        "policy",
+        "regression_result",
+        "regression_rules",
+    }
+    evidence = closure.get("evidence", {})
+    if not isinstance(evidence, dict):
+        failures.append("Release decision evidence must be an object.")
+        evidence = {}
+    for name in required_evidence:
+        link = evidence.get(name)
+        member = f"release_inputs/{name}.json"
+        if not isinstance(link, dict) or member not in names:
+            failures.append(f"Required linked release evidence is missing: {name}.")
+            continue
+        data = archive.read(member)
+        if sha256_bytes(data) != link.get("sha256"):
+            failures.append(f"Linked release evidence SHA-256 mismatch: {name}.")
+        if len(data) != link.get("size_bytes"):
+            failures.append(f"Linked release evidence size mismatch: {name}.")
+    return failures
+
+
 def verify_bundle(path: Path) -> dict[str, Any]:
     failures: list[str] = []
     manifest: dict[str, Any] = {}
@@ -430,6 +520,16 @@ def verify_bundle(path: Path) -> dict[str, Any]:
             failures.append(f"Unmanifested evidence members: {unexpected}")
         if "closure_verdict.json" not in record_names:
             failures.append("closure_verdict.json is missing.")
+        else:
+            try:
+                closure = json.loads(archive.read("closure_verdict.json"))
+            except Exception as exc:
+                failures.append(f"Invalid closure verdict: {exc}")
+            else:
+                if int(manifest.get("schema_version", 0) or 0) == 3:
+                    failures.extend(_verify_release_decision_v2(archive, set(names), closure))
+                    if closure.get("decision_id") != manifest.get("release_decision_id"):
+                        failures.append("Closure decision identity does not match evidence manifest.")
     return {
         "valid": not failures,
         "kind": "evidence_bundle",

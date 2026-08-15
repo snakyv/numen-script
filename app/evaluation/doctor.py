@@ -16,6 +16,8 @@ from app.evaluation.manifest import load_corpus_manifest
 from app.evaluation.pcq_contract import (
     PCQ_POLICY_ID,
     PCQ_POLICY_PROFILE,
+    PCQ_V2_POLICY_ID,
+    PCQ_V2_POLICY_PROFILE,
     verify_pcq_contract,
 )
 from app.evaluation.qualification import load_qualification_policy, qualify_corpus
@@ -304,7 +306,12 @@ def run_pcq_doctor(
         )
     )
 
-    contract = verify_pcq_contract(root)
+    requested_version = "v2" if Path(str(policy_path)).stem == PCQ_V2_POLICY_PROFILE else "v1"
+    expected_policy_id = PCQ_V2_POLICY_ID if requested_version == "v2" else PCQ_POLICY_ID
+    expected_policy_profile = (
+        PCQ_V2_POLICY_PROFILE if requested_version == "v2" else PCQ_POLICY_PROFILE
+    )
+    contract = verify_pcq_contract(root, version=requested_version)
     checks.append(
         PCQDoctorCheck(
             "pcq_integrity_contract",
@@ -322,27 +329,42 @@ def run_pcq_doctor(
     try:
         policy = load_qualification_policy(policy_path)
         policy_ok = (
-            policy.policy_id == PCQ_POLICY_ID
-            and policy.profile == PCQ_POLICY_PROFILE
+            policy.policy_id == expected_policy_id
+            and policy.profile == expected_policy_profile
             and policy.release
         )
-        policy_message = (
-            "Trusted product_challenge_v1 release policy loaded."
-            if policy_ok
-            else "PCQ doctor requires the trusted product_challenge_v1 release policy."
+        threshold_contract_ready = requested_version != "v2" or (
+            policy.metadata.get("threshold_status") == "approved"
+            and isinstance(policy.metadata.get("threshold_approval_sha256"), str)
+            and bool(re.fullmatch(r"[0-9a-f]{64}", policy.metadata["threshold_approval_sha256"]))
         )
+        policy_ready = policy_ok and threshold_contract_ready
+        if policy_ok and not threshold_contract_ready:
+            policy_message = (
+                "PCQ-v2 absolute thresholds are provisional; approve them from product SLO and "
+                "calibration evidence before a release run."
+            )
+        else:
+            policy_message = (
+                f"Trusted {expected_policy_profile} release policy loaded."
+                if policy_ready
+                else f"PCQ doctor requires the trusted {expected_policy_profile} release policy."
+            )
     except Exception as exc:
         policy_ok = False
+        policy_ready = False
+        threshold_contract_ready = False
         policy_message = f"Could not load trusted PCQ policy: {type(exc).__name__}: {exc}"
     checks.append(
         PCQDoctorCheck(
             "qualification_policy",
-            "passed" if policy_ok else "failed",
+            _relaxable_status(policy_ready, release_mode=release_mode),
             policy_message,
             {
                 "policy_id": None if policy is None else policy.policy_id,
                 "profile": None if policy is None else policy.profile,
                 "identity": None if policy is None else policy.identity,
+                "threshold_contract_ready": threshold_contract_ready,
             },
         )
     )
@@ -389,7 +411,7 @@ def run_pcq_doctor(
                 "issues": list(qualification.issues),
             }
             qualification_message = (
-                "Corpus satisfies the PCQ-v1 release qualification contract."
+                f"Corpus satisfies the {expected_policy_profile} release qualification contract."
                 if qualified
                 else f"Corpus is not release-qualified ({len(qualification.issues)} blocker(s))."
             )

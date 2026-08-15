@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from app.evaluation.comparison import compare_runs
+from app.evaluation.identity import sha256_file
 from app.storage.manifest import write_json
 
 
@@ -110,6 +111,7 @@ class RegressionGateResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema_version": 2,
             "passed": self.passed,
             "violations": list(self.violations),
             "comparison": self.comparison,
@@ -169,8 +171,16 @@ def evaluate_regression_gate(
     if rules.require_qualified_runs:
         for label, run in (("Baseline", baseline), ("Candidate", candidate)):
             qualification = run.get("qualification", {})
-            if not isinstance(qualification, dict) or not qualification.get("release_eligible"):
-                violations.append(f"{label} run is not release-qualified.")
+            qualified = bool(
+                isinstance(qualification, dict)
+                and (
+                    qualification.get("absolute_quality_eligible")
+                    if "absolute_quality_eligible" in qualification
+                    else qualification.get("release_eligible")
+                )
+            )
+            if not qualified:
+                violations.append(f"{label} run did not pass absolute run qualification.")
 
     for metric in rules.required_metrics:
         for label, run in (("Baseline", baseline), ("Candidate", candidate)):
@@ -565,7 +575,15 @@ def evaluate_regression_gate(
     return RegressionGateResult(not violations, tuple(violations), comparison)
 
 
-def save_gate_result(path: Path | str, result: RegressionGateResult) -> Path:
+def save_gate_result(
+    path: Path | str,
+    result: RegressionGateResult,
+    *,
+    rules_path: Path | str | None = None,
+) -> Path:
     destination = Path(path).expanduser().resolve()
-    write_json(destination, result.to_dict())
+    payload = result.to_dict()
+    if rules_path is not None:
+        payload["regression_rules_sha256"] = sha256_file(Path(rules_path).expanduser().resolve())
+    write_json(destination, payload)
     return destination
