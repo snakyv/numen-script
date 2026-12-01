@@ -14,7 +14,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, event, inspect
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import URL, Engine
 
 _MIGRATION_LOCK_TIMEOUT_SECONDS = 60.0
 _MIGRATION_BACKUP_RETENTION = 3
@@ -39,7 +39,7 @@ def create_sqlite_engine(db_path: Path | str, *, echo: bool = False) -> Engine:
     resolved_path = Path(db_path).expanduser()
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
-        f"sqlite:///{resolved_path.as_posix()}",
+        URL.create("sqlite", database=resolved_path.as_posix()),
         echo=echo,
         future=True,
         connect_args={"check_same_thread": False, "timeout": 5.0},
@@ -60,7 +60,7 @@ def upgrade_database(engine: Engine, *, db_path: Path | str) -> Path | None:
     existed_before_upgrade = resolved_path.is_file() and resolved_path.stat().st_size > 0
 
     with database_maintenance_lock(resolved_path):
-        config = _build_alembic_config(engine, resolved_path)
+        config = _build_alembic_config(resolved_path)
         if not _migration_is_pending(engine, config):
             return None
 
@@ -74,11 +74,10 @@ def upgrade_database(engine: Engine, *, db_path: Path | str) -> Path | None:
         return backup_path
 
 
-def _build_alembic_config(engine: Engine, db_path: Path) -> Config:
+def _build_alembic_config(db_path: Path) -> Config:
     project_root = Path(__file__).resolve().parents[2]
     config = Config(str(project_root / "alembic.ini"))
-    config.set_main_option("script_location", str(project_root / "migrations"))
-    config.set_main_option("sqlalchemy.url", str(engine.url))
+    config.set_main_option("script_location", str(project_root / "migrations").replace("%", "%%"))
     config.attributes["artifact_root"] = str(db_path.parent / "artifacts")
     return config
 

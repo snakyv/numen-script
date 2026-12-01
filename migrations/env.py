@@ -6,7 +6,7 @@ from pathlib import Path
 
 from alembic import context
 from sqlalchemy import engine_from_config, event, pool
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import URL, Engine, make_url
 
 from app.storage.database import configure_sqlite_connection, database_maintenance_lock
 from app.storage.models import Base
@@ -35,30 +35,26 @@ def _should_use_job_db_path_environment() -> bool:
     return config.cmd_opts is not None
 
 
-def _configure_cli_database() -> None:
-    if config.attributes.get("connection") is not None:
-        return
-
+def _configured_database_url() -> URL:
     configured_path = os.getenv("JOB_DB_PATH")
     if configured_path and _should_use_job_db_path_environment():
         database_path = Path(configured_path).expanduser()
         database_path.parent.mkdir(parents=True, exist_ok=True)
-        config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path.as_posix()}")
+        database_url = URL.create("sqlite", database=database_path.as_posix())
+    else:
+        database_url = make_url(config.get_main_option("sqlalchemy.url"))
 
-    database_url = make_url(config.get_main_option("sqlalchemy.url"))
     if database_url.get_backend_name() == "sqlite" and database_url.database:
         database_path = Path(database_url.database).expanduser()
         config.attributes.setdefault("artifact_root", str(database_path.parent / "artifacts"))
-
-
-_configure_cli_database()
+    return database_url
 
 
 def run_migrations_offline() -> None:
     """Run migrations without creating an Engine."""
 
     context.configure(
-        url=config.get_main_option("sqlalchemy.url"),
+        url=_configured_database_url(),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -85,14 +81,15 @@ def run_migrations_online() -> None:
             context.run_migrations()
         return
 
+    database_url = _configured_database_url()
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        url=database_url,
     )
     if connectable.dialect.name == "sqlite":
         event.listen(connectable, "connect", configure_sqlite_connection)
-        database_url = make_url(config.get_main_option("sqlalchemy.url"))
         if not database_url.database:
             raise RuntimeError("SQLite Alembic URL must contain a database path.")
         with database_maintenance_lock(Path(database_url.database)):

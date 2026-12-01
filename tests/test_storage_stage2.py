@@ -616,7 +616,7 @@ def test_live_worker_periodically_recovers_expired_lease(tmp_path: Path) -> None
 
 
 def test_alembic_cli_honors_job_db_path_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db_path = tmp_path / "custom" / "jobs.sqlite3"
+    db_path = tmp_path / "дані 100%" / "jobs%2F.sqlite3"
     project_root = Path(__file__).resolve().parents[1]
     config = Config(str(project_root / "alembic.ini"))
     config.set_main_option("script_location", str(project_root / "migrations"))
@@ -671,7 +671,7 @@ def test_programmatic_alembic_url_is_not_overridden_by_job_db_path(
 
 
 def test_concurrent_repository_startup_serializes_alembic_upgrade(tmp_path: Path) -> None:
-    db_path = tmp_path / "shared" / "jobs.sqlite3"
+    db_path = tmp_path / "спільні дані 100%" / "jobs%2F.sqlite3"
 
     def open_repository(_index: int) -> str:
         repository = SQLiteJobRepository(db_path)
@@ -685,6 +685,7 @@ def test_concurrent_repository_startup_serializes_alembic_upgrade(tmp_path: Path
         revisions = list(executor.map(open_repository, range(2)))
 
     assert revisions == ["0005_transcript_workspace", "0005_transcript_workspace"]
+    assert db_path.is_file()
 
 
 def test_in_memory_repository_matches_retry_and_artifact_contract(tmp_path: Path) -> None:

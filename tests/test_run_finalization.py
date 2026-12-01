@@ -73,8 +73,8 @@ def test_stage_failure_is_terminal_in_both_manifests_and_progress(tmp_path, monk
     with pytest.raises(type(error)) as caught, lifecycle:
         lifecycle.executor.run(_FaultStage(), error)
     assert caught.value is error
-    typed = json.loads((tmp_path / "pipeline_manifest.json").read_text())
-    legacy = json.loads((tmp_path / "manifest.json").read_text())
+    typed = json.loads((tmp_path / "pipeline_manifest.json").read_bytes())
+    legacy = json.loads((tmp_path / "manifest.json").read_bytes())
     assert typed["status"] == typed["progress"]["state"] == legacy["status"] == expected
     assert typed["last_error"] == legacy["last_error"]
     assert typed["stages"]["fault"]["status"] == expected
@@ -89,8 +89,8 @@ def test_keyboard_interrupt_records_cancelled_without_masking_interrupt(tmp_path
     lifecycle, closed = _lifecycle(tmp_path, monkeypatch)
     with pytest.raises(KeyboardInterrupt), lifecycle:
         raise KeyboardInterrupt()
-    typed = json.loads((tmp_path / "pipeline_manifest.json").read_text())
-    legacy = json.loads((tmp_path / "manifest.json").read_text())
+    typed = json.loads((tmp_path / "pipeline_manifest.json").read_bytes())
+    legacy = json.loads((tmp_path / "manifest.json").read_bytes())
     assert typed["status"] == typed["progress"]["state"] == legacy["status"] == "cancelled"
     assert closed == [True]
 
@@ -165,8 +165,8 @@ def test_real_runner_records_failure_before_first_chunk(tmp_path, monkeypatch, e
         transcriber.transcribe_file(source)
     assert caught.value is error
     directory = next(transcriber.config.output_dir.iterdir())
-    typed = json.loads((directory / "pipeline_manifest.json").read_text())
-    legacy = json.loads((directory / "manifest.json").read_text())
+    typed = json.loads((directory / "pipeline_manifest.json").read_bytes())
+    legacy = json.loads((directory / "manifest.json").read_bytes())
     expected = "cancelled" if isinstance(error, PipelineCancelledError) else "failed"
     assert typed["status"] == typed["progress"]["state"] == legacy["status"] == expected
     assert typed["last_error"] == legacy["last_error"]
@@ -186,7 +186,7 @@ def test_early_probe_failure_finalizes_typed_state_and_preserves_old_legacy(tmp_
     monkeypatch.setattr(ProbeStage, "execute", fail)
     with pytest.raises(MediaError, match="probe refused"):
         transcriber.transcribe_file(source)
-    typed = json.loads((paths.base_dir / "pipeline_manifest.json").read_text())
+    typed = json.loads((paths.base_dir / "pipeline_manifest.json").read_bytes())
     assert typed["status"] == typed["progress"]["state"] == "failed"
     assert paths.manifest_path.read_bytes() == old
 
@@ -226,7 +226,7 @@ def test_cleanup_failure_after_completion_is_not_left_as_success(tmp_path, monke
         lifecycle.executor.complete_run()
         lifecycle.manifest["status"] = "done"
         lifecycle.store.save(lifecycle.manifest)
-    typed = json.loads((tmp_path / "pipeline_manifest.json").read_text())
-    legacy = json.loads((tmp_path / "manifest.json").read_text())
+    typed = json.loads((tmp_path / "pipeline_manifest.json").read_bytes())
+    legacy = json.loads((tmp_path / "manifest.json").read_bytes())
     assert typed["status"] == typed["progress"]["state"] == legacy["status"] == "failed"
     assert "lease release failed" in typed["last_error"]
