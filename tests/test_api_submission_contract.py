@@ -338,6 +338,48 @@ def test_api_transcribe_has_strict_202_contract_and_recovery_headers(
     assert response_schema["$ref"].endswith("/TranscriptionAcceptedResponse")
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "https://example.test"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Sec-Fetch-Site": "cross-site"},
+    ],
+)
+def test_browser_request_from_another_origin_cannot_submit_job(
+    tmp_path: Path,
+    headers: dict[str, str],
+) -> None:
+    with TestClient(create_app(_config(tmp_path))) as client:
+        response = client.post(
+            "/api/transcribe",
+            headers=headers,
+            files={"file": ("sample.wav", b"RIFF-api", "audio/wav")},
+        )
+
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "cross_origin_request"
+        assert client.get("/api/jobs").json() == {"jobs": []}
+
+
+def test_same_origin_browser_can_submit_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("app.api.submission.get_media_duration_seconds", lambda _path: 1.0)
+    with TestClient(create_app(_config(tmp_path)), base_url="http://localhost:8765") as client:
+        response = client.post(
+            "/api/transcribe",
+            headers={"Origin": "http://localhost:8765"},
+            files={"file": ("sample.wav", b"RIFF-api", "audio/wav")},
+        )
+
+        assert response.status_code == 202
+        assert response.headers["X-Frame-Options"] == "DENY"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
 def test_async_result_projection_redacts_recursive_filesystem_metadata(
     tmp_path: Path,
 ) -> None:

@@ -6,10 +6,12 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from starlette.middleware.base import RequestResponseEndpoint
 
 from app import __version__
+from app.api.errors import ApiContractError, api_error_response
 from app.api.schemas.runtime import RuntimeHealthResponse
 from app.asr.model_lifecycle import ASRRuntimeService
 from app.core.config import AppConfig
@@ -24,6 +26,22 @@ from app.worker.supervisor import WorkerRuntimeSnapshot, WorkerSupervisor, exter
 
 WorkerSupervisorFactory = Callable[[AppConfig], WorkerSupervisor]
 ASRRuntimeServiceFactory = Callable[[AppConfig], ASRRuntimeService]
+
+
+def _is_cross_origin_write(request: Request) -> bool:
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return False
+
+    fetch_site = request.headers.get("sec-fetch-site")
+    if fetch_site in {"cross-site", "same-site"}:
+        return True
+    if fetch_site == "same-origin":
+        # A reverse proxy may forward a different scheme or host to the app.
+        return False
+
+    origin = request.headers.get("origin")
+    request_origin = f"{request.url.scheme}://{request.url.netloc}"
+    return origin is not None and origin.lower() != request_origin.lower()
 
 
 def create_app(
@@ -205,6 +223,22 @@ def create_app(
         description="Local-first speech intelligence web interface and API.",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def protect_browser_requests(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if _is_cross_origin_write(request):
+            response = api_error_response(
+                ApiContractError.invalid_request(
+                    code="cross_origin_request",
+                    message="Open Numen Script directly to submit or modify a transcription.",
+                    status_code=403,
+                )
+            )
+        else:
+            response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
 
     @app.get("/health/live")
     def health_live() -> dict[str, str]:
