@@ -51,6 +51,28 @@ jobs:
           assert len(pins) == 2, pins;
           subprocess.check_call([sys.executable, '-m', 'pip', 'install', *pins])"
 
+      - name: Install browser, media and evaluation test dependencies
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          python -m playwright install --with-deps chromium
+          python - <<'PY'
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          evaluation = project["project"]["optional-dependencies"]["evaluation"]
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *evaluation])
+          PY
+
       - name: Compile Python sources
         run: python -m compileall -q app tests scripts
 
@@ -65,7 +87,7 @@ jobs:
           print('PCQ integrity contract: valid')"
 
       - name: Run test suite
-        run: python -m pytest -q
+        run: python -m pytest -q -ra
 
       - name: Verify clean checkout remains clean
         run: >-
