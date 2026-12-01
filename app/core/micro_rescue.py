@@ -19,7 +19,9 @@ from app.core.models import (
     TargetLanguagePolicy,
     TranscriptSegment,
 )
+from app.core.resource_contract import ResourceUnavailableError
 from app.media.decoder import slice_audio_array
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 from app.planning import ResolvedExecutionPlan
 from app.postprocess.quality_checker import (
     add_quality_flags,
@@ -693,7 +695,7 @@ class MicroRescueController:
                 decision.status = "rejected"
                 decision.reason = "rescue_not_clearly_better"
             return decision
-        except RepairStatePersistenceError:
+        except (RepairStatePersistenceError, PipelineCancelledError, PipelineOwnershipLostError):
             raise
         except RepairCancelledError:
             if (
@@ -720,6 +722,8 @@ class MicroRescueController:
                         reservation=authorization.reservation,
                         explanation=f"Slice repair failed: {type(exc).__name__}: {exc}",
                     )
+            if isinstance(exc, ResourceUnavailableError):
+                raise
             decision.inference_seconds = time.perf_counter() - inference_started
             decision.status = "rejected"
             decision.reason = f"micro_rescue_failed: {exc}"

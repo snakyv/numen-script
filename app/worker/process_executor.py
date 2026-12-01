@@ -17,6 +17,8 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from app.asr.failures import ASRRuntimeFailure, classify_asr_failure, failure_code, public_failure_message
 from app.asr.model_lifecycle import ASRRuntimeService, RuntimePreparationError
 from app.asr.model_manager import clear_all_model_residency, model_manager_snapshot
@@ -28,6 +30,7 @@ from app.pipeline.recovery import RecoverySource
 from app.planning import execution_plan_to_dict
 from app.storage.manifest import read_json, write_json
 from app.ui.logger import setup_logger
+from app.worker.stage_deadline import StageDeadlineMonitor
 
 _RESULT_SCHEMA_VERSION = 1
 _RESULT_FILENAME = "worker-process-result.json"
@@ -169,6 +172,8 @@ class ProcessTranscriptionExecutor:
         self._process_target = process_target or _pipeline_process_main
         self._lock = threading.RLock()
         self._process: BaseProcess | None = None
+        self._os_process: psutil.Process | None = None
+        self._descendants: dict[tuple[int, float], psutil.Process] = {}
         self._connection: Connection | None = None
         self._cancel_event: Any | None = None
         self._active = False
@@ -297,8 +302,30 @@ class ProcessTranscriptionExecutor:
 
         abort_reason: ExecutionAbortReason | None = None
         abort_started: float | None = None
+        deadline = StageDeadlineMonitor(
+            request.config.execution_stage_deadline_seconds,
+            enforced=request.config.execution_resource_mode == "enforce",
+        )
+
+        def check_deadline() -> None:
+            if deadline.expired and abort_reason is None:
+                cancel_event.set()
+                self._retire_process(force=True)
+                raise RemotePipelineError(
+                    f"Execution stage deadline exceeded: {deadline.stage_id}.",
+                    error_code="stage_deadline_exceeded",
+                    resource_fallback_eligible=False,
+                )
+
+        def observe_boundary(message: dict[str, Any]) -> None:
+            if message.get("type") == "stage_boundary":
+                deadline.observe(message.get("stage_id"), message.get("state"))
+
         try:
             while True:
+                with self._lock:
+                    if not self._capture_descendants_locked():
+                        raise ProcessTerminationError(process.pid)
                 forced_reason = self._current_forced_reason()
                 observed_reason = forced_reason or abort_check()
                 if observed_reason is not None and abort_reason is None:
@@ -312,8 +339,10 @@ class ProcessTranscriptionExecutor:
                         abort_reason.value,
                     )
 
+                check_deadline()
                 message = self._receive_message(connection)
                 if message is not None:
+                    check_deadline()
                     terminal = self._handle_message(
                         message,
                         connection=connection,
@@ -322,6 +351,7 @@ class ProcessTranscriptionExecutor:
                         plan_callback=plan_callback,
                         recovery_callback=recovery_callback,
                     )
+                    observe_boundary(message)
                     if terminal is not None:
                         if abort_reason is not None:
                             self._retire_process(force=True)
@@ -356,6 +386,7 @@ class ProcessTranscriptionExecutor:
                     # native crash.
                     message = self._receive_message(connection, timeout_seconds=0.0)
                     while message is not None:
+                        check_deadline()
                         terminal = self._handle_message(
                             message,
                             connection=connection,
@@ -364,6 +395,7 @@ class ProcessTranscriptionExecutor:
                             plan_callback=plan_callback,
                             recovery_callback=recovery_callback,
                         )
+                        observe_boundary(message)
                         if abort_reason is not None:
                             self._retire_process(force=True)
                             raise ProcessExecutionAborted(abort_reason)
@@ -456,6 +488,10 @@ class ProcessTranscriptionExecutor:
             raise
         child_connection.close()
         self._process = process
+        self._os_process = None
+        with suppress(psutil.NoSuchProcess):
+            self._os_process = psutil.Process(process.pid)
+        self._descendants.clear()
         self._connection = parent_connection
         self._cancel_event = cancel_event
 
@@ -469,6 +505,8 @@ class ProcessTranscriptionExecutor:
     def _retire_process_locked(self, *, force: bool) -> bool:
         process = self._process
         connection = self._connection
+        if not self._capture_descendants_locked():
+            return False
         if process is not None:
             if process.is_alive() and not force and connection is not None:
                 with suppress(BrokenPipeError, EOFError, OSError):
@@ -484,15 +522,56 @@ class ProcessTranscriptionExecutor:
                 process.join(timeout=self.terminate_timeout_seconds)
             if process.is_alive():
                 return False
-            if not self._active:
-                with suppress(ValueError):
-                    process.close()
+        # Native tools may outlive the ML parent. Do not reuse a warm slot or
+        # acknowledge cancellation until all observed descendants stopped writing.
+        descendants = list(self._descendants.values())
+        for child in descendants:
+            with suppress(psutil.NoSuchProcess):
+                try:
+                    child.terminate()
+                except psutil.AccessDenied:
+                    return False
+        _, alive = psutil.wait_procs(descendants, timeout=self.terminate_timeout_seconds)
+        for child in alive:
+            with suppress(psutil.NoSuchProcess):
+                try:
+                    child.kill()
+                except psutil.AccessDenied:
+                    return False
+        _, alive = psutil.wait_procs(alive, timeout=self.terminate_timeout_seconds)
+        for child in alive:
+            with suppress(psutil.NoSuchProcess):
+                if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                    return False
+        if process is not None and not self._active:
+            with suppress(ValueError):
+                process.close()
         if connection is not None:
             with suppress(OSError):
                 connection.close()
         self._process = None
+        self._os_process = None
+        self._descendants.clear()
         self._connection = None
         self._cancel_event = None
+        return True
+
+    def _capture_descendants_locked(self) -> bool:
+        root = self._os_process
+        if root is None:
+            return True
+        try:
+            for identity, child in tuple(self._descendants.items()):
+                if not child.is_running():
+                    self._descendants.pop(identity, None)
+            if root.is_running():
+                for child in root.children(recursive=True):
+                    with suppress(psutil.NoSuchProcess):
+                        self._descendants[(child.pid, child.create_time())] = child
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied:
+            return False
         return True
 
     def _current_forced_reason(self) -> ExecutionAbortReason | None:
@@ -529,6 +608,8 @@ class ProcessTranscriptionExecutor:
         if message.get("job_id") != request.job_id or message.get("run_id") != request.run_id:
             raise RuntimeError("The isolated ML process returned a message for another run.")
         message_type = message.get("type")
+        if message_type == "stage_boundary":
+            return None
         if message_type == "event":
             event_callback(str(message.get("stage", "processing")), str(message.get("message", "")))
             return None
@@ -722,6 +803,11 @@ def _run_pipeline_request(
                 connection,
                 request,
                 {"type": "event", "stage": stage, "message": message},
+            ),
+            stage_callback=lambda stage_id, state: _send_run_message(
+                connection,
+                request,
+                {"type": "stage_boundary", "stage_id": stage_id, "state": state},
             ),
             plan_callback=lambda plan: _send_critical_message(
                 connection,

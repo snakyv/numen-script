@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 
 from app.core.exceptions import MediaError
+from app.core.resource_contract import ResourceUnavailableError
+from app.media.audio_source import Pcm16AudioSource
 from app.media.probe import run_command
 
 _FLOAT32_BYTES = 4
@@ -33,8 +35,30 @@ class DecodedAudioBuffer:
     available_ram_before_bytes: int | None
     samples: np.ndarray | None = None
     mmap_path: Path | None = None
+    pcm_source: Pcm16AudioSource | None = None
 
     def slice(self, *, start_seconds: float, duration_seconds: float) -> np.ndarray:
+        if self.pcm_source is not None:
+            safe_start = float(start_seconds)
+            safe_duration = float(duration_seconds)
+            if not math.isfinite(safe_start) or not math.isfinite(safe_duration):
+                raise ResourceUnavailableError("Audio slice bounds must be finite.")
+            safe_start = max(0.0, safe_start)
+            safe_duration = max(0.05, safe_duration)
+            if safe_duration * self.sample_rate > self.pcm_source.info.max_slice_samples + 0.5:
+                raise ResourceUnavailableError("Requested audio slice exceeds the execution contract.")
+            try:
+                chunk = self.pcm_source.slice(
+                    start_seconds=safe_start, duration_seconds=safe_duration,
+                )
+            except (MediaError, OSError) as exc:
+                raise ResourceUnavailableError("Prepared bounded audio is no longer usable.") from exc
+            min_samples = max(1, int(round(0.25 * self.sample_rate)))
+            if len(chunk) < min_samples:
+                padded = np.zeros(min_samples, dtype=np.float32)
+                padded[:len(chunk)] = chunk
+                return padded
+            return chunk
         if self.samples is not None:
             return slice_audio_array(
                 self.samples,
@@ -87,6 +111,7 @@ class DecodedAudioBuffer:
 
     def close(self) -> None:
         self.samples = None
+        self.pcm_source = None
         path = self.mmap_path
         self.mmap_path = None
         if path is not None:
@@ -134,12 +159,9 @@ def decode_audio_for_slicing(
     estimated_samples = max(1, int(math.ceil(max(0.0, duration_seconds) * sample_rate)))
     estimated_bytes = estimated_samples * _FLOAT32_BYTES
     if available_ram_bytes is None:
-        try:
-            import psutil
+        from app.core.memory_capacity import probe_memory_capacity
 
-            available_ram_bytes = int(psutil.virtual_memory().available)
-        except Exception:
-            available_ram_bytes = None
+        available_ram_bytes = probe_memory_capacity().available_bytes
 
     memory_cap_bytes = max(16, int(max_in_memory_mb)) * _MIB
     reserve_bytes = max(256, int(min_free_ram_mb)) * _MIB

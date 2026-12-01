@@ -94,11 +94,18 @@ class DiarizationExecutor:
         started = time.perf_counter()
         transcriber._emit_event("diarization", "Starting speaker diarization with pyannote.")
         try:
+            kwargs = {}
+            contract = transcriber.execution_plan.resource_contract
+            if contract is not None and contract.mode != "off":
+                kwargs["allocation_check"] = lambda: transcriber._assess_enrichment_resources(
+                    source_audio, "diarization"
+                )
             with heavy_allocation_guard(transcriber.logger, reason="diarization stage"):
                 diarizer = PyannoteDiarizer(
                     transcriber.config.hf_token,
                     logger=transcriber.logger,
                     device=transcriber.runtime.device,
+                    **kwargs,
                 )
                 turns = diarizer.diarize(
                     source_audio,

@@ -268,6 +268,7 @@ class FasterWhisperModelManager:
         *,
         max_items: int,
         reserve_mb: int | None = None,
+        cpu_reserve_mb: int | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         """Apply a new capacity immediately instead of waiting for another miss."""
@@ -279,6 +280,7 @@ class FasterWhisperModelManager:
             reserve_mb=(
                 self._residency.reserve_mb if reserve_mb is None else max(0, int(reserve_mb))
             ),
+            cpu_reserve_mb=cpu_reserve_mb,
             logger=logger,
         )
         self._record_cache_inventory()
@@ -290,6 +292,11 @@ class FasterWhisperModelManager:
                 reserve_mb=config.resource_vram_headroom_mb,
                 gpu_lock_enabled=config.gpu_slot_lock_enabled,
                 gpu_lock_timeout_seconds=config.gpu_slot_lock_timeout_seconds,
+                cpu_reserve_mb=(
+                    config.execution_ram_reserve_mb
+                    if config.execution_resource_mode == "enforce"
+                    else None
+                ),
                 logger=logger,
             )
             self.max_items = max(1, int(config.model_cache_max_items))
@@ -298,6 +305,11 @@ class FasterWhisperModelManager:
         self.configure(
             max_items=config.model_cache_max_items,
             reserve_mb=config.resource_vram_headroom_mb,
+            cpu_reserve_mb=(
+                config.execution_ram_reserve_mb
+                if config.execution_resource_mode == "enforce"
+                else None
+            ),
             logger=logger,
         )
 

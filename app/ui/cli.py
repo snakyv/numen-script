@@ -8,12 +8,15 @@ from pathlib import Path
 from app.api.server import run_server
 from app.asr.model_lifecycle import ASRRuntimeService, RuntimePreparationError
 from app.core.config import ENGINE_NAMES, PROFILE_NAMES, AppConfig, iter_profile_descriptions
+from app.core.exceptions import MediaError
 from app.core.pipeline import LocalTranscriber
+from app.core.resource_contract import ResourceUnavailableError
 from app.evaluation.benchmark_runner import BenchmarkMatrix, BenchmarkRunner
 from app.evaluation.cli import add_evaluate_parser, run_evaluate_command
 from app.evaluation.qualification import QualificationPolicyError
 from app.media.file_utils import iter_media_files, validate_input_file
 from app.media.probe import inspect_media
+from app.ml.residency import ModelAdmissionError
 from app.storage.retention import cleanup_old_outputs, cleanup_old_temp_files
 from app.ui.logger import setup_logger
 from app.worker.local_worker import run_local_worker
@@ -400,12 +403,30 @@ def _print_runtime_payload(payload: dict[str, object]) -> None:
             f"cache_misses={model.get('cache_misses', 0)}"
         )
 
+    memory = payload.get("memory_capacity")
+    if isinstance(memory, dict):
+        print(
+            "Memory admission: "
+            f"available_bytes={memory.get('effective_available_bytes')} "
+            f"cgroup={memory.get('cgroup_status')}"
+        )
+
     error = payload.get("error")
     if isinstance(error, dict):
         print(f"ERROR     {error.get('code')} {error.get('message')}", file=sys.stderr)
 
 
 def _emit_runtime_payload(payload: dict[str, object], *, as_json: bool) -> None:
+    from app.core.memory_capacity import probe_memory_capacity
+
+    memory = probe_memory_capacity()
+    payload = dict(payload)
+    payload["memory_capacity"] = {
+        "host_available_bytes": memory.host_available_bytes,
+        "cgroup_available_bytes": memory.cgroup_available_bytes,
+        "effective_available_bytes": memory.available_bytes,
+        "cgroup_status": memory.cgroup_status,
+    }
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -557,6 +578,17 @@ def _benchmark_exit_code(report, *, require_cpu_fast_path_gate: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except (ResourceUnavailableError, ModelAdmissionError) as exc:
+        print(f"Resource refusal: {exc}", file=sys.stderr)
+        return 4
+    except MediaError as exc:
+        print(f"Media preparation error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 

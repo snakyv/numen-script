@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from typing import Any, TypeVar
 
+from app.core.resource_contract import ResourceUnavailableError
 from app.pipeline.context import PipelineContext
 from app.pipeline.contracts import ArtifactDescriptor, StageExecution, StageStatus
 from app.pipeline.errors import (
@@ -61,6 +62,8 @@ class PipelineExecutor:
         *,
         force: bool = False,
     ) -> StageExecution[OutputT]:
+        boundary_started = time.monotonic()
+        self.context.stage_boundary(stage.stage_id, "started")
         self._ensure_dependencies_completed(stage)
         try:
             self.context.check_cancelled(boundary=f"before:{stage.stage_id}")
@@ -89,6 +92,7 @@ class PipelineExecutor:
                     f"{stage.stage_label}: cached output rejected; recomputing ({cache_rejection}).",
                 )
             else:
+                self._check_resource_deadline(stage.stage_id, boundary_started)
                 record = dict(existing)
                 record.update(
                     {
@@ -107,6 +111,7 @@ class PipelineExecutor:
                 self._update_progress(stage.stage_id, stage.stage_label, state="completed", reused=True)
                 self._save_manifest(f"reuse:{stage.stage_id}")
                 self.context.emit(stage.stage_id, f"{stage.stage_label}: reused verified stage artifact.")
+                self.context.stage_boundary(stage.stage_id, "reused")
                 return StageExecution(
                     value=value,
                     stage_id=stage.stage_id,
@@ -124,10 +129,12 @@ class PipelineExecutor:
         self._set_running(stage, fingerprint, started_at)
         try:
             value = stage.execute(self.context, stage_input)
+            self._check_resource_deadline(stage.stage_id, boundary_started)
             self.context.check_cancelled(boundary=f"after_execute:{stage.stage_id}")
             stage.validate(value)
             artifact = self._persist_stage_artifact(stage, value)
             self.context.check_cancelled(boundary=f"before_commit:{stage.stage_id}")
+            self._check_resource_deadline(stage.stage_id, boundary_started)
             wall_seconds = time.perf_counter() - started
             record = {
                 "stage_id": stage.stage_id,
@@ -153,6 +160,7 @@ class PipelineExecutor:
             self._update_progress(stage.stage_id, stage.stage_label, state="completed", reused=False)
             self._save_manifest(f"commit:{stage.stage_id}")
             self.context.emit(stage.stage_id, f"{stage.stage_label}: completed in {wall_seconds:.2f}s.")
+            self.context.stage_boundary(stage.stage_id, "finished")
             return StageExecution(
                 value=value,
                 stage_id=stage.stage_id,
@@ -174,8 +182,6 @@ class PipelineExecutor:
                 started=started,
                 error=exc,
             )
-            self.manifest["status"] = "cancelled"
-            self._save_manifest(f"cancel:{stage.stage_id}")
             raise
         except Exception as exc:
             self._record_stage_failure(
@@ -184,9 +190,17 @@ class PipelineExecutor:
                 started=started,
                 error=exc,
             )
-            self.manifest["status"] = "failed"
-            self._save_manifest(f"fail:{stage.stage_id}")
             raise
+
+    def _check_resource_deadline(self, stage_id: str, started: float) -> None:
+        plan = self.context.execution_plan
+        contract = None if plan is None else plan.resource_contract
+        if (
+            contract is not None
+            and contract.enforced
+            and time.monotonic() - started >= contract.stage_deadline_seconds
+        ):
+            raise ResourceUnavailableError(f"{stage_id}: execution stage deadline exceeded.")
 
     def record_observed_stage(
         self,
@@ -253,9 +267,20 @@ class PipelineExecutor:
         }
         self._save_manifest("complete_run")
 
-    def fail_run(self, error: Exception) -> None:
-        self.manifest["status"] = "failed"
+    def fail_run(self, error: BaseException) -> None:
+        self.context.check_ownership(boundary="before_terminal_run_state")
+        status = (
+            "cancelled" if isinstance(error, PipelineCancelledError | KeyboardInterrupt) else "failed"
+        )
+        self.manifest["status"] = status
         self.manifest["last_error"] = f"{type(error).__name__}: {error}"
+        self.manifest["completed_at_utc"] = self._now()
+        progress = self.manifest.get("progress", {})
+        self._update_progress(
+            progress.get("current_stage", "pipeline"),
+            progress.get("stage_label", "Pipeline"),
+            state=status, reused=False,
+        )
         self._save_manifest("fail_run")
 
     def stage_metrics(self) -> dict[str, Any]:
@@ -336,6 +361,11 @@ class PipelineExecutor:
         )
         self.manifest.setdefault("stages", {})[stage_id] = record
         self.manifest["last_error"] = record["error"]
+        self.manifest["status"] = status.value
+        self.manifest["completed_at_utc"] = self._now()
+        self._update_progress(
+            stage_id, record.get("stage_label", stage_id), state=status.value, reused=False,
+        )
         self._save_manifest(f"stage_failure:{stage_id}")
 
     def _update_progress(

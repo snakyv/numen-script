@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from app.core.models import RuntimeSettings, SpeechSilenceGap, SpeechWindow, SpeechWindowPlan
+from app.core.resource_contract import ResourceUnavailableError
+from app.media.audio_source import Pcm16AudioSource
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 
 
 def _seconds(value: float, sample_rate: int) -> float:
@@ -172,6 +176,8 @@ def detect_speech_window_plan(
     *,
     total_duration_seconds: float | None = None,
     enabled: bool | None = None,
+    audio_source: Pcm16AudioSource | None = None,
+    check_active: Callable[[], None] | None = None,
 ) -> SpeechWindowPlan:
     """Detect padded speech windows for smart pre-transcription chunking.
 
@@ -195,10 +201,6 @@ def detect_speech_window_plan(
         from faster_whisper.audio import decode_audio
         from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-        audio = decode_audio(str(audio_path), sampling_rate=sample_rate)
-        if duration <= 0:
-            duration = len(audio) / float(sample_rate)
-
         options = VadOptions(
             threshold=settings.vad_threshold,
             min_speech_duration_ms=settings.vad_min_speech_duration_ms,
@@ -208,7 +210,16 @@ def detect_speech_window_plan(
             # and remains visible in AudioChunk timeline/content metadata.
             speech_pad_ms=0,
         )
-        raw = get_speech_timestamps(audio, vad_options=options, sampling_rate=sample_rate)
+        if audio_source is None:
+            audio = decode_audio(str(audio_path), sampling_rate=sample_rate)
+            if duration <= 0:
+                duration = len(audio) / float(sample_rate)
+            raw = get_speech_timestamps(audio, vad_options=options, sampling_rate=sample_rate)
+        else:
+            from app.vad.streaming import detect_streaming_speech
+
+            duration = audio_source.info.duration_seconds
+            raw = detect_streaming_speech(audio_source, options, check_active=check_active)
         raw_windows = [dict(item) for item in raw]
 
         windows = _merge_raw_windows(
@@ -229,7 +240,13 @@ def detect_speech_window_plan(
             raw_window_count=len(raw_windows),
             speech_duration_seconds=round(speech_duration, 3),
         )
+    except (ResourceUnavailableError, PipelineCancelledError, PipelineOwnershipLostError):
+        raise
     except Exception as exc:
+        if audio_source is not None:
+            raise ResourceUnavailableError(
+                "Bounded VAD failed; an unbounded fallback is not permitted."
+            ) from exc
         return SpeechWindowPlan(
             enabled=False,
             sample_rate=sample_rate,

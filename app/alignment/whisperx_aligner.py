@@ -2,19 +2,23 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.core.exceptions import OptionalFeatureError
 from app.core.models import TranscriptSegment, TranscriptWord
+from app.core.resource_contract import ResourceUnavailableError
 from app.core.resource_manager import heavy_allocation_guard
 from app.ml.residency import (
     WHISPERX_ALIGNMENT_ESTIMATED_MB,
+    ModelAdmissionError,
     ModelResidencyManager,
     ModelSpec,
     get_global_model_residency,
 )
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 
 
 @dataclass(slots=True)
@@ -107,11 +111,15 @@ class WhisperXAligner:
         *,
         residency_manager: ModelResidencyManager | None = None,
         estimated_vram_mb: int = WHISPERX_ALIGNMENT_ESTIMATED_MB,
+        allocation_check: Callable[[], None] | None = None,
+        strict_resource_admission: bool = False,
     ) -> None:
         self.device = "cuda" if str(device).startswith("cuda") else "cpu"
         self.logger = logger or logging.getLogger(__name__)
         self._residency = residency_manager or get_global_model_residency()
         self._estimated_vram_mb = max(0, int(estimated_vram_mb))
+        self._allocation_check = allocation_check
+        self._strict_resource_admission = strict_resource_admission
         try:
             import whisperx  # type: ignore
         except Exception as exc:
@@ -160,9 +168,7 @@ class WhisperXAligner:
                 backend="whisperx-alignment",
                 identity=(normalized_language, self.device),
                 device=self.device,
-                estimated_mb=(
-                    self._estimated_vram_mb if self.device == "cuda" else 0
-                ),
+                estimated_mb=self._estimated_vram_mb,
                 public_identity={
                     "language": normalized_language,
                     "device": self.device,
@@ -174,6 +180,8 @@ class WhisperXAligner:
             )
             try:
                 model, metadata = lease.value
+                if self._allocation_check is not None:
+                    self._allocation_check()
                 with heavy_allocation_guard(self.logger, reason="run whisperx alignment"):
                     aligned_payload = self._whisperx.align(
                         whisperx_segments,
@@ -200,7 +208,15 @@ class WhisperXAligner:
                 **assignment_stats.to_dict(),
             }
             return updated, report
+        except (
+            ResourceUnavailableError,
+            PipelineCancelledError,
+            PipelineOwnershipLostError,
+        ):
+            raise
         except Exception as exc:
+            if isinstance(exc, ModelAdmissionError) and self._strict_resource_admission:
+                raise
             report.status = "failed"
             report.error = str(exc)
             report.processing_seconds = time.perf_counter() - started

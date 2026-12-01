@@ -14,31 +14,42 @@ concurrency:
 
 jobs:
   quality:
-    name: Python 3.12 / ${{ matrix.os }}
+    name: Python ${{ matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
+        python: ["3.12", "3.13"]
         os:
           - ubuntu-latest
           - windows-latest
 
     steps:
       - name: Check out clean source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements-test.txt
 
       - name: Install lightweight test dependencies
         run: python -m pip install -r requirements-test.txt
+
+      - name: Install lightweight neural contract dependencies
+        # No model weights or GPU are needed for the real ONNX/decoder probes.
+        # Read the exact production pins rather than maintaining a second copy.
+        run: >-
+          python -c "import pathlib, subprocess, sys;
+          pins = [line.strip() for line in pathlib.Path('requirements.txt').read_text().splitlines()
+          if line.startswith(('faster-whisper==', 'av=='))];
+          assert len(pins) == 2, pins;
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', *pins])"
 
       - name: Compile Python sources
         run: python -m compileall -q app tests scripts

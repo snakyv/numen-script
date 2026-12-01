@@ -10,7 +10,9 @@ from app.core.asr_orchestrator import ASROrchestrator
 from app.core.hallucination_guard import calibrate_cpu_hallucination_flags
 from app.core.micro_rescue import MicroRescueController
 from app.core.models import AudioPreparationReport, PipelineStageTimings, TranscriptSegment
+from app.core.resource_contract import ResourceUnavailableError
 from app.export.exporters import export_txt, export_txt_with_timestamps
+from app.media.audio_source import Pcm16AudioSource
 from app.media.decoder import (
     DecodedAudioBuffer,
     decode_audio_for_slicing,
@@ -246,12 +248,60 @@ class TranscriptionRepairExecutor:
             and total_chunks > 0
         )
         cpu_audio_buffer_enabled = bool(cpu_fast is not None and cpu_fast.enabled and total_chunks > 0)
-        if realtime_in_memory_enabled or cpu_audio_buffer_enabled:
+        contract = getattr(transcriber.execution_plan, "resource_contract", None)
+        bounded_audio_enabled = bool(contract is not None and contract.enforced and total_chunks > 0)
+        if bounded_audio_enabled:
+            sample_rate = transcriber.execution_plan.preparation.target_sample_rate
+            if any(
+                chunk.duration * sample_rate > contract.max_audio_slice_samples + 0.5
+                for chunk in chunk_plan
+            ):
+                raise ResourceUnavailableError(
+                    "A planned chunk exceeds EXECUTION_AUDIO_MAX_SLICE_SECONDS. "
+                    "Choose an explicit shorter chunk plan; decoding will not be silently changed."
+                )
+        assessor = getattr(transcriber, "_assess_resources", None)
+        if callable(assessor) and total_chunks:
+            peak_samples = (
+                min(
+                    round(transcription_duration * transcriber.execution_plan.preparation.target_sample_rate),
+                    contract.max_audio_slice_samples,
+                )
+                if bounded_audio_enabled
+                else round(transcription_duration * transcriber.execution_plan.preparation.target_sample_rate)
+                if realtime_in_memory_enabled or cpu_audio_buffer_enabled
+                else round(max(chunk.duration for chunk in chunk_plan) * transcriber.execution_plan.preparation.target_sample_rate)
+            )
+            assessor(
+                "repair_workspace",
+                incremental_ram_bytes=512 * 1024**2 + peak_samples * 6,
+                additional_disk_bytes=(
+                    peak_samples * 2 if transcriber.execution_plan.model.engine == "batched" else 0
+                ),
+                directory=temp_root,
+            )
+        if realtime_in_memory_enabled or cpu_audio_buffer_enabled or bounded_audio_enabled:
             try:
                 audio_decode_started = time.perf_counter()
                 transcriber._emit_event("audio", "Decoding transcription audio once for reusable slicing.")
                 sample_rate = transcriber.execution_plan.preparation.target_sample_rate
-                if cpu_audio_buffer_enabled and cpu_fast is not None:
+                if bounded_audio_enabled:
+                    pcm_source = Pcm16AudioSource(
+                        source_audio, max_slice_samples=contract.max_audio_slice_samples,
+                    )
+                    if pcm_source.info.sample_rate != sample_rate:
+                        raise ResourceUnavailableError(
+                            "Prepared PCM sample rate does not match the execution plan."
+                        )
+                    audio_buffer = DecodedAudioBuffer(
+                        sample_rate=pcm_source.info.sample_rate,
+                        sample_count=pcm_source.info.sample_count,
+                        storage="pcm_file",
+                        estimated_bytes=pcm_source.info.slice_buffer_peak_bytes,
+                        available_ram_before_bytes=None,
+                        pcm_source=pcm_source,
+                    )
+                elif cpu_audio_buffer_enabled and cpu_fast is not None:
                     audio_buffer = decode_audio_for_slicing(
                         source_audio,
                         sample_rate,
@@ -284,6 +334,10 @@ class TranscriptionRepairExecutor:
             except (PipelineOwnershipLostError, PipelineCancelledError):
                 raise
             except Exception as exc:
+                if bounded_audio_enabled:
+                    raise ResourceUnavailableError(
+                        "Bounded audio access failed; full-file decoding is not permitted."
+                    ) from exc
                 audio_buffer = None
                 cpu_fast_path_report["audio_buffer"] = {
                     "enabled": False,
@@ -347,7 +401,7 @@ class TranscriptionRepairExecutor:
                     if language:
                         first_language = language
                         first_language_probability = probability
-                except (PipelineOwnershipLostError, PipelineCancelledError):
+                except (PipelineOwnershipLostError, PipelineCancelledError, ResourceUnavailableError):
                     raise
                 except Exception as exc:
                     probe_report["fallback_reason"] = type(exc).__name__
@@ -380,7 +434,10 @@ class TranscriptionRepairExecutor:
             store.save(manifest)
 
             try:
-                if audio_buffer is not None:
+                if audio_buffer is not None and (
+                    not bounded_audio_enabled
+                    or transcriber.execution_plan.model.engine == "standard"
+                ):
                     chunk_input = audio_buffer.slice(
                         start_seconds=chunk.start,
                         duration_seconds=chunk.duration,

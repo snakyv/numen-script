@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from app.core.resource_contract import RESOURCE_CONTRACT_VERSION, ExecutionResourceContract
 from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.hashing import hash_mapping
 from app.planning.intent import TranscriptionIntent
@@ -67,6 +68,17 @@ def execution_plan_from_dict(
         if isinstance(cpu_fast_payload, Mapping)
         else None
     )
+    contract_payload = payload.get("resource_contract")
+    resource_contract = None
+    if contract_payload is not None:
+        if not isinstance(contract_payload, Mapping):
+            raise ExecutionPlanIntegrityError("Resource contract must be an object.")
+        contract_values = dict(contract_payload)
+        if contract_values.pop("version", None) != RESOURCE_CONTRACT_VERSION:
+            raise ExecutionPlanIntegrityError("Unsupported resource contract version.")
+        resource_contract = ExecutionResourceContract(**contract_values)
+    if str(payload["plan_version"]) == "7" and resource_contract is None:
+        raise ExecutionPlanIntegrityError("Version 7 execution plans require a resource contract.")
 
     plan = ResolvedExecutionPlan(
         plan_version=str(payload["plan_version"]),
@@ -86,6 +98,7 @@ def execution_plan_from_dict(
         warnings=tuple(str(item) for item in payload.get("warnings", ())),
         cpu_fast_path=cpu_fast_path,
         resource_admission=resource_admission,
+        resource_contract=resource_contract,
         plan_hash=str(payload.get("plan_hash", "")),
     )
     if verify_hash:

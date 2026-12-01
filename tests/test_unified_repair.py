@@ -596,8 +596,8 @@ def test_repair_evaluation_metrics_measure_quality_and_cost() -> None:
 
 def test_repair_plan_is_frozen_and_versions_are_advanced(tmp_path: Path) -> None:
     plan = _planning(tmp_path).plan
-    assert plan.plan_version == "6"
-    assert plan.planner_version == "execution-planner-v6"
+    assert plan.plan_version == "7"
+    assert plan.planner_version == "execution-planner-v7"
     assert plan.repair.repair_policy_version == "repair-policy-v3"
     assert plan.repair.max_total_repair_attempts == (
         plan.repair.max_chunk_retries_per_job

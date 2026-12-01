@@ -150,6 +150,7 @@ class SegmentationExecutor:
     ) -> SegmentationArtifact:
         import time
 
+        from app.media.audio_source import Pcm16AudioSource
         from app.media.chunker import build_chunk_plan, build_smart_chunk_plan
         from app.planning.hashing import hash_mapping
         from app.segmentation import SegmentationReport, resolve_segmentation_owner
@@ -164,16 +165,39 @@ class SegmentationExecutor:
         segmentation_warnings: list[str] = []
 
         vad_started = time.perf_counter()
+        contract = getattr(transcriber.execution_plan, "resource_contract", None)
+        audio_source = None
+        if contract is not None and contract.enforced and planned_owner is SegmentationOwner.EXTERNAL_VAD:
+            audio_source = Pcm16AudioSource(
+                source_audio, max_slice_samples=contract.max_audio_slice_samples,
+            )
+        resource_assessor = getattr(transcriber, "_assess_resources", None)
+        if callable(resource_assessor) and planned_owner is SegmentationOwner.EXTERNAL_VAD:
+            waveform_bytes = (
+                min(contract.max_audio_slice_samples, 512 * 256) * 12
+                if audio_source is not None
+                else int(transcription_duration * transcriber.execution_plan.preparation.target_sample_rate * 6)
+            )
+            resource_assessor("segmentation", incremental_ram_bytes=128 * 1024**2 + waveform_bytes)
         if planned_owner is SegmentationOwner.EXTERNAL_VAD:
             transcriber._emit_event("vad", "Starting exclusive external VAD speech-window detection.")
         else:
             transcriber._emit_event("vad", f"External VAD skipped; owner={planned_owner.value}.")
+        bounded_kwargs = (
+            {
+                "audio_source": audio_source,
+                "check_active": lambda: transcriber._check_active("streaming_vad_batch"),
+            }
+            if audio_source is not None
+            else {}
+        )
         speech_plan = detect_speech_window_plan(
             source_audio,
             transcriber.runtime,
             transcriber.execution_plan.preparation.target_sample_rate,
             total_duration_seconds=transcription_duration,
             enabled=planned_owner is SegmentationOwner.EXTERNAL_VAD,
+            **bounded_kwargs,
         )
         vad_seconds = time.perf_counter() - vad_started
 

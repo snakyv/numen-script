@@ -76,7 +76,10 @@ def _cuda_memory_from_nvidia_smi() -> tuple[str | None, int | None, int | None]:
     ]
 
     try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        completed = subprocess.run(
+            command, check=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=5.0,
+        )
     except Exception:
         return None, None, None
 
@@ -95,35 +98,9 @@ def _cuda_memory_from_nvidia_smi() -> tuple[str | None, int | None, int | None]:
 
 
 def _available_ram_bytes() -> int | None:
-    if os.name == "nt":
-        try:
-            import ctypes
+    from app.core.memory_capacity import probe_memory_capacity
 
-            class MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            status = MemoryStatusEx()
-            status.dwLength = ctypes.sizeof(MemoryStatusEx)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
-                return int(status.ullAvailPhys)
-        except Exception:
-            return None
-        return None
-
-    try:
-        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_AVPHYS_PAGES"))
-    except (AttributeError, OSError, TypeError, ValueError):
-        return None
+    return probe_memory_capacity().available_bytes
 
 
 def detect_runtime_resources(logger: logging.Logger | None = None) -> HardwareResources:

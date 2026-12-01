@@ -7,6 +7,7 @@ from typing import Any
 
 from app.asr.model_manager import build_asr_engine, get_global_model_manager
 from app.core.config import AppConfig, TranscriptionStrategy
+from app.core.exceptions import MediaError
 from app.core.experiments import EvaluationControls
 from app.core.models import (
     ASRDecodeOptions,
@@ -16,6 +17,7 @@ from app.core.models import (
     TranscriptResult,
     TranscriptSegment,
 )
+from app.core.resource_contract import StageRequirements, capture_resource_snapshot
 from app.core.runtime import detect_runtime_resources, resolve_runtime_settings
 from app.media.decoder import (
     extract_audio_chunk,
@@ -23,7 +25,7 @@ from app.media.decoder import (
     remove_file_silent,
 )
 from app.media.file_utils import ensure_directory
-from app.media.preprocessor import prepare_audio_for_transcription
+from app.media.preprocessor import is_canonical_pcm16_wav, prepare_audio_for_transcription
 from app.ml.residency import get_global_model_residency
 from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 from app.pipeline.recovery import RecoveryReport, RecoverySource
@@ -56,11 +58,13 @@ class LocalTranscriber:
         recovery_source: RecoverySource | None = None,
         recovery_callback: Callable[[RecoveryReport], None] | None = None,
         evaluation_controls: EvaluationControls | None = None,
+        stage_callback: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config = config
         self.config.validate()
         self.logger = logger
         self.event_callback = event_callback
+        self.stage_callback = stage_callback
         self.plan_callback = plan_callback
         self.execution_id = execution_id
         self.job_id = job_id
@@ -78,6 +82,32 @@ class LocalTranscriber:
         self.execution_plan: ResolvedExecutionPlan | None = None
         self.execution_deviations: list[ExecutionDeviation] = []
         self.repair_coordinator: RepairCoordinator | None = None
+        self.resource_evidence: list[dict[str, Any]] = []
+
+    def _assess_resources(
+        self,
+        stage_id: str,
+        *,
+        incremental_ram_bytes: int,
+        additional_disk_bytes: int = 0,
+        directory: Path | None = None,
+    ) -> None:
+        plan = self.execution_plan
+        contract = None if plan is None else plan.resource_contract
+        if contract is None or contract.mode == "off":
+            return
+        self._check_active(f"resource_admission:{stage_id}")
+        decision = contract.assess(
+            StageRequirements(stage_id, incremental_ram_bytes, additional_disk_bytes),
+            capture_resource_snapshot(directory or self.config.output_dir),
+        )
+        self.resource_evidence.append(decision.to_dict())
+        self._emit_event(
+            "resource_admission",
+            f"{stage_id}: {decision.status.value} ({contract.mode}).",
+        )
+        if contract.enforced:
+            decision.require_admitted()
 
     def _check_active(self, boundary: str) -> None:
         """Fence durable work before any externally visible commit boundary."""
@@ -85,6 +115,53 @@ class LocalTranscriber:
         self._check_ownership(boundary)
         if self.cancellation_check is not None and self.cancellation_check():
             raise PipelineCancelledError(f"Transcription was cancelled at {boundary}.")
+
+    def _assess_enrichment_resources(
+        self, source_audio: Path, stage_id: str, *, minimum_sample_rate: int = 16000,
+        directory: Path | None = None, whole_file_disk: bool = False,
+    ) -> None:
+        """Admit whole-file optional backends after their model lease is acquired.
+
+        These backends are NOT window-safe: speaker identities and alignment
+        semantics must not be changed by independently processing arbitrary slices.
+        Native working memory remains an estimate, not a hard RSS guarantee.
+        """
+        import math
+        import tempfile
+
+        from app.core.resource_contract import ResourceUnavailableError
+        from app.media.probe import inspect_media
+
+        contract = None if self.execution_plan is None else self.execution_plan.resource_contract
+        if contract is None or contract.mode == "off":
+            return
+        try:
+            payload = inspect_media(source_audio)
+            duration = float(payload["format"]["duration"])
+            streams = [
+                stream for stream in payload["streams"] if stream.get("codec_type") == "audio"
+            ]
+            sample_rate = max(minimum_sample_rate, int(streams[0]["sample_rate"]))
+            channels = max(1, int(streams[0]["channels"]))
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError("invalid audio duration")
+            samples = math.ceil(duration * sample_rate * channels)
+        except Exception as exc:
+            if contract.enforced:
+                raise ResourceUnavailableError(
+                    f"{stage_id}: cannot establish a whole-file allocation estimate."
+                ) from exc
+            self.resource_evidence.append({
+                "stage_id": stage_id, "status": "unknown",
+                "reason": "whole_file_allocation_estimate_unavailable",
+            })
+            self._emit_event("resource_admission", f"{stage_id}: unknown (shadow).")
+            return
+        self._assess_resources(
+            stage_id, incremental_ram_bytes=512 * 1024**2 + samples * 24,
+            additional_disk_bytes=(samples * 8 if whole_file_disk else math.ceil(duration * 16000) * 2) + 4096,
+            directory=directory or Path(tempfile.gettempdir()),
+        )
 
     def _check_ownership(self, boundary: str) -> None:
         """Check only the lease fence, including while handling cancellation."""
@@ -361,6 +438,7 @@ class LocalTranscriber:
             "language_window_min_probability": self.config.language_window_min_probability,
             "model_cache_max_items": self.config.model_cache_max_items,
             "model_residency": get_global_model_residency().snapshot().to_dict(),
+            "execution_resource_evidence": list(self.resource_evidence),
             "confidence_retry": self.config.confidence_retry,
             "speech_windows_total": speech_windows_total,
             "speech_duration_after_vad_total_seconds": round(speech_duration_total, 3),
@@ -493,17 +571,47 @@ class LocalTranscriber:
         if self.execution_plan is None:
             raise RuntimeError("Execution plan is required before audio preparation.")
         preparation = self.execution_plan.preparation
+        contract = self.execution_plan.resource_contract
+        require_pcm = bool(contract is not None and contract.enforced)
 
         if not preparation.smart_audio_prep:
+            technical_decode = require_pcm and not is_canonical_pcm16_wav(
+                input_file, sample_rate=preparation.target_sample_rate,
+            )
             report = prepare_audio_for_transcription(
                 input_file,
                 media_dir,
                 sample_rate=preparation.target_sample_rate,
-                enabled=False,
+                enabled=technical_decode,
+                normalize_audio=False,
                 create_browser_preview=False,
                 source_quality=audio_quality,
             )
+            if technical_decode:
+                if not report.used_for_transcription or not report.prepared_audio_path:
+                    raise MediaError("Required PCM16 preparation failed; original compressed media will not be used.")
+                prepared = Path(report.prepared_audio_path)
+                if not is_canonical_pcm16_wav(prepared, sample_rate=preparation.target_sample_rate):
+                    raise MediaError("Audio preparation did not produce the required mono PCM16 sample rate.")
+                return prepared, report
             return input_file, report
+
+        neural_kwargs = {}
+        if contract is not None and contract.mode != "off":
+            def neural_allocation_check(phase: str, sample_rate: int) -> None:
+                if phase == "waveform":
+                    self._assess_enrichment_resources(
+                        input_file, "neural_preparation_waveform",
+                        minimum_sample_rate=sample_rate, directory=media_dir, whole_file_disk=True,
+                    )
+                else:
+                    self._assess_resources(
+                        f"neural_preparation_{phase}",
+                        incremental_ram_bytes=512 * 1024**2,
+                        directory=media_dir,
+                    )
+            neural_kwargs["allocation_check"] = neural_allocation_check
+            neural_kwargs["strict_resource_admission"] = contract.enforced
 
         report = prepare_audio_for_transcription(
             input_file,
@@ -511,19 +619,24 @@ class LocalTranscriber:
             sample_rate=preparation.target_sample_rate,
             enabled=True,
             audio_enhance=preparation.noise_reduction,
-            normalize_audio=True if not preparation.noise_reduction else preparation.normalize_audio,
+            normalize_audio=preparation.normalize_audio,
             remove_silence=preparation.remove_silence,
             neural_audio_enhance=preparation.neural_noise_reduction,
             audio_forensics_backend=preparation.forensics_backend,
             create_browser_preview=preparation.create_browser_preview,
             source_quality=audio_quality,
+            **neural_kwargs,
         )
 
         if report.used_for_transcription and report.prepared_audio_path:
             prepared = Path(report.prepared_audio_path)
+            if require_pcm and not is_canonical_pcm16_wav(prepared, sample_rate=preparation.target_sample_rate):
+                raise MediaError("Audio preparation did not produce the required mono PCM16 sample rate.")
             self.logger.info("Prepared audio: %s", prepared.name if self.config.privacy_mode else prepared)
             return prepared, report
 
+        if require_pcm:
+            raise MediaError("Required PCM16 preparation failed; original media will not be used.")
         if report.error:
             self.logger.warning("Audio preparation failed, using original media: %s", report.error)
 

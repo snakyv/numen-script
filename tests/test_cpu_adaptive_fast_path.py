@@ -117,7 +117,7 @@ def test_cpu_fast_path_is_explicitly_planned_and_hash_stable(tmp_path: Path) -> 
     planning = _planning(tmp_path)
     cpu_fast = planning.plan.cpu_fast_path
 
-    assert planning.plan.plan_version == "6"
+    assert planning.plan.plan_version == "7"
     assert cpu_fast is not None and cpu_fast.enabled is True
     assert cpu_fast.primary_beam_size == 1
     assert cpu_fast.retry_beam_size == 5

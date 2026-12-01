@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,57 @@ def test_stage_executor_checks_cancellation_before_execution(tmp_path: Path) -> 
     with pytest.raises(PipelineCancelledError):
         executor.run(_CountingStage(calls), 1)
     assert calls == []
+
+
+def test_typed_boundaries_include_verified_cache_reuse(tmp_path: Path) -> None:
+    calls: list[int] = []
+    boundaries: list[tuple[str, str]] = []
+    context = replace(
+        _context(tmp_path, execution_id="boundaries"),
+        stage_callback=lambda stage, state: boundaries.append((stage, state)),
+    )
+    executor = PipelineExecutor(
+        context=context, manifest_path=tmp_path / "pipeline_manifest.json",
+        artifacts_directory=tmp_path / "pipeline_artifacts", input_fingerprint="input-v1",
+    )
+    executor.run(_CountingStage(calls), 2)
+    executor.run(_CountingStage(calls), 2)
+    assert boundaries == [
+        ("counting", "started"), ("counting", "finished"),
+        ("counting", "started"), ("counting", "reused"),
+    ]
+    assert calls == [2]
+
+
+def test_inline_deadline_rejects_result_before_cache_artifact_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.core.resource_contract import ExecutionResourceContract, ResourceUnavailableError
+
+    now = [0.0]
+    monkeypatch.setattr("app.pipeline.executor.time.monotonic", lambda: now[0])
+
+    class SlowStage(_CountingStage):
+        def execute(self, context: PipelineContext, stage_input: int) -> int:
+            now[0] = 11.0
+            return super().execute(context, stage_input)
+
+    plan = SimpleNamespace(
+        plan_hash="test", plan_version="7",
+        resource_contract=ExecutionResourceContract(0, 0, 16000, 10, "enforce"),
+    )
+    executor = PipelineExecutor(
+        context=_context(tmp_path, execution_id="deadline").with_plan(plan),
+        manifest_path=tmp_path / "pipeline_manifest.json",
+        artifacts_directory=tmp_path / "pipeline_artifacts", input_fingerprint="input-v1",
+    )
+    with pytest.raises(ResourceUnavailableError, match="deadline"):
+        executor.run(SlowStage([]), 2)
+    assert list((tmp_path / "pipeline_artifacts").iterdir()) == []
+    manifest = json.loads((tmp_path / "pipeline_manifest.json").read_text())
+    assert manifest["stages"]["counting"]["status"] == "failed"
 
 
 def test_pipeline_graph_rejects_cycles() -> None:
@@ -284,7 +336,7 @@ def test_stage_can_opt_out_of_full_plan_hash_invalidation(tmp_path: Path) -> Non
 
     calls: list[int] = []
     first_context = _context(tmp_path, execution_id="plan-a")
-    first_context = first_context.with_plan(SimpleNamespace(plan_hash="a", plan_version="1"))  # type: ignore[arg-type]
+    first_context = first_context.with_plan(SimpleNamespace(plan_hash="a", plan_version="1", resource_contract=None))  # type: ignore[arg-type]
     first = PipelineExecutor(
         context=first_context,
         manifest_path=tmp_path / "pipeline_manifest.json",
@@ -294,7 +346,7 @@ def test_stage_can_opt_out_of_full_plan_hash_invalidation(tmp_path: Path) -> Non
     first.run(_PlanIndependentStage(calls), 7)
 
     second_context = _context(tmp_path, execution_id="plan-b")
-    second_context = second_context.with_plan(SimpleNamespace(plan_hash="b", plan_version="2"))  # type: ignore[arg-type]
+    second_context = second_context.with_plan(SimpleNamespace(plan_hash="b", plan_version="2", resource_contract=None))  # type: ignore[arg-type]
     second = PipelineExecutor(
         context=second_context,
         manifest_path=tmp_path / "pipeline_manifest.json",

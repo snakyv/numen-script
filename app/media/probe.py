@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -78,13 +79,16 @@ def run_command(
 
 def get_media_duration_seconds(input_path: Path) -> float:
     command = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(input_path)]
-    result = run_command(command)
+    result = run_command(command, timeout_seconds=30.0)
     try:
         payload = json.loads(result.stdout)
         raw = payload.get("format", {}).get("duration")
         if raw is None:
             raise ValueError("duration is missing")
-        return float(raw)
+        duration = float(raw)
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("duration must be positive and finite")
+        return duration
     except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise MediaError(f"Не удалось определить длительность файла: {input_path}") from exc
 
@@ -100,7 +104,7 @@ def inspect_media(input_path: Path) -> dict[str, Any]:
         "json",
         str(input_path),
     ]
-    result = run_command(command)
+    result = run_command(command, timeout_seconds=30.0)
     return json.loads(result.stdout)
 
 

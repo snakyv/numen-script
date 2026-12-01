@@ -96,7 +96,16 @@ class AlignmentExecutor:
         started = time.perf_counter()
         transcriber._emit_event("alignment", "Starting WhisperX word alignment.")
         try:
-            aligner = WhisperXAligner(device=transcriber.runtime.device, logger=transcriber.logger)
+            kwargs = {}
+            contract = transcriber.execution_plan.resource_contract
+            if contract is not None and contract.mode != "off":
+                kwargs["allocation_check"] = lambda: transcriber._assess_enrichment_resources(
+                    source_audio, "alignment"
+                )
+                kwargs["strict_resource_admission"] = contract.enforced
+            aligner = WhisperXAligner(
+                device=transcriber.runtime.device, logger=transcriber.logger, **kwargs
+            )
             aligned, report_obj = aligner.align(
                 source_audio,
                 source_segments,

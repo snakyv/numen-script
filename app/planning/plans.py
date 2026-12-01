@@ -3,12 +3,13 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from app.core.resource_contract import ExecutionResourceContract
 from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.intent import TranscriptionIntent
 from app.segmentation.contracts import SegmentationOwner
 
-PLAN_VERSION = "6"
-PLANNER_VERSION = "execution-planner-v6"
+PLAN_VERSION = "7"
+PLANNER_VERSION = "execution-planner-v7"
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,10 +216,18 @@ class ResolvedExecutionPlan:
     warnings: tuple[str, ...]
     cpu_fast_path: CpuFastPathPlan | None = None
     resource_admission: ResourceAdmissionPlan | None = None
+    resource_contract: ExecutionResourceContract | None = None
     plan_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        # Older plans did not contain this field. Preserve their exact hash
+        # projection when reading them; never silently rewrite old checkpoints.
+        if self.resource_contract is None:
+            payload.pop("resource_contract")
+        else:
+            payload["resource_contract"] = self.resource_contract.to_dict()
+        return payload
 
     def without_hash(self) -> dict[str, Any]:
         payload = self.to_dict()

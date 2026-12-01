@@ -425,8 +425,8 @@ def test_worker_persists_plan_before_completing_run(
     completed = repository.get("worker-plan-job")
     assert completed is not None and completed.status == "completed"
     run = repository.list_runs(completed.id)[0]
-    assert run.plan_version == "6"
-    assert run.planner_version == "execution-planner-v6"
+    assert run.plan_version == "7"
+    assert run.planner_version == "execution-planner-v7"
     assert run.plan_hash is not None
     assert run.input_fingerprint is not None
     assert run.execution_plan_artifact_id is not None

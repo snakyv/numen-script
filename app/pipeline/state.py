@@ -52,6 +52,8 @@ class PipelineManifestStore:
                     existing["run_started_at_utc"] = _now()
                     existing["run_sequence"] = int(existing.get("run_sequence", 0) or 0) + 1
                     existing["last_error"] = None
+                    existing.pop("completed_at_utc", None)
+                    existing["progress"] = payload["progress"]
                     self.save(existing)
                     return existing
                 recovery = {
@@ -91,6 +93,11 @@ class PipelineManifestStore:
             "stages": {},
             "lineage": [],
             "last_error": None,
+            "progress": {
+                "current_stage": "preparing", "stage_label": "Preparing",
+                "state": "running", "stage_progress": 0.0,
+                "overall_progress": 0.0, "reused": False,
+            },
         }
 
     def save(self, payload: dict[str, Any]) -> None:

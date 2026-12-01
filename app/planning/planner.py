@@ -7,6 +7,7 @@ from app.asr.resource_policy import ResourceAdmissionPolicy, apply_resource_runt
 from app.core.config import AppConfig, TranscriptionStrategy
 from app.core.models import AudioQualityReport, HardwareResources, RuntimeSettings
 from app.core.profile_selector import AdaptiveProfileSelector
+from app.core.resource_contract import ExecutionResourceContract
 from app.core.runtime import resolve_runtime_settings
 from app.planning.facts import AudioFacts, HardwareFacts
 from app.planning.hashing import fingerprint_file, hash_mapping
@@ -317,6 +318,16 @@ class ExecutionPlanner:
                 free_vram_mb=resource_decision.free_vram_mb,
                 estimated_required_vram_mb=resource_decision.estimate.required_vram_mb,
                 reasons=resource_decision.reasons,
+            ),
+            resource_contract=ExecutionResourceContract(
+                reserve_ram_bytes=effective_config.execution_ram_reserve_mb * 1024**2,
+                reserve_disk_bytes=effective_config.execution_disk_reserve_mb * 1024**2,
+                max_audio_slice_samples=round(
+                    effective_config.execution_audio_max_slice_seconds
+                    * effective_config.sample_rate
+                ),
+                stage_deadline_seconds=effective_config.execution_stage_deadline_seconds,
+                mode=effective_config.execution_resource_mode,
             ),
         )
         validation = validate_execution_plan(candidate)

@@ -274,14 +274,18 @@ class ModelResidencyManager:
         max_cuda_items: int = 1,
         reserve_mb: int = 512,
         memory_probe: _MemoryProbe | None = None,
+        cpu_reserve_mb: int | None = None,
+        host_memory_probe: Callable[[], int | None] | None = None,
         cuda_guard: CudaProcessGuard | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.max_cpu_items = max(1, int(max_cpu_items))
         self.max_cuda_items = max(1, int(max_cuda_items))
         self.reserve_mb = max(0, int(reserve_mb))
+        self.cpu_reserve_mb = cpu_reserve_mb
         self.logger = logger or logging.getLogger(__name__)
         self._memory_probe = memory_probe or _free_cuda_memory_mb
+        self._host_memory_probe = host_memory_probe or _free_host_memory_mb
         self._cuda_guard = cuda_guard
         self._lock = threading.RLock()
         self._snapshot_lock = threading.Lock()
@@ -306,12 +310,14 @@ class ModelResidencyManager:
         max_cpu_items: int,
         max_cuda_items: int = 1,
         reserve_mb: int,
+        cpu_reserve_mb: int | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         with self._lock:
             self.max_cpu_items = max(1, int(max_cpu_items))
             self.max_cuda_items = max(1, int(max_cuda_items))
             self.reserve_mb = max(0, int(reserve_mb))
+            self.cpu_reserve_mb = cpu_reserve_mb
             if logger is not None:
                 self.logger = logger
             self._enforce_capacity_locked()
@@ -487,6 +493,28 @@ class ModelResidencyManager:
                     raise ModelAdmissionError(
                         "All CPU model slots are active; another model cannot be loaded safely."
                     )
+            if self.cpu_reserve_mb is not None:
+                if spec.estimated_mb <= 0:
+                    raise ModelAdmissionError("CPU model memory estimate is unknown.")
+                required_mb = spec.estimated_mb + max(0, self.cpu_reserve_mb)
+                while True:
+                    try:
+                        free_mb = self._host_memory_probe()
+                    except Exception:
+                        free_mb = None
+                    if (
+                        isinstance(free_mb, bool)
+                        or not isinstance(free_mb, int)
+                        or free_mb < 0
+                    ):
+                        raise ModelAdmissionError("Available host RAM could not be measured.")
+                    if free_mb >= required_mb:
+                        break
+                    if not self._evict_oldest_idle_locked(cuda=False, reason="cpu_ram_budget"):
+                        raise ModelAdmissionError(
+                            f"Cannot load CPU model: required={required_mb} MB, "
+                            f"available={free_mb} MB. Choose an explicitly smaller runtime."
+                        )
             return
 
         if self._cuda_guard is not None:
@@ -640,6 +668,7 @@ def configure_global_model_residency(
     reserve_mb: int,
     gpu_lock_enabled: bool,
     gpu_lock_timeout_seconds: float,
+    cpu_reserve_mb: int | None = None,
     logger: logging.Logger | None = None,
 ) -> ModelResidencyManager:
     _GLOBAL_CUDA_GUARD.configure(
@@ -650,9 +679,17 @@ def configure_global_model_residency(
         max_cpu_items=max_cpu_items,
         max_cuda_items=1,
         reserve_mb=reserve_mb,
+        cpu_reserve_mb=cpu_reserve_mb,
         logger=logger,
     )
     return _GLOBAL_RESIDENCY
+
+
+def _free_host_memory_mb() -> int | None:
+    from app.core.memory_capacity import probe_memory_capacity
+
+    available = probe_memory_capacity().available_bytes
+    return None if available is None else available // (1024 * 1024)
 
 
 def get_global_model_residency() -> ModelResidencyManager:

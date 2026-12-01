@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import warnings
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,11 +65,13 @@ class PyannoteDiarizer:
         device: str = "cpu",
         residency_manager: ModelResidencyManager | None = None,
         estimated_vram_mb: int = PYANNOTE_DIARIZATION_ESTIMATED_MB,
+        allocation_check: Callable[[], None] | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger(__name__)
         self.device = "cuda" if str(device).startswith("cuda") else "cpu"
         self._residency = residency_manager or get_global_model_residency()
         self._estimated_vram_mb = max(0, int(estimated_vram_mb))
+        self._allocation_check = allocation_check
         self._prepare_quiet_runtime()
 
         if not hf_token:
@@ -203,7 +206,7 @@ class PyannoteDiarizer:
             backend="pyannote-diarization",
             identity=(self._token_key, self.device, self.MODEL_IDS),
             device=self.device,
-            estimated_mb=(self._estimated_vram_mb if self.device == "cuda" else 0),
+            estimated_mb=self._estimated_vram_mb,
             public_identity={
                 "model": self.MODEL_IDS[0],
                 "device": self.device,
@@ -214,6 +217,8 @@ class PyannoteDiarizer:
             loader=self._load_resident_pipeline,
         )
         try:
+            if self._allocation_check is not None:
+                self._allocation_check()
             diarization_output = self._run_pipeline(audio_path, kwargs, lease.value)
         finally:
             lease.release()

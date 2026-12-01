@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
@@ -500,6 +501,12 @@ class AppConfig:
     cpu_fast_max_in_memory_mb: int = 256
     cpu_fast_min_free_ram_mb: int = 1536
     cpu_fast_hallucination_rescue_enabled: bool = True
+    # Shadow admission records evidence without changing decoding/quality.
+    execution_resource_mode: str = "shadow"
+    execution_ram_reserve_mb: int = 1536
+    execution_disk_reserve_mb: int = 512
+    execution_audio_max_slice_seconds: float = 600.0
+    execution_stage_deadline_seconds: float = 86400.0
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -709,6 +716,11 @@ class AppConfig:
                 "CPU_FAST_HALLUCINATION_RESCUE_ENABLED",
                 True,
             ),
+            execution_resource_mode=_env_str("EXECUTION_RESOURCE_MODE", "shadow").lower(),
+            execution_ram_reserve_mb=_env_int("EXECUTION_RAM_RESERVE_MB", 1536),
+            execution_disk_reserve_mb=_env_int("EXECUTION_DISK_RESERVE_MB", 512),
+            execution_audio_max_slice_seconds=_env_float("EXECUTION_AUDIO_MAX_SLICE_SECONDS", 600.0),
+            execution_stage_deadline_seconds=_env_float("EXECUTION_STAGE_DEADLINE_SECONDS", 86400.0),
         )
 
     def merged_with_namespace(self, args: argparse.Namespace) -> AppConfig:
@@ -983,6 +995,24 @@ class AppConfig:
             raise ValueError("CPU_FAST_MAX_IN_MEMORY_MB must be >= 16.")
         if self.cpu_fast_min_free_ram_mb < 256:
             raise ValueError("CPU_FAST_MIN_FREE_RAM_MB must be >= 256.")
+        if self.execution_resource_mode not in {"off", "shadow", "enforce"}:
+            raise ValueError("EXECUTION_RESOURCE_MODE must be off, shadow or enforce.")
+        for name in ("execution_ram_reserve_mb", "execution_disk_reserve_mb"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name.upper()} must be a non-negative integer.")
+        for name, maximum in (
+            ("execution_audio_max_slice_seconds", 3600.0),
+            ("execution_stage_deadline_seconds", 604800.0),
+        ):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or not 1.0 <= value <= maximum
+            ):
+                raise ValueError(f"{name.upper()} must be finite and in range [1, {maximum}].")
         if self.job_gc_interval_seconds < 1:
             raise ValueError("JOB_GC_INTERVAL_SECONDS must be >= 1.")
         if self.job_gc_pending_min_age_seconds < 0:

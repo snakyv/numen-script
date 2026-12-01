@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import wave
+from collections.abc import Callable
 from pathlib import Path
 
 from app.audio.forensics import ForensicsDecisionEngine
 from app.core.models import AudioPreparationReport, AudioQualityReport
+from app.core.resource_contract import ResourceUnavailableError
+from app.media.audio_source import Pcm16AudioSource
 from app.media.decoder import remove_file_silent
 from app.media.probe import run_command
+from app.pipeline.errors import PipelineCancelledError, PipelineOwnershipLostError
 
 PREVIEW_MP3_BITRATE = "128k"
 
@@ -25,15 +30,31 @@ def _filter_chain(*, audio_enhance: bool, normalize_audio: bool, remove_silence:
         filters.extend([
             "highpass=f=80",
             "lowpass=f=7800",
-            "loudnorm=I=-16:TP=-1.5:LRA=11",
         ])
-    elif normalize_audio:
+    if normalize_audio:
         filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
 
     if remove_silence:
         filters.append("silenceremove=start_periods=1:start_duration=0.4:start_threshold=-45dB")
 
     return filters
+
+
+
+def is_canonical_pcm16_wav(path: Path, *, sample_rate: int) -> bool:
+    """Header-only format check; malformed canonical WAV is never passed through."""
+    try:
+        with wave.open(str(path), "rb") as source:
+            canonical = (
+                source.getnchannels() == 1 and source.getsampwidth() == 2
+                and source.getcomptype() == "NONE" and source.getframerate() == sample_rate
+            )
+    except (wave.Error, EOFError):
+        return False
+    if canonical:
+        # Validate sample count/identity without allocating a waveform.
+        Pcm16AudioSource(path, max_slice_samples=sample_rate)
+    return canonical
 
 
 def _run_ffmpeg_to_wav(
@@ -109,6 +130,8 @@ def prepare_audio_for_transcription(
     audio_forensics_backend: str = "auto",
     create_browser_preview: bool = True,
     source_quality: AudioQualityReport | None = None,
+    allocation_check: Callable[[str, int], None] | None = None,
+    strict_resource_admission: bool = False,
 ) -> AudioPreparationReport:
     """
     Creates stable audio artifacts for ASR and the web editor.
@@ -151,7 +174,9 @@ def prepare_audio_for_transcription(
     report.filters = filters
 
     try:
-        forensics = ForensicsDecisionEngine()
+        forensics = ForensicsDecisionEngine(
+            allocation_check=allocation_check, strict_resource_admission=strict_resource_admission,
+        )
         forensics_result = forensics.run(
             input_path=input_path,
             output_path=prepared_wav,
@@ -191,8 +216,10 @@ def prepare_audio_for_transcription(
             report.browser_media_path = str(forensics_result.output_path)
             report.preview_format = "wav"
 
+    except (ResourceUnavailableError, PipelineCancelledError, PipelineOwnershipLostError):
+        raise
     except Exception as exc:
-        # Fail-safe: do not block transcription if preparation fails.
+        # Fail-safe: do not block transcription if ordinary preparation fails.
         report.error = str(exc)
         report.used_for_transcription = False
         report.prepared_audio_path = None

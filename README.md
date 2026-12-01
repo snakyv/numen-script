@@ -245,3 +245,106 @@ output/<имя_файла>_<hash>/
 - FastAPI server требует `fastapi` и `uvicorn`.
 
 Если optional-библиотека не установлена, проект не падает при импорте, а сообщает понятную ошибку при попытке использовать конкретную функцию.
+
+## Ресурсный контракт выполнения — безопасное внедрение
+
+Планы версии 7 содержат `execution-resource-contract-v1` в `resource_contract`.
+Он входит в SHA-256 плана. Планы версии 6 без нового поля по-прежнему читаются
+с исходным hash-представлением. Живые измерения RAM/диска записываются отдельно
+в `settings.execution_resource_evidence`, а не меняют идентичность плана.
+
+Режимы `.env`:
+
+```dotenv
+EXECUTION_RESOURCE_MODE=shadow
+EXECUTION_RAM_RESERVE_MB=1536
+EXECUTION_DISK_RESERVE_MB=512
+EXECUTION_AUDIO_MAX_SLICE_SECONDS=600
+EXECUTION_STAGE_DEADLINE_SECONDS=86400
+```
+
+- `off` — новые проверки исполнения отключены.
+- `shadow` (по умолчанию) — измерения и оценки без изменения существующего
+  способа декодирования; нехватка ресурса только фиксируется.
+- `enforce` — недостаточная/неизвестная ёмкость запрещает соответствующую работу.
+  Для ASR и внешнего VAD требуется подготовленный mono PCM16 WAV с частотой
+  из плана; Silero требует 16 kHz. Неподходящий источник **не** вызывает скрытый
+  возврат к полному декодированию.
+
+В `enforce` первичное ASR и micro-rescue читают ограниченные срезы подготовленного
+WAV, не держат весь float32-файл в RAM и не сохраняют открытый handle между
+чтениями. Batched ASR сохраняет файловый вход и не заменяется стандартным
+движком. Слишком длинный chunk/probe/repair-срез требует явно скорректировать
+план/лимит; модель, язык и политика сегментации автоматически не упрощаются.
+Silero сохраняет `h/c` и контекст между блоками; padding применяется только
+на финальной границе записи, как в faster-whisper 1.2.1.
+
+Допуск холодной CPU-модели проверяет доступную RAM и запас; idle LRU-модели могут
+освобождаться, активные leases не вытесняются. Тёплая модель не получает повторный
+бюджет холодной загрузки. Подготовка проверяет дополнительное место на своём
+filesystem. WhisperX/pyannote остаются whole-file: проверка waveform/workspace
+выполняется **после** получения model lease и **перед** чтением всего waveform.
+Независимая обработка окон с новыми speaker IDs намеренно не внедряется.
+
+Изолированный worker контролирует дедлайн по типизированным stage boundaries,
+не по тексту progress/heartbeat. При превышении он останавливает ML-процесс
+и наблюдавшихся native-потомков, отбрасывает результат и возвращает
+`stage_deadline_exceeded` без разрешения resource fallback. Не подтверждённая
+остановка блокирует освобождение слота. FFprobe metadata/duration имеют timeout
+30 секунд; NaN, бесконечная и неположительная длительность отклоняются.
+
+**Границы гарантии:** допуск — консервативная оценка, не резервирование памяти,
+не cgroup/Windows Job Object и не hard RSS limit. RSS чужих процессов может
+измениться после проверки. Периодический psutil-надзор не обеспечивает атомарного
+OS-containment для мгновенно отделившихся/переподчинённых потомков. Inline CLI
+проверяет дедлайн на границах, но не может прервать зависший native-call;
+для принудительной остановки нужен isolated worker. Neural audio enhancement
+и прочие native workspace всё ещё требуют отдельных нагрузочных измерений.
+
+Перед включением `enforce`: соберите `shadow`-свидетельства на целевом компьютере,
+проверьте ожидаемые профили, cold/warm ASR, repair, отмену, resume и optional
+enrichment; затем включайте режим на ограниченной группе заданий. Откат:
+вернуть `EXECUTION_RESOURCE_MODE=shadow`; миграция БД не требуется.
+
+`requirements.txt` закрепляет PyAV 18.0.0: PyAV 19 удалил аргумент
+`av.open(metadata_errors=...)`, который использует закреплённый faster-whisper
+1.2.1. Обновлять их следует совместно, с настоящим file-decoding/ASR тестом.
+
+Регрессия:
+
+```bash
+python -m compileall -q app tests scripts
+python -m ruff check app tests scripts
+python -m pytest -q -rs
+```
+
+Реальные ONNX/decoder-проверки требуют faster-whisper; лёгкое CI-окружение
+намеренно обходится без него и пропускает соответствующие тесты. Browser E2E
+можно запускать с `PLAYWRIGHT_CHROMIUM_EXECUTABLE`, указывающим локальный Chromium.
+Отсутствующие optional-зависимости/модели не считаются подтверждением neural
+production-совместимости или качества на эталонном корпусе.
+
+
+## Поставляемый source bundle
+
+Инструкции распаковки, проверки SHA-256, безопасного rollout и целевого тестирования:
+[RELEASE_NOTES.md](RELEASE_NOTES.md). Фактически выполненные проверки отделены от
+недоступных в среде в [VALIDATION_REPORT.md](VALIDATION_REPORT.md).
+
+RAM для планировщика, reusable decode и cold-model admission теперь измеряется
+одинаково; Linux cgroup v1/v2 headroom и видимые ancestor limits ограничивают host
+availability. Если cgroup budget неизвестен, `enforce` не разрешает работу на
+основании только host RAM. `doctor --json` показывает обе величины и эффективную.
+
+Для neural-подготовки добавлены отдельные проверки перед import/model/waveform.
+DeepFilterNet обрабатывает waveform с нативной частотой модели, а финальное
+приведение к ASR sample rate выполняет FFmpeg. Native OOM не превращается в
+неявный FFmpeg fallback в `enforce`. Реальные DeepFilterNet weights и GPU working
+memory остаются частью целевого чек-листа, не объявляются проверенными unit-тестами.
+
+
+## Windows smoke follow-up
+
+See `UPDATE_GUIDE.md` for terminal-status/preparation corrections and the verified
+installer with backups and rollback. The authoritative current validation report
+is `VALIDATION_REPORT.md`; target hardware/model gates remain explicit.

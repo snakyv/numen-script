@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from app.core.exceptions import ASRError
+from app.core.resource_contract import ResourceUnavailableError
 from app.ml.residency import GpuSlotUnavailableError, ModelAdmissionError
 
 
@@ -39,6 +40,12 @@ class ModelSourceUnavailableError(ModelLoadError):
 
 class ResourceConfigurationError(ASRRuntimeFailure):
     error_code = "resource_configuration_unsupported"
+
+
+class ExecutionResourceFailure(ASRRuntimeFailure):
+    """An explicit execution contract denial must never select a cheaper runtime."""
+
+    error_code = "resource_unavailable"
 
 
 class InferenceResourceExhaustedError(ASRRuntimeFailure):
@@ -88,6 +95,9 @@ def classify_asr_failure(exc: BaseException) -> ASRRuntimeFailure | None:
     """
 
     chain = tuple(_exception_chain(exc))
+    for item in chain:
+        if isinstance(item, ResourceUnavailableError):
+            return ExecutionResourceFailure(str(item))
     typed_failure: ASRRuntimeFailure | None = None
     for item in chain:
         if isinstance(item, GpuSlotUnavailableError):

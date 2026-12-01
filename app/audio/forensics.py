@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -63,10 +64,16 @@ class ForensicsDecisionEngine:
     extra work. Low-risk audio remains on deterministic FFmpeg preparation.
     """
 
-    def __init__(self, *, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self, *, logger: logging.Logger | None = None,
+        allocation_check: Callable[[str, int], None] | None = None,
+        strict_resource_admission: bool = False,
+    ) -> None:
         self.logger = logger or logging.getLogger(__name__)
         self._ffmpeg = FFmpegBackend()
-        self._deepfilter = DeepFilterBackend()
+        self._deepfilter = DeepFilterBackend(
+            allocation_check=allocation_check, strict_resource_admission=strict_resource_admission,
+        )
 
     def run(
         self,
@@ -190,15 +197,6 @@ class ForensicsDecisionEngine:
                 normalized_backend,
                 "ffmpeg",
                 f"audio risk is {risk}; neural enhancement skipped",
-                True,
-                risk,
-                pre_snr,
-            )
-        if not self._deepfilter.is_available():
-            return ForensicsDecision(
-                normalized_backend,
-                "deepfilter",
-                f"audio risk is {risk}; deepfilter requested but may fallback if unavailable",
                 True,
                 risk,
                 pre_snr,

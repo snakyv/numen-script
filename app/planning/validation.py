@@ -18,6 +18,8 @@ class PlanValidationResult:
 def validate_execution_plan(plan: ResolvedExecutionPlan) -> PlanValidationResult:
     errors: list[str] = []
     warnings: list[str] = []
+    if plan.plan_version == "7" and plan.resource_contract is None:
+        errors.append("Version 7 plans require an execution resource contract.")
 
     if plan.model.device == "cuda" and not plan.hardware_facts.cuda_available:
         errors.append("CUDA execution was selected but the hardware snapshot reports no CUDA device.")

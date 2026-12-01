@@ -25,6 +25,7 @@ class PipelineContext:
     cancellation_check: Callable[[], bool] | None = None
     ownership_check: Callable[[], bool] | None = None
     event_callback: Callable[[str, str], None] | None = None
+    stage_callback: Callable[[str, str], None] | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def with_plan(self, plan: ResolvedExecutionPlan) -> PipelineContext:
@@ -50,3 +51,9 @@ class PipelineContext:
             self.event_callback(stage, message)
         except Exception:
             self.logger.debug("Pipeline stage event callback failed", exc_info=True)
+
+    def stage_boundary(self, stage_id: str, state: str) -> None:
+        # Unlike human-readable progress events, this is a control-plane signal.
+        # Failure to deliver it must not silently disable the supervisor.
+        if self.stage_callback is not None:
+            self.stage_callback(stage_id, state)
