@@ -525,6 +525,7 @@ def build_asr_engine(settings: RuntimeSettings, config: AppConfig, logger: loggi
             settings,
             cpu_threads=config.cpu_threads,
             num_workers=config.num_workers,
+            audio_sample_rate=config.sample_rate,
             logger=logger,
             model=lease.value,
             model_lease=lease,

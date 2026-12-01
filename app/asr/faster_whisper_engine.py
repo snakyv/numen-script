@@ -20,6 +20,7 @@ from app.core.models import ASRDecodeOptions, RuntimeSettings, TranscriptSegment
 from app.ml.residency import ModelLease
 
 AudioInput = Path | np.ndarray
+_DEFAULT_MODEL_SAMPLE_RATE = 16000
 
 
 class FasterWhisperEngine(ASREngine):
@@ -29,6 +30,7 @@ class FasterWhisperEngine(ASREngine):
         *,
         cpu_threads: int = 0,
         num_workers: int = 1,
+        audio_sample_rate: int = _DEFAULT_MODEL_SAMPLE_RATE,
         logger: logging.Logger | None = None,
         model: Any | None = None,
         model_lease: ModelLease[Any] | None = None,
@@ -36,6 +38,7 @@ class FasterWhisperEngine(ASREngine):
         self.settings = settings
         self.cpu_threads = cpu_threads
         self.num_workers = num_workers
+        self.audio_sample_rate = audio_sample_rate
         self.logger = logger or logging.getLogger(__name__)
         self._model_lease = model_lease
         self.model = model if model is not None else self._load_model()
@@ -155,6 +158,24 @@ class FasterWhisperEngine(ASREngine):
 
         return kwargs
 
+    def _model_audio(self, samples: np.ndarray) -> np.ndarray:
+        audio = np.ascontiguousarray(samples, dtype=np.float32)
+        feature_extractor = getattr(self.model, "feature_extractor", None)
+        model_rate = getattr(feature_extractor, "sampling_rate", _DEFAULT_MODEL_SAMPLE_RATE)
+        if self.audio_sample_rate == model_rate or audio.size == 0:
+            return audio
+
+        # faster-whisper resamples files in decode_audio, but arrays bypass it.
+        from av import AudioFrame, AudioResampler
+
+        frame = AudioFrame.from_ndarray(audio.reshape(1, -1), format="flt", layout="mono")
+        frame.sample_rate = self.audio_sample_rate
+        resampler = AudioResampler(format="flt", layout="mono", rate=model_rate)
+        frames = resampler.resample(frame) + resampler.resample(None)
+        if not frames:
+            return np.empty(0, dtype=np.float32)
+        return np.concatenate([output.to_ndarray().reshape(-1) for output in frames])
+
     def transcribe_chunk(
         self,
         chunk_input: AudioInput,
@@ -183,10 +204,7 @@ class FasterWhisperEngine(ASREngine):
                 # `slice_audio_array` normally returns a 1-D float32 view into the
                 # full decoded buffer. Keep it zero-copy unless faster-whisper
                 # genuinely needs dtype/contiguity repair.
-                audio = chunk_input
-                if audio.dtype != np.float32 or not audio.flags.c_contiguous:
-                    audio = np.ascontiguousarray(audio, dtype=np.float32)
-                segments_iter, info = self.model.transcribe(audio, **kwargs)
+                segments_iter, info = self.model.transcribe(self._model_audio(chunk_input), **kwargs)
             elif self.pipeline is not None:
                 segments_iter, info = self.pipeline.transcribe(
                     str(chunk_input), batch_size=self.settings.batch_size, **kwargs
@@ -265,10 +283,7 @@ class FasterWhisperEngine(ASREngine):
         segments_iter = None
         try:
             if isinstance(audio_input, np.ndarray):
-                audio = audio_input
-                if audio.dtype != np.float32 or not audio.flags.c_contiguous:
-                    audio = np.ascontiguousarray(audio, dtype=np.float32)
-                segments_iter, info = self.model.transcribe(audio, **kwargs)
+                segments_iter, info = self.model.transcribe(self._model_audio(audio_input), **kwargs)
             else:
                 segments_iter, info = self.model.transcribe(str(audio_input), **kwargs)
         except Exception as exc:

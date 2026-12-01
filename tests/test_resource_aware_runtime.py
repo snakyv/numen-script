@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from app.asr.failures import (
@@ -288,6 +289,31 @@ def test_inference_materialization_preserves_resource_classification() -> None:
             drop_overlap_before=0.0,
         )
     assert captured.value.resource_code == "cuda_out_of_memory"
+
+
+@pytest.mark.parametrize("sample_rate", [8000, 16000, 22050, 44100, 48000])
+def test_array_audio_preserves_duration_for_transcription_and_language_probe(sample_rate: int) -> None:
+    if sample_rate != 16000:
+        pytest.importorskip("av")
+    received: list[np.ndarray] = []
+
+    def transcribe(audio: np.ndarray, **_kwargs: object):
+        received.append(audio)
+        return iter(()), SimpleNamespace(language="en", language_probability=0.9)
+
+    engine = FasterWhisperEngine(
+        _runtime(device="cpu", engine="standard", batch=1),
+        audio_sample_rate=sample_rate,
+        model=SimpleNamespace(transcribe=transcribe),
+    )
+    one_second = np.zeros(sample_rate, dtype=np.float32)
+    engine.transcribe_chunk(one_second, chunk_start_seconds=0.0, drop_overlap_before=0.0)
+    engine.detect_language(one_second)
+
+    assert [audio.shape for audio in received] == [(16000,), (16000,)]
+    assert all(audio.dtype == np.float32 for audio in received)
+    if sample_rate == 16000:
+        assert all(audio is one_second for audio in received)
 
 
 def _key(model: str, *, device: str = "cuda") -> FasterWhisperModelKey:
