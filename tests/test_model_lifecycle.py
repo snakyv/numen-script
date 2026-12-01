@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ProxyError
 
 from app.api.server import create_app
 from app.asr.model_lifecycle import ASRRuntimeService, RuntimePreparationError
@@ -148,6 +150,26 @@ def test_prepare_uses_shared_manager_and_second_call_is_cache_hit(
     assert snapshot["model"]["cache_hits"] == 1
     assert snapshot["model"]["last_source_resolution_seconds"] is not None
     assert snapshot["model"]["last_load_seconds"] is not None
+
+
+def test_prepare_reports_proxy_failure_as_unavailable_model_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def rejected_download(*args, **kwargs):
+        raise ProxyError("403 Forbidden: private proxy details")
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=rejected_download))
+    manager = FasterWhisperModelManager(max_items=2)
+    service = _service(tmp_path, manager)
+
+    with pytest.raises(RuntimePreparationError) as captured:
+        service.prepare()
+
+    assert captured.value.code == "model_source_unavailable"
+    assert "proxy settings" in str(captured.value)
+    assert "private proxy details" not in str(captured.value)
+    assert manager.snapshot().last_error_code == "model_source_unavailable"
 
 
 def test_prepared_model_is_reused_by_first_production_engine(

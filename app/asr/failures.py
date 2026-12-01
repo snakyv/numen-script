@@ -108,7 +108,7 @@ def classify_asr_failure(exc: BaseException) -> ASRRuntimeFailure | None:
             typed_failure = typed_failure or item
             if item.resource_fallback_eligible or isinstance(
                 item,
-                CudaRuntimeUnavailableError | HostMemoryExhaustedError,
+                CudaRuntimeUnavailableError | HostMemoryExhaustedError | ModelSourceUnavailableError,
             ):
                 return item
         if isinstance(item, MemoryError):
@@ -135,6 +135,31 @@ def classify_asr_failure(exc: BaseException) -> ASRRuntimeFailure | None:
             "The configured CUDA runtime is unavailable or incompatible."
         )
     return typed_failure
+
+
+def classify_model_load_failure(exc: BaseException) -> ASRRuntimeFailure:
+    # These transports are optional in the lightweight environment, and the
+    # Hub client has used different HTTP libraries across supported versions.
+    source_errors = {
+        ("httpx", "HTTPError"),
+        ("httpx2", "HTTPError"),
+        ("requests", "RequestException"),
+        ("huggingface_hub", "HfHubHTTPError"),
+        ("huggingface_hub", "LocalEntryNotFoundError"),
+        ("huggingface_hub", "OfflineModeIsEnabled"),
+    }
+    for cause in _exception_chain(exc):
+        if any(
+            (base.__module__.partition(".")[0], base.__name__) in source_errors
+            for base in type(cause).__mro__
+        ):
+            return ModelSourceUnavailableError(
+                "Could not access the faster-whisper model. Check access to Hugging Face "
+                "and your proxy settings, or configure a local model."
+            )
+    return classify_asr_failure(exc) or ModelLoadError(
+        "The configured faster-whisper model could not be loaded."
+    )
 
 
 def failure_code(exc: BaseException) -> str:

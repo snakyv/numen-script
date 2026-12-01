@@ -10,9 +10,9 @@ import numpy as np
 from app.asr.base import ASREngine
 from app.asr.failures import (
     InferenceResourceExhaustedError,
-    ModelLoadError,
     ModelSourceUnavailableError,
     classify_asr_failure,
+    classify_model_load_failure,
 )
 from app.asr.model_source import resolve_faster_whisper_model_source
 from app.core.exceptions import ASRError
@@ -76,6 +76,10 @@ class FasterWhisperEngine(ASREngine):
             kwargs["num_workers"] = self.num_workers
         try:
             source = resolve_faster_whisper_model_source(self.settings.model_size)
+        except ValueError as exc:
+            raise ModelSourceUnavailableError(str(exc)) from exc
+
+        try:
             if source.loader_revision is not None:
                 kwargs["revision"] = source.loader_revision
             self.logger.info(
@@ -91,16 +95,8 @@ class FasterWhisperEngine(ASREngine):
             )
             self.logger.info("Модель загружена.")
             return model
-        except ValueError as exc:
-            raise ModelSourceUnavailableError(str(exc)) from exc
         except Exception as exc:
-            classified = classify_asr_failure(exc)
-            if classified is not None:
-                raise classified from exc
-            raise ModelLoadError(
-                "Не удалось загрузить faster-whisper модель. Проверьте интернет при первом запуске, "
-                "CUDA/cuDNN для GPU или используйте --device cpu."
-            ) from exc
+            raise classify_model_load_failure(exc) from exc
 
     def _build_pipeline_if_needed(self):
         if self.settings.engine != "batched":

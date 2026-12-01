@@ -9,9 +9,9 @@ from enum import StrEnum
 from typing import Any
 
 from app.asr.failures import (
-    ModelLoadError,
     ModelSourceUnavailableError,
     classify_asr_failure,
+    classify_model_load_failure,
 )
 from app.asr.faster_whisper_engine import FasterWhisperEngine
 from app.asr.model_source import (
@@ -491,13 +491,7 @@ class FasterWhisperModelManager:
             logger.info("Модель загружена.")
             return model
         except Exception as exc:
-            classified = classify_asr_failure(exc)
-            if classified is not None:
-                raise classified from exc
-            raise ModelLoadError(
-                "Не удалось загрузить faster-whisper модель. Проверьте интернет при первом запуске, "
-                "CUDA/cuDNN для GPU или используйте --device cpu."
-            ) from exc
+            raise classify_model_load_failure(exc) from exc
 
 
 _GLOBAL_MANAGER = FasterWhisperModelManager(
