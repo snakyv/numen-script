@@ -61,7 +61,9 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
-          python -m playwright install --with-deps chromium
+          test_browser=$(command -v google-chrome || command -v chromium)
+          "$test_browser" --version
+          printf 'PLAYWRIGHT_CHROMIUM_EXECUTABLE=%s\n' "$test_browser" >> "$GITHUB_ENV"
           python - <<'PY'
           import subprocess
           import sys

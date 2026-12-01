@@ -409,11 +409,11 @@ def test_faster_whisper_language_probe_does_not_consume_decoder(tmp_path: Path) 
 
             return decoder(), SimpleNamespace(language="en", language_probability=0.93)
 
-    engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
-    engine.settings = planning.runtime
-    engine.logger = logging.getLogger("test.cpu-fast.language-probe")
-    engine.model = FakeModel()
-    engine.pipeline = None
+    engine = FasterWhisperEngine(
+        planning.runtime,
+        logger=logging.getLogger("test.cpu-fast.language-probe"),
+        model=FakeModel(),
+    )
 
     language, probability, stats = engine.detect_language(
         np.zeros(16_000, dtype=np.float32)
